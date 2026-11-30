@@ -145,6 +145,7 @@ pub fn run() {
             publication::publication_default,
             publication::publication_set_default,
             publication::publication_status,
+            publication::publication_set_enabled,
             publication::publication_retry,
             publication::publication_open,
             final_transcript::start_final_transcript,

@@ -6,7 +6,10 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::{
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::Duration,
 };
 use tauri::{AppHandle, Manager};
@@ -16,14 +19,34 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 const SITE: &str = "https://cica.grassinside.com";
 const PART_SIZE: usize = 10 * 1024 * 1024;
 static BUSY: AtomicBool = AtomicBool::new(false);
+static ACTIVE_UPLOAD: Mutex<Option<String>> = Mutex::new(None);
 struct Guard;
 impl Drop for Guard {
     fn drop(&mut self) {
         BUSY.store(false, Ordering::SeqCst);
     }
 }
+struct ActiveUploadGuard;
+impl ActiveUploadGuard {
+    fn new(meeting_id: &str) -> Self {
+        *ACTIVE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(meeting_id.to_string());
+        Self
+    }
+}
+impl Drop for ActiveUploadGuard {
+    fn drop(&mut self) {
+        *ACTIVE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 pub fn is_busy() -> bool {
     BUSY.load(Ordering::SeqCst)
+}
+fn is_uploading_meeting(meeting_id: &str) -> bool {
+    ACTIVE_UPLOAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(meeting_id)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -35,7 +58,7 @@ pub struct Publication {
     pub total_bytes: i64,
     pub error: Option<String>,
 }
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Status {
     #[serde(flatten)]
     pub publication: Publication,
@@ -76,25 +99,144 @@ pub async fn enqueue(pool: &SqlitePool, meeting_id: &str) -> Result<(), String> 
         .bind(meeting_id).execute(pool).await.map_err(|e| e.to_string())?;
     Ok(())
 }
+fn status_from_publication(publication: Publication) -> Status {
+    Status {
+        url: publication
+            .upload_id
+            .as_ref()
+            .map(|id| format!("{SITE}/#meetings/{id}")),
+        publication,
+    }
+}
+
 #[tauri::command]
 pub async fn publication_status(
     app: AppHandle,
     meeting_id: String,
 ) -> Result<Option<Status>, String> {
     let pool = app.state::<AppState>().db_manager.pool().clone();
-    let row = get(&pool, &meeting_id).await?;
-    Ok(row.map(|publication| Status {
-        url: publication
-            .upload_id
-            .as_ref()
-            .map(|id| format!("{SITE}/#meetings/{id}")),
-        publication,
-    }))
+    Ok(get(&pool, &meeting_id).await?.map(status_from_publication))
 }
+
+async fn has_publishable_audio(meeting_id: &str, folder_path: Option<&str>) -> bool {
+    let saving = match folder_path {
+        Some(folder) => crate::audio::audio_save::is_pending(meeting_id, Path::new(folder)),
+        None => crate::audio::audio_save::is_saving(meeting_id),
+    };
+    if saving {
+        return true;
+    }
+    match folder_path {
+        Some(folder) => tokio::fs::try_exists(Path::new(folder).join("audio.mp4"))
+            .await
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+async fn set_enabled(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    enabled: bool,
+) -> Result<Option<Status>, String> {
+    if enabled {
+        let meeting = MeetingsRepository::get(pool, meeting_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("Meeting was removed.")?;
+        if !matches!(
+            meeting.status.as_str(),
+            "recording" | "stopped" | "interrupted"
+        ) {
+            return Err("Imported audio files stay local.".into());
+        }
+        match get(pool, meeting_id).await? {
+            Some(existing) => {
+                if matches!(existing.state.as_str(), "failed" | "held") {
+                    retry_publication(pool, meeting_id).await?;
+                }
+            }
+            None => {
+                if meeting.status != "recording"
+                    && !has_publishable_audio(meeting_id, meeting.folder_path.as_deref()).await
+                {
+                    return Err(
+                        "The saved audio is unavailable. Open the recording folder to check it."
+                            .into(),
+                    );
+                }
+                let initial_state = if meeting.status == "recording" {
+                    "queued"
+                } else {
+                    "approved"
+                };
+                sqlx::query(
+                    "INSERT INTO meeting_publications (meeting_id, state) VALUES (?, ?) ON CONFLICT(meeting_id) DO NOTHING",
+                )
+                .bind(meeting_id)
+                .bind(initial_state)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        return Ok(get(pool, meeting_id).await?.map(status_from_publication));
+    }
+
+    if is_uploading_meeting(meeting_id) {
+        return Err("Upload is already in progress.".into());
+    }
+    if get(pool, meeting_id).await?.is_none() {
+        return Ok(None);
+    }
+    let result = sqlx::query(
+        "DELETE FROM meeting_publications WHERE meeting_id=? AND upload_id IS NULL AND state IN ('queued','approved','failed','held')",
+    )
+    .bind(meeting_id)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if result.rows_affected() > 0 {
+        return Ok(None);
+    }
+    if get(pool, meeting_id).await?.is_none() {
+        Ok(None)
+    } else {
+        Err("Already uploaded to CICA Meetings Portal.".into())
+    }
+}
+
+#[tauri::command]
+pub async fn publication_set_enabled(
+    app: AppHandle,
+    meeting_id: String,
+    enabled: bool,
+) -> Result<Option<Status>, String> {
+    let pool = app.state::<AppState>().db_manager.pool().clone();
+    let next = set_enabled(&pool, &meeting_id, enabled).await?;
+    if enabled
+        && matches!(
+            next.as_ref().map(|s| s.publication.state.as_str()),
+            Some("queued" | "approved")
+        )
+    {
+        let bg_pool = pool.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = tick(&bg_pool).await;
+        });
+    }
+    Ok(next)
+}
+
 #[tauri::command]
 pub async fn publication_retry(app: AppHandle, meeting_id: String) -> Result<(), String> {
     let pool = app.state::<AppState>().db_manager.pool().clone();
-    retry_publication(&pool, &meeting_id).await
+    retry_publication(&pool, &meeting_id).await?;
+    let bg_pool = pool.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = tick(&bg_pool).await;
+    });
+    Ok(())
 }
 
 async fn retry_publication(pool: &SqlitePool, meeting_id: &str) -> Result<(), String> {
@@ -497,7 +639,16 @@ async fn tick_at(pool: &SqlitePool, site: &str) -> Result<(), String> {
         if audio_pending(&due) {
             continue;
         }
-        let row = due.publication;
+        let _active = ActiveUploadGuard::new(&due.publication.meeting_id);
+        let Some(row) = get(pool, &due.publication.meeting_id).await? else {
+            continue;
+        };
+        if !matches!(
+            row.state.as_str(),
+            "queued" | "approved" | "uploading" | "processing"
+        ) {
+            continue;
+        }
         if let Err(error) = upload(pool, &row, site).await {
             sqlx::query("UPDATE meeting_publications SET attempts=attempts+1, state=CASE WHEN state='processing' THEN 'processing' WHEN attempts>=4 THEN 'failed' WHEN state='approved' THEN 'approved' ELSE 'queued' END,error=?,retry_at=? WHERE meeting_id=?")
                 .bind(error).bind(chrono::Utc::now().timestamp() + 60).bind(&row.meeting_id).execute(pool).await.map_err(|e| e.to_string())?;
@@ -742,5 +893,144 @@ mod tests {
             1
         );
         server.abort();
+    }
+
+    async fn seed_meeting(pool: &SqlitePool, id: &str, folder: &str, status: &str) {
+        MeetingsRepository::create(
+            pool,
+            &NewMeeting {
+                id,
+                title: "Test meeting",
+                folder_path: folder,
+                status,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_enabled_toggles_between_personal_and_portal_safely() {
+        let pool = crate::database::test_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let stopped_dir = dir.path().join("stopped");
+        let missing_dir = dir.path().join("missing");
+        let recording_dir = dir.path().join("recording");
+        let imported_dir = dir.path().join("imported");
+        tokio::fs::create_dir_all(&stopped_dir).await.unwrap();
+        tokio::fs::create_dir_all(&missing_dir).await.unwrap();
+        tokio::fs::create_dir_all(&recording_dir).await.unwrap();
+        tokio::fs::create_dir_all(&imported_dir).await.unwrap();
+        tokio::fs::write(stopped_dir.join("audio.mp4"), b"audio")
+            .await
+            .unwrap();
+        tokio::fs::write(imported_dir.join("audio.mp4"), b"audio")
+            .await
+            .unwrap();
+
+        seed_meeting(&pool, "m-stopped", stopped_dir.to_str().unwrap(), "stopped").await;
+        seed_meeting(&pool, "m-missing", missing_dir.to_str().unwrap(), "stopped").await;
+        seed_meeting(
+            &pool,
+            "m-recording",
+            recording_dir.to_str().unwrap(),
+            "recording",
+        )
+        .await;
+        seed_meeting(
+            &pool,
+            "m-imported",
+            imported_dir.to_str().unwrap(),
+            "imported",
+        )
+        .await;
+
+        // Stopped meeting with audio.mp4: enable -> approved, disable -> deleted.
+        let status = set_enabled(&pool, "m-stopped", true)
+            .await
+            .unwrap()
+            .expect("status after enabling stopped meeting");
+        assert_eq!(status.publication.state, "approved");
+        assert!(set_enabled(&pool, "m-stopped", false)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(get(&pool, "m-stopped").await.unwrap().is_none());
+
+        // Active recording (no audio.mp4 yet): enable -> queued, disable -> deleted.
+        let rec_status = set_enabled(&pool, "m-recording", true)
+            .await
+            .unwrap()
+            .expect("status after enabling active recording");
+        assert_eq!(rec_status.publication.state, "queued");
+        assert!(set_enabled(&pool, "m-recording", false)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(get(&pool, "m-recording").await.unwrap().is_none());
+
+        // Stopped meeting missing audio.mp4 is rejected.
+        let err = set_enabled(&pool, "m-missing", true).await.unwrap_err();
+        assert_eq!(
+            err,
+            "The saved audio is unavailable. Open the recording folder to check it."
+        );
+
+        // Imported meeting stays local.
+        let err = set_enabled(&pool, "m-imported", true).await.unwrap_err();
+        assert_eq!(err, "Imported audio files stay local.");
+
+        // Held and failed (without upload_id) can toggle back to Personal or reset to publish.
+        set_enabled(&pool, "m-stopped", true).await.unwrap();
+        state(&pool, "m-stopped", "held").await.unwrap();
+        assert!(set_enabled(&pool, "m-stopped", false)
+            .await
+            .unwrap()
+            .is_none());
+
+        set_enabled(&pool, "m-stopped", true).await.unwrap();
+        state(&pool, "m-stopped", "held").await.unwrap();
+        let retried = set_enabled(&pool, "m-stopped", true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried.publication.state, "approved");
+
+        state(&pool, "m-stopped", "failed").await.unwrap();
+        let retried_failed = set_enabled(&pool, "m-stopped", true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried_failed.publication.state, "queued");
+        assert!(set_enabled(&pool, "m-stopped", false)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Uploaded or published rows refuse to toggle back to Personal.
+        for locked_state in ["uploading", "processing", "published"] {
+            set_enabled(&pool, "m-stopped", true).await.unwrap();
+            state(&pool, "m-stopped", locked_state).await.unwrap();
+            let err = set_enabled(&pool, "m-stopped", false).await.unwrap_err();
+            assert_eq!(err, "Already uploaded to CICA Meetings Portal.");
+            assert_eq!(
+                get(&pool, "m-stopped").await.unwrap().unwrap().state,
+                locked_state
+            );
+            sqlx::query("DELETE FROM meeting_publications WHERE meeting_id='m-stopped'")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        // Failed row with an upload_id already assigned also refuses local-only cancel.
+        set_enabled(&pool, "m-stopped", true).await.unwrap();
+        sqlx::query("UPDATE meeting_publications SET state='failed', upload_id='up-123' WHERE meeting_id='m-stopped'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err = set_enabled(&pool, "m-stopped", false).await.unwrap_err();
+        assert_eq!(err, "Already uploaded to CICA Meetings Portal.");
+        assert!(get(&pool, "m-stopped").await.unwrap().is_some());
     }
 }

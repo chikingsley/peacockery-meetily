@@ -32,7 +32,22 @@ export default function MainContent({ children }: { children: ReactNode }) {
   const { currentMeeting } = useMeetings();
   const path = usePathname();
   const desktop = useDesktopRuntime();
-  const { isRecording } = useRecordingState();
+
+  const {
+    isRecording,
+    isStopping,
+    meetingId: recordingMeetingId,
+  } = useRecordingState();
+
+  const recordingOnHome =
+    path === "/" && isRecording && !isStopping && Boolean(recordingMeetingId);
+
+  const publicationMeetingId =
+    path === "/meeting-details"
+      ? (currentMeeting?.id ?? null)
+      : recordingOnHome
+        ? recordingMeetingId
+        : null;
 
   return (
     <SidebarInset className="h-svh overflow-hidden">
@@ -46,10 +61,11 @@ export default function MainContent({ children }: { children: ReactNode }) {
             {workspaceTitle(path, isRecording)}
           </span>
         )}
-        {path === "/meeting-details" && currentMeeting && (
+        {publicationMeetingId && (
           <PublicationProgress
-            key={currentMeeting.id}
-            meetingId={currentMeeting.id}
+            key={publicationMeetingId}
+            meetingId={publicationMeetingId}
+            recording={recordingOnHome}
           />
         )}
       </header>

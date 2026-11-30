@@ -156,6 +156,11 @@ export const voiceService = {
     invoke<void>("publication_set_default", { enabled }),
   getPublicationStatus: (meetingId: string) =>
     invoke<PublicationStatus | null>("publication_status", { meetingId }),
+  setPublicationEnabled: (meetingId: string, enabled: boolean) =>
+    invoke<PublicationStatus | null>("publication_set_enabled", {
+      enabled,
+      meetingId,
+    }),
   retryPublication: (meetingId: string) =>
     invoke<void>("publication_retry", { meetingId }),
   openPublication: (meetingId: string) =>

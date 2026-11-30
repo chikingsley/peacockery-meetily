@@ -1,7 +1,7 @@
 "use client";
 
 import { isTauri } from "@tauri-apps/api/core";
-import { CircleCheck, CloudUpload, TriangleAlert } from "lucide-react";
+import { CircleCheck, CloudUpload, Lock, TriangleAlert } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { toast } from "sonner";
 
@@ -10,8 +10,7 @@ import {
   ToggleRow,
 } from "@/components/settings/SettingsParts";
 import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
+import { canTogglePublication } from "@/lib/publication";
 import { errorMessage, voiceService } from "@/services/voiceService";
 import type { PublicationStatus } from "@/types/voice";
 
@@ -46,6 +45,63 @@ export function usePublicationDefault() {
   return { enabled, setEnabled };
 }
 
+function DestinationToggle({
+  publish,
+  portalLabel = "CICA Portal",
+  disabled,
+  onChange,
+}: {
+  publish: boolean;
+  portalLabel?: string;
+  disabled?: boolean;
+  onChange: (publish: boolean) => void;
+}) {
+  const itemClass = (active: boolean) =>
+    [
+      "inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-50",
+      active
+        ? "bg-background text-foreground shadow-xs"
+        : "text-muted-foreground hover:text-foreground",
+    ].join(" ");
+
+  return (
+    <div
+      role="group"
+      aria-label="Recording destination"
+      className="inline-flex items-center rounded-md border bg-muted/50 p-0.5"
+    >
+      <button
+        type="button"
+        aria-pressed={!publish}
+        disabled={disabled}
+        className={itemClass(!publish)}
+        onClick={() => {
+          if (publish) {
+            onChange(false);
+          }
+        }}
+      >
+        <Lock className="size-3.5" />
+        <span>Personal</span>
+      </button>
+      <button
+        type="button"
+        aria-pressed={publish}
+        disabled={disabled}
+        className={itemClass(publish)}
+        onClick={() => {
+          if (!publish) {
+            onChange(true);
+          }
+        }}
+      >
+        <CloudUpload className="size-3.5" />
+        <span>{portalLabel}</span>
+      </button>
+    </div>
+  );
+}
+
 export function PublicationChoice({
   enabled,
   onChange,
@@ -53,23 +109,22 @@ export function PublicationChoice({
   enabled: boolean | null;
   onChange: (enabled: boolean) => void;
 }) {
-  const id = useId();
+  const publish = enabled ?? false;
 
   return (
     <div className="space-y-2 rounded-lg border p-4">
       <div className="flex items-center justify-between gap-4">
-        <Label htmlFor={id}>Publish to CICA Meetings Portal</Label>
-        <Switch
-          id={id}
-          checked={enabled ?? false}
+        <span className="text-sm font-medium">Sharing</span>
+        <DestinationToggle
+          publish={publish}
           disabled={enabled === null}
-          onCheckedChange={onChange}
+          onChange={onChange}
         />
       </div>
       <p className="text-xs text-muted-foreground">
-        Audio is uploaded after recording. The website generates the shared
-        notes and transcript. Anyone with the CICA site link can read and play
-        published meetings. Turn off for a private recording.
+        {enabled === false
+          ? "Personal (local only). Stays on this PC. You can still publish it to the CICA Meetings Portal during or after recording."
+          : "Audio uploads after recording. The website generates the shared notes and transcript. Anyone with the CICA site link can read and play published meetings. Choose Personal for a private recording."}
       </p>
     </div>
   );
@@ -109,9 +164,82 @@ export function PublicationSettings() {
   );
 }
 
-export function PublicationProgress({ meetingId }: { meetingId: string }) {
+function LockedPublicationStatus({
+  status,
+  error,
+  onRetry,
+  onOpen,
+}: {
+  status: PublicationStatus | null;
+  error: string | null;
+  onRetry: () => void;
+  onOpen: () => void;
+}) {
+  const filed = Boolean(
+    status && ["published", "partial", "linked"].includes(status.state)
+  );
+
+  const failed = status?.state === "failed";
+  const held = status?.state === "held";
+
+  const pct = Math.round(
+    ((status?.bytes_sent ?? 0) / Math.max(status?.total_bytes ?? 0, 1)) * 100
+  );
+
+  const labels: Record<PublicationStatus["state"], string> = {
+    held: "Ran over · Publish recording",
+    approved: "Queued",
+    partial: "Partial transcript · Audio unavailable",
+    linked: "Filed",
+    published: "Published",
+    processing: "Preparing minutes",
+    uploading: `Uploading ${pct}%`,
+    failed: "Retry upload",
+    queued: "Queued",
+  };
+
+  const stateLabel = status ? labels[status.state] : "Status unavailable";
+  const label = error || status?.error || (status ? stateLabel : "");
+  const actionable = filed || failed || held || status?.state === "processing";
+
+  let icon = <CloudUpload />;
+
+  if (filed) {
+    icon = <CircleCheck className="text-success" />;
+  } else if (failed || held || error) {
+    icon = <TriangleAlert />;
+  }
+
+  return (
+    <div role="status" className="ml-auto shrink-0">
+      <Button
+        size="sm"
+        variant="ghost"
+        title={label || undefined}
+        aria-label={`CICA Meetings Portal · ${label}`}
+        disabled={!actionable}
+        onClick={() => (failed || held ? onRetry() : onOpen())}
+      >
+        {icon}
+        <span className="hidden sm:inline">CICA Meetings Portal</span>
+        {(!filed || status?.state === "partial") && <span>{stateLabel}</span>}
+      </Button>
+    </div>
+  );
+}
+
+export function PublicationProgress({
+  meetingId,
+  recording = false,
+}: {
+  meetingId: string;
+  recording?: boolean;
+}) {
   const [status, setStatus] = useState<PublicationStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+
   useEffect(() => {
     let active = true;
     let reading = false;
@@ -129,10 +257,12 @@ export function PublicationProgress({ meetingId }: { meetingId: string }) {
         if (active) {
           setStatus(value);
           setError(null);
+          setLoaded(true);
         }
       } catch (error_) {
         if (active) {
           setError(errorMessage(error_));
+          setLoaded(true);
         }
       } finally {
         reading = false;
@@ -148,9 +278,30 @@ export function PublicationProgress({ meetingId }: { meetingId: string }) {
     };
   }, [meetingId]);
 
-  if (!status && !error) {
+  if (!loaded && !error) {
     return null;
   }
+
+  const setEnabled = async (next: boolean) => {
+    setSaving(true);
+
+    try {
+      const updated = await voiceService.setPublicationEnabled(meetingId, next);
+      setStatus(updated);
+      setError(null);
+    } catch (error_) {
+      toast.error(
+        next
+          ? "Publish to CICA Meetings Portal needs attention"
+          : "Switch to Personal needs attention",
+        {
+          description: errorMessage(error_),
+        }
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const retry = async () => {
     try {
@@ -175,48 +326,45 @@ export function PublicationProgress({ meetingId }: { meetingId: string }) {
     }
   };
 
-  const filed =
-    status && ["published", "partial", "linked"].includes(status.state);
+  if (!canTogglePublication(status, error)) {
+    return (
+      <LockedPublicationStatus
+        status={status}
+        error={error}
+        onRetry={() => void retry()}
+        onOpen={() => void open()}
+      />
+    );
+  }
 
   const failed = status?.state === "failed";
   const held = status?.state === "held";
 
-  const labels = {
-    held: "Ran over · Publish recording",
-    approved: "Queued",
-    partial: "Partial transcript · Audio unavailable",
-    linked: "Filed",
-    published: "Published",
-    processing: "Preparing minutes",
-    uploading: `Uploading ${Math.round(((status?.bytes_sent ?? 0) / Math.max(status?.total_bytes ?? 0, 1)) * 100)}%`,
-    failed: "Retry upload",
-    queued: "Queued",
-  };
-
-  const label = error || status?.error || (status && labels[status.state]);
+  const portalLabel =
+    !recording && (status?.state === "queued" || status?.state === "approved")
+      ? "CICA Portal · Queued"
+      : "CICA Portal";
 
   return (
-    <div role="status" className="ml-auto shrink-0">
-      <Button
-        size="sm"
-        variant="ghost"
-        title={label ?? undefined}
-        aria-label={`CICA Meetings Portal · ${label ?? ""}`}
-        disabled={!filed && !failed && !held && status?.state !== "processing"}
-        onClick={() => void (failed || held ? retry() : open())}
-      >
-        {filed ? (
-          <CircleCheck className="text-success" />
-        ) : failed || held || error ? (
+    <div role="status" className="ml-auto flex shrink-0 items-center gap-2">
+      {(failed || held) && (
+        <Button
+          size="sm"
+          variant="ghost"
+          title={status?.error ?? undefined}
+          disabled={saving}
+          onClick={() => void retry()}
+        >
           <TriangleAlert />
-        ) : (
-          <CloudUpload />
-        )}
-        <span className="hidden sm:inline">CICA Meetings Portal</span>
-        {(!filed || status?.state === "partial") && (
-          <span>{status ? labels[status.state] : "Status unavailable"}</span>
-        )}
-      </Button>
+          <span>{held ? "Ran over · Publish" : "Retry upload"}</span>
+        </Button>
+      )}
+      <DestinationToggle
+        publish={status !== null}
+        portalLabel={portalLabel}
+        disabled={saving}
+        onChange={(next) => void setEnabled(next)}
+      />
     </div>
   );
 }

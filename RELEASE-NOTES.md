@@ -1,2 +1,2 @@
-- Removed the redundant "Recording type" selector from Home so ad-hoc recordings start cleanly with microphone and all-system computer audio capture (split live channels).
-- Scheduled meetings keep inferring `in_person` vs. `online` silently for metadata and idle audio warnings, and the Calls page continues setting `phone` automatically.
+- Added a Personal vs. CICA Portal toggle before recording, in the header during an active recording, and on Meeting Details so local-only recordings can be published later or unpublished queued, held, or failed recordings can be switched back to Personal.
+- Queued and retried uploads now start immediately when toggled on or retried.
