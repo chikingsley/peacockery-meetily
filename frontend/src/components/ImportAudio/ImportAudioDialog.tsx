@@ -7,10 +7,10 @@ import {
   Clock,
   HardDrive,
 } from "lucide-react";
-import { useRouter } from "next/navigation";
 import React, { useState, useEffect, useRef } from "react";
 import { toast } from "sonner";
 
+import { navigateWorkspace } from "@/components/WorkspaceLink";
 import { getAudioFormatsDisplayList } from "@/constants/audioFormats";
 import { useConfig } from "@/contexts/ConfigContext";
 import { useMeetings } from "@/contexts/MeetingContext";
@@ -66,7 +66,6 @@ export function ImportAudioDialog({
   onOpenChange,
   preselectedFile,
 }: ImportAudioDialogProps) {
-  const router = useRouter();
   const { refetchMeetings } = useMeetings();
   const { voiceSettings, voiceModels } = useConfig();
   const [title, setTitle] = useState("");
@@ -128,7 +127,7 @@ export function ImportAudioDialog({
     });
     await refetchMeetings();
     onOpenChange(false);
-    router.push(`/meeting-details?id=${encodeURIComponent(meetingId)}`);
+    navigateWorkspace(`/meeting-details?id=${encodeURIComponent(meetingId)}`);
   };
 
   const handleCancel = async () => {

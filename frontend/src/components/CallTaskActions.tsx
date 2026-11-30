@@ -1,10 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { phoenixDateTimeToIso } from "@/lib/recording-context";
 import { errorMessage, voiceService } from "@/services/voiceService";
 
 export function CallTaskActions({ id }: { id: string }) {
+  const dueInputId = useId();
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -72,13 +75,11 @@ export function CallTaskActions({ id }: { id: string }) {
         </Button>
       </div>
       {editing && (
-        <div className="space-y-1">
-          <label htmlFor="call-due" className="text-sm">
-            New date and time (Phoenix)
-          </label>
+        <div className="space-y-1.5">
+          <Label htmlFor={dueInputId}>New date and time (Phoenix)</Label>
           <div className="flex gap-2">
             <Input
-              id="call-due"
+              id={dueInputId}
               type="datetime-local"
               value={date}
               onChange={(e) => setDate(e.target.value)}
@@ -86,7 +87,7 @@ export function CallTaskActions({ id }: { id: string }) {
             <Button
               size="sm"
               disabled={locked || !date}
-              onClick={() => void save(new Date(`${date}-07:00`).toISOString())}
+              onClick={() => void save(phoenixDateTimeToIso(date))}
             >
               Save
             </Button>

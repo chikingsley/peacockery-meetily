@@ -15,7 +15,7 @@ import { MeetingTitle } from "./MeetingTitle";
 function workspaceTitle(path: string, recording: boolean) {
   switch (path) {
     case "/calls": {
-      return "Calls and meeting prep";
+      return "Calls";
     }
 
     case "/settings": {

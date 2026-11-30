@@ -137,7 +137,7 @@ export default function RootLayout({
                 <CalendarProvider>
                   <MeetingProvider>
                     <RecordingStopProvider>
-                      <TooltipProvider>
+                      <TooltipProvider delayDuration={0}>
                         <ImportDialogProvider onOpen={openImportDialog}>
                           <SidebarProvider>
                             <Sidebar />

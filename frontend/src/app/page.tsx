@@ -70,7 +70,7 @@ export default function Home() {
         </>
       ) : (
         <div className="flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-xl px-5 py-8">
+          <div className="mx-auto max-w-xl px-6 py-6">
             <form
               className="space-y-5"
               onSubmit={(event) => {
@@ -129,7 +129,6 @@ export default function Home() {
               </details>
             </form>
             <div className="mt-5">
-              {" "}
               <RecordingSetup
                 canStart={
                   desktop && devicesReady && publishToCica !== null && !active

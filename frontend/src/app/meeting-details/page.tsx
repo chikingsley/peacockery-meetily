@@ -1,10 +1,12 @@
 "use client";
 
 import { LoaderIcon } from "lucide-react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { useState, useEffect, useCallback, useRef, Suspense } from "react";
 import { toast } from "sonner";
 
+import { Button } from "@/components/ui/button";
+import { navigateWorkspace } from "@/components/WorkspaceLink";
 import { useConfig } from "@/contexts/ConfigContext";
 import { useMeetings } from "@/contexts/MeetingContext";
 import { usePaginatedTranscripts } from "@/hooks/usePaginatedTranscripts";
@@ -35,7 +37,6 @@ const previews = new Map<string, DetailPreview>();
 function MeetingDetailsContent({ meetingId }: { meetingId: string | null }) {
   const { setCurrentMeeting, refetchMeetings } = useMeetings();
   const { voiceSettings } = useConfig();
-  const router = useRouter();
 
   const [summaryResponse, setSummaryResponse] =
     useState<SummaryProcessResponse | null>(null);
@@ -301,13 +302,7 @@ function MeetingDetailsContent({ meetingId }: { meetingId: string | null }) {
       <div className="flex h-full items-center justify-center">
         <div className="text-center">
           <p className="mb-4 text-destructive">{error}</p>
-          <button
-            type="button"
-            onClick={() => router.push("/")}
-            className="rounded bg-info px-4 py-2 text-primary-foreground hover:bg-info"
-          >
-            Go Back
-          </button>
+          <Button onClick={() => navigateWorkspace("/")}>Go Back</Button>
         </div>
       </div>
     );

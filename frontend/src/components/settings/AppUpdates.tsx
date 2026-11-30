@@ -1,25 +1,16 @@
 "use client";
 
-import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
+import { isTauri } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { navigateWorkspace } from "@/components/WorkspaceLink";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
-import { errorMessage } from "@/services/voiceService";
+import { errorMessage, voiceService } from "@/services/voiceService";
+import type { AppUpdateProgress, AppUpdateRelease } from "@/types/voice";
 
 import { SettingsSection } from "./SettingsParts";
-
-interface Release {
-  version: string;
-  notes: string;
-}
-
-interface Progress {
-  downloaded: number;
-  total: number | null;
-  installing: boolean;
-}
 
 export function UpdateNotice() {
   useEffect(() => {
@@ -28,7 +19,8 @@ export function UpdateNotice() {
     }
 
     let active = true;
-    void invoke<Release | null>("check_app_update")
+    void voiceService
+      .checkAppUpdate()
       .then((release) => {
         if (active && release) {
           toast.info(`Meetily ${release.version} is available`, {
@@ -36,7 +28,7 @@ export function UpdateNotice() {
             action: {
               label: "View update",
               onClick: () => {
-                window.location.href = "/settings?tab=general";
+                navigateWorkspace("/settings?tab=general");
               },
             },
           });
@@ -56,21 +48,21 @@ export function UpdateNotice() {
 
 export function AppUpdates() {
   const { isRecording } = useRecordingState();
-  const [release, setRelease] = useState<Release | null>(null);
+  const [release, setRelease] = useState<AppUpdateRelease | null>(null);
 
   const [message, setMessage] = useState(
     "Check for a newer version of Meetily."
   );
 
   const [busy, setBusy] = useState(false);
-  const [progress, setProgress] = useState<Progress | null>(null);
+  const [progress, setProgress] = useState<AppUpdateProgress | null>(null);
 
   const check = async () => {
     setBusy(true);
     setProgress(null);
 
     try {
-      const next = await invoke<Release | null>("check_app_update");
+      const next = await voiceService.checkAppUpdate();
       setRelease(next);
       setMessage(
         next
@@ -90,14 +82,12 @@ export function AppUpdates() {
     }
 
     setBusy(true);
-    const channel = new Channel<Progress>((event) => setProgress(event));
 
     try {
       setMessage("Downloading and verifying the update…");
-      await invoke("install_app_update", {
-        version: release.version,
-        onProgress: channel,
-      });
+      await voiceService.installAppUpdate(release.version, (event) =>
+        setProgress(event)
+      );
     } catch (error) {
       setMessage(errorMessage(error));
       setProgress(null);

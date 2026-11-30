@@ -1,8 +1,5 @@
 "use client";
 
-import { motion } from "framer-motion";
-import { useEffect, useState } from "react";
-
 import { useRecordingState } from "@/contexts/RecordingStateContext";
 
 interface RecordingStatusBarProps {
@@ -16,16 +13,8 @@ export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({
   // Backend polls every 500ms, providing smooth updates
   const { activeDuration, progress } = useRecordingState();
 
-  // Display state synced from backend
-  const [displaySeconds, setDisplaySeconds] = useState(0);
-
-  // Sync with backend duration when it changes (handles refresh/navigation)
-  useEffect(() => {
-    if (activeDuration !== null) {
-      // Round to nearest second to avoid decimal issues
-      setDisplaySeconds(Math.floor(activeDuration));
-    }
-  }, [activeDuration]);
+  const displaySeconds =
+    activeDuration === null ? 0 : Math.floor(activeDuration);
 
   const formatDuration = (seconds: number): string => {
     const mins = Math.floor(seconds / 60);
@@ -71,24 +60,18 @@ export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({
     progress?.write_failed;
 
   return (
-    <motion.div
-      initial={{ opacity: 0, y: -10 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: -10 }}
-      transition={{ duration: 0.2 }}
-      className="flex items-center gap-2 rounded-lg bg-muted/40 px-3 py-1.5"
-    >
+    <div className="flex items-center gap-2 rounded-lg bg-muted/40 px-3 py-1.5">
       <div
         className={`h-2 w-2 rounded-full ${warning ? "bg-warning" : "animate-pulse bg-destructive"}`}
       />
       <span
         className={`text-sm ${warning ? "text-warning" : "text-foreground"}`}
       >
-        {health} • {formatDuration(displaySeconds)}
+        {health} · {formatDuration(displaySeconds)}
         {progress && (
           <> · On disk {formatDuration(Math.floor(progress.saved))}</>
         )}
       </span>
-    </motion.div>
+    </div>
   );
 };

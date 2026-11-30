@@ -1,6 +1,6 @@
 "use client";
 
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { isTauri } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -12,19 +12,13 @@ import {
   SelectItem,
 } from "@/components/ui/select";
 import { calendarChanged } from "@/contexts/CalendarContext";
-import { errorMessage } from "@/services/voiceService";
+import { errorMessage, voiceService } from "@/services/voiceService";
+import type { OutlookConnection } from "@/types/voice";
 
 import { SettingsSection } from "./SettingsParts";
 
-interface Connection {
-  account: string | null;
-  calendars: { id: string; name: string; owner: string }[];
-  selected: string;
-  error: string | null;
-}
-
 export function OutlookCalendar() {
-  const [connection, setConnection] = useState<Connection | null>(null);
+  const [connection, setConnection] = useState<OutlookConnection | null>(null);
   const [checking, setChecking] = useState(isTauri);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -32,7 +26,8 @@ export function OutlookCalendar() {
     let current = true;
 
     if (isTauri()) {
-      void invoke<Connection>("outlook_status")
+      void voiceService
+        .getOutlookStatus()
         .then((result) => {
           if (current) {
             setConnection(result);
@@ -62,7 +57,7 @@ export function OutlookCalendar() {
     );
 
     try {
-      const next = await invoke<Connection>("outlook_connect");
+      const next = await voiceService.connectOutlook();
       calendarChanged();
       setConnection(next);
       setMessage("");
@@ -77,7 +72,7 @@ export function OutlookCalendar() {
     setBusy(true);
 
     try {
-      await invoke("outlook_disconnect");
+      await voiceService.disconnectOutlook();
       calendarChanged();
       setConnection(null);
       setMessage("");
@@ -92,7 +87,7 @@ export function OutlookCalendar() {
     setBusy(true);
 
     try {
-      await invoke("outlook_select", { calendar });
+      await voiceService.selectOutlookCalendar(calendar);
       calendarChanged();
       setConnection((current) =>
         current ? { ...current, selected: calendar } : current

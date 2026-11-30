@@ -3,7 +3,6 @@
 import {
   AudioLines,
   CheckCircle2,
-  ChevronDown,
   CircleAlert,
   FileText,
   Loader2,
@@ -17,8 +16,8 @@ import {
   Upload,
 } from "lucide-react";
 import Image from "next/image";
-import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
 import {
@@ -51,7 +50,6 @@ import { Label } from "@/components/ui/label";
 import {
   Sidebar,
   SidebarContent,
-  SidebarFooter,
   SidebarGroup,
   SidebarGroupLabel,
   SidebarHeader,
@@ -62,7 +60,15 @@ import {
   SidebarMenuItem,
   SidebarRail,
 } from "@/components/ui/sidebar";
-import { WorkspaceLink as Link } from "@/components/WorkspaceLink";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import {
+  WorkspaceLink as Link,
+  navigateWorkspace,
+} from "@/components/WorkspaceLink";
 import { useImportDialog } from "@/contexts/ImportDialogContext";
 import { useMeetings } from "@/contexts/MeetingContext";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
@@ -101,9 +107,6 @@ function dateGroup(value: string | null) {
 }
 
 export default function AppSidebar() {
-  const list = useRef<HTMLDivElement>(null);
-  const [moreBelow, setMoreBelow] = useState(false);
-  const router = useRouter();
   const pathname = usePathname();
 
   const {
@@ -152,27 +155,6 @@ export default function AppSidebar() {
     );
   }, [meetings, query, searchResults]);
 
-  useEffect(() => {
-    const el = list.current;
-
-    if (!el) {
-      return;
-    }
-
-    const update = () =>
-      setMoreBelow(el.scrollHeight - el.clientHeight - el.scrollTop > 2);
-
-    const observer = new ResizeObserver(update);
-    observer.observe(el);
-    el.addEventListener("scroll", update, { passive: true });
-    update();
-
-    return () => {
-      observer.disconnect();
-      el.removeEventListener("scroll", update);
-    };
-  }, [groups]);
-
   async function rename() {
     if (!editing || !title.trim()) {
       return;
@@ -209,7 +191,7 @@ export default function AppSidebar() {
       await refetchMeetings();
 
       if (currentMeeting?.id === deleting.id) {
-        router.push("/");
+        navigateWorkspace("/");
       }
 
       setDeleting(null);
@@ -225,23 +207,48 @@ export default function AppSidebar() {
     <>
       <Sidebar collapsible="icon">
         <SidebarHeader>
+          <div className="flex items-center justify-between gap-1 group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:items-center">
+            <SidebarMenu className="min-w-0 flex-1 group-data-[collapsible=icon]:flex-none">
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  size="lg"
+                  asChild
+                  tooltip="Peacockery Meetily"
+                >
+                  <Link href="/">
+                    <Image
+                      src="/icon.png"
+                      alt=""
+                      width={28}
+                      height={28}
+                      className="size-7 shrink-0 rounded-md"
+                    />
+                    <span className="truncate font-semibold group-data-[collapsible=icon]:hidden">
+                      Meetily
+                    </span>
+                  </Link>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            </SidebarMenu>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant={pathname === "/settings" ? "secondary" : "ghost"}
+                  size="icon"
+                  className="size-8 shrink-0"
+                  asChild
+                >
+                  <Link href="/settings" aria-label="Settings">
+                    <Settings2 className="size-4" />
+                  </Link>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="right" align="center">
+                Settings
+              </TooltipContent>
+            </Tooltip>
+          </div>
           <SidebarMenu>
-            <SidebarMenuItem>
-              <SidebarMenuButton size="lg" asChild tooltip="Peacockery Meetily">
-                <Link href="/">
-                  <Image
-                    src="/icon.png"
-                    alt=""
-                    width={28}
-                    height={28}
-                    className="size-7 shrink-0 rounded-md"
-                  />
-                  <span className="truncate font-semibold group-data-[collapsible=icon]:hidden">
-                    Meetily
-                  </span>
-                </Link>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
             <SidebarMenuItem>
               <SidebarMenuButton
                 variant="primary"
@@ -258,12 +265,12 @@ export default function AppSidebar() {
             <SidebarMenuItem>
               <SidebarMenuButton
                 asChild
-                tooltip="Calls and meeting prep"
+                tooltip="Calls"
                 isActive={pathname === "/calls"}
               >
                 <Link href="/calls">
                   <Phone />
-                  <span>Calls and meeting prep</span>
+                  <span>Calls</span>
                 </Link>
               </SidebarMenuButton>
             </SidebarMenuItem>
@@ -289,7 +296,7 @@ export default function AppSidebar() {
             )}
           </div>
         </SidebarHeader>
-        <SidebarContent ref={list} data-meeting-scroll="">
+        <SidebarContent data-meeting-scroll="">
           {groups.map(
             (group) =>
               group.meetings.length > 0 && (
@@ -373,41 +380,6 @@ export default function AppSidebar() {
             </div>
           )}
         </SidebarContent>
-        {moreBelow && (
-          <div className="sidebar-scroll-cue group-data-[collapsible=icon]:hidden">
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              aria-label="Scroll meetings down"
-              className="h-7 w-full"
-              onClick={() =>
-                list.current?.scrollBy({
-                  top: list.current.clientHeight * 0.8,
-                  behavior: "smooth",
-                })
-              }
-            >
-              <ChevronDown />
-            </Button>
-          </div>
-        )}
-        <SidebarFooter>
-          <SidebarMenu>
-            <SidebarMenuItem>
-              <SidebarMenuButton
-                asChild
-                isActive={pathname === "/settings"}
-                tooltip="Settings"
-              >
-                <Link href="/settings">
-                  <Settings2 />
-                  <span>Settings</span>
-                </Link>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-          </SidebarMenu>
-        </SidebarFooter>
         <SidebarRail />
       </Sidebar>
       <Dialog

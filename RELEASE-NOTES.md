@@ -1,1 +1,3 @@
-Meetily asks before switching to a replacement microphone. Online recordings flag a missing computer audio stream after 15 seconds. Scheduled meetings show a reminder one minute after their calendar end while recording continues. Recordings that run at least 15 minutes over their scheduled end require approval in the meeting header before portal upload.
+- Fixed the Calls view stacking contacts and phone numbers when switching between call tasks.
+- Separated Calls from Meeting Prep: Calls is dedicated to assigned call tasks, and Meeting Prep is available inline on scheduled meetings on Home.
+- Moved Settings to an icon button in the top-right of the sidebar header, removed the sidebar scroll-down bar, tightened spacing, and cleaned up unused UI code and dependencies.

@@ -404,3 +404,40 @@ export interface CalendarSnapshot {
   observed: string;
   events: CalendarEvent[];
 }
+
+export type PublicationState =
+  | "held"
+  | "approved"
+  | "queued"
+  | "uploading"
+  | "processing"
+  | "published"
+  | "linked"
+  | "partial"
+  | "failed";
+
+export interface PublicationStatus {
+  state: PublicationState;
+  bytes_sent: number;
+  total_bytes: number;
+  error: string | null;
+  url: string | null;
+}
+
+export interface OutlookConnection {
+  account: string | null;
+  calendars: { id: string; name: string; owner: string }[];
+  selected: string;
+  error: string | null;
+}
+
+export interface AppUpdateRelease {
+  version: string;
+  notes: string;
+}
+
+export interface AppUpdateProgress {
+  downloaded: number;
+  total: number | null;
+  installing: boolean;
+}

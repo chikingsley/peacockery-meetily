@@ -3,12 +3,14 @@
  * Tauri maps the camelCase argument keys below to the snake_case Rust parameters.
  */
 
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
 import type { SummaryDataResponse, SummaryProcessResponse } from "@/types";
 import type {
+  AppUpdateProgress,
+  AppUpdateRelease,
   CallContact,
   AudioDevice,
   CalendarEvent,
@@ -31,7 +33,9 @@ import type {
   MicDeviceSwitchedEvent,
   MicRecoveryExhaustedEvent,
   MicSwapFailedEvent,
+  OutlookConnection,
   ProcessTranscriptResult,
+  PublicationStatus,
   RecordingAudioEvent,
   RecordingErrorEvent,
   RecordingPreferences,
@@ -142,6 +146,39 @@ export const voiceService = {
   getKeyStatus: () => invoke<KeyStatus>("voice_get_key_status"),
   testConnection: () => invoke<ConnectionTestResult>("voice_test_connection"),
   listModels: () => invoke<VoiceModels>("voice_list_models"),
+  activateAccess: (code: string) => invoke<string>("activate_access", { code }),
+  translateCaption: (language: string, text: string) =>
+    invoke<string>("translate_caption", { language, text }),
+
+  // --- Publication, Outlook, Updates -------------------------------------
+  getPublicationDefault: () => invoke<boolean>("publication_default"),
+  setPublicationDefault: (enabled: boolean) =>
+    invoke<void>("publication_set_default", { enabled }),
+  getPublicationStatus: (meetingId: string) =>
+    invoke<PublicationStatus | null>("publication_status", { meetingId }),
+  retryPublication: (meetingId: string) =>
+    invoke<void>("publication_retry", { meetingId }),
+  openPublication: (meetingId: string) =>
+    invoke<void>("publication_open", { meetingId }),
+
+  getOutlookStatus: () => invoke<OutlookConnection>("outlook_status"),
+  connectOutlook: () => invoke<OutlookConnection>("outlook_connect"),
+  disconnectOutlook: () => invoke<void>("outlook_disconnect"),
+  selectOutlookCalendar: (calendar: string) =>
+    invoke<void>("outlook_select", { calendar }),
+
+  checkAppUpdate: () => invoke<AppUpdateRelease | null>("check_app_update"),
+  installAppUpdate: (
+    version: string,
+    onProgress: (event: AppUpdateProgress) => void
+  ) => {
+    const channel = new Channel<AppUpdateProgress>(onProgress);
+
+    return invoke<void>("install_app_update", {
+      onProgress: channel,
+      version,
+    });
+  },
 
   // --- Meetings / transcripts -------------------------------------------
   getMeetings: () => invoke<MeetingListItem[]>("api_get_meetings"),

@@ -1,22 +1,5 @@
 import type { ReactNode } from "react";
 
-export function agendaTime(value: string) {
-  return new Date(value).toLocaleTimeString("en-US", {
-    timeZone: "America/Phoenix",
-    hour: "numeric",
-    minute: "2-digit",
-  });
-}
-
-export function agendaDay(value: string | number) {
-  return new Date(value).toLocaleDateString("en-US", {
-    timeZone: "America/Phoenix",
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-  });
-}
-
 export function AgendaRow({
   time,
   title,
@@ -38,9 +21,11 @@ export function AgendaRow({
 }) {
   const content = (
     <>
-      <span className="text-sm font-medium whitespace-nowrap tabular-nums">
-        {time}
-      </span>
+      {time && (
+        <span className="text-sm font-medium whitespace-nowrap tabular-nums">
+          {time}
+        </span>
+      )}
       <span className="min-w-0">
         <span className="block text-sm font-medium">{title}</span>
         {detail && (
@@ -51,8 +36,9 @@ export function AgendaRow({
     </>
   );
 
-  const layout =
-    "grid min-w-0 flex-1 grid-cols-[4.75rem_minmax(0,1fr)] items-baseline gap-2 px-3 py-2 text-left";
+  const layout = time
+    ? "grid min-w-0 flex-1 grid-cols-[4.75rem_minmax(0,1fr)] items-baseline gap-2 px-3 py-2 text-left"
+    : "grid min-w-0 flex-1 grid-cols-1 items-baseline gap-1 px-3 py-2 text-left";
 
   return (
     <div

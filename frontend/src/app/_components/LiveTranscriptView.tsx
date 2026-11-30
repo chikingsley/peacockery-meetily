@@ -1,4 +1,3 @@
-import { motion } from "framer-motion";
 import { memo, useState } from "react";
 
 import { EnglishCaption } from "@/components/EnglishCaption";
@@ -32,12 +31,7 @@ const Line = memo(
     speaker: string | null;
     rename: (name: string) => void;
   }) => (
-    <motion.div
-      initial={{ opacity: 0, y: 4 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.15 }}
-      className="mb-3 flex items-start gap-2"
-    >
+    <div className="mb-3 flex animate-in items-start gap-2 duration-150 fade-in slide-in-from-bottom-1">
       <span className="mt-1 min-w-[50px] flex-shrink-0 text-xs text-muted-foreground tabular-nums">
         {formatRecordingTime(line.audio_start_time)}
       </span>
@@ -56,7 +50,7 @@ const Line = memo(
         </span>
         <EnglishCaption text={line.text} live />
       </div>
-    </motion.div>
+    </div>
   )
 );
 
@@ -89,8 +83,12 @@ export function LiveTranscriptView({
       )}
       {review.brief_key && (
         <details className="my-3 rounded-md border p-3">
-          <summary className="cursor-pointer text-sm">Meeting prep</summary>
-          <MeetingBrief key={review.brief_key} itemKey={review.brief_key} />
+          <summary className="cursor-pointer text-sm font-medium">
+            Meeting prep
+          </summary>
+          <div className="mt-3">
+            <MeetingBrief key={review.brief_key} itemKey={review.brief_key} />
+          </div>
         </details>
       )}
       <SpeakerRenameDialog

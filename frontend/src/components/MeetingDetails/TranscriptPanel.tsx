@@ -3,9 +3,11 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
+import { Textarea } from "@/components/ui/textarea";
 import { useConfig } from "@/contexts/ConfigContext";
 import type { FinalTranscriptView } from "@/hooks/meeting-details/useFinalTranscript";
 import { useMeetingReview } from "@/hooks/useMeetingReview";
+import { formatCallOutcome } from "@/lib/recording-context";
 import { activeTranscriptId, speakersOf } from "@/lib/transcript-format";
 import {
   liveTranscriptLabel,
@@ -144,7 +146,7 @@ export function TranscriptPanel({
         />
         {review.manual_outcome && (
           <p className="text-sm">
-            {review.manual_outcome.replaceAll("_", " ")} · Edited
+            {formatCallOutcome(review.manual_outcome)} · Edited
           </p>
         )}
         {!review.manual_outcome &&
@@ -154,15 +156,8 @@ export function TranscriptPanel({
               key={`${item.seconds}-${index}`}
               title={item.quote}
             >
-              {item.kind === "conversation"
-                ? "Spoke"
-                : item.kind === "voicemail_left"
-                  ? "Left voicemail"
-                  : item.kind === "no_answer"
-                    ? "No answer"
-                    : "Outcome uncertain"}{" "}
-              · {Math.floor(item.seconds / 60)}m {Math.floor(item.seconds % 60)}
-              s
+              {formatCallOutcome(item.kind)} · {Math.floor(item.seconds / 60)}m{" "}
+              {Math.floor(item.seconds % 60)}s
             </p>
           ))}
         <FinalTranscriptBanner
@@ -204,10 +199,10 @@ export function TranscriptPanel({
       </div>
 
       {transcripts.length > 0 && (
-        <div className="border-t border-border p-1">
-          <textarea
+        <div className="border-t border-border p-3">
+          <Textarea
             placeholder="Add context for the summary: people involved, meeting purpose, objective..."
-            className="min-h-[80px] w-full resize-y rounded-md border border-border bg-background px-3 py-2 text-sm shadow-sm focus:border-info/30 focus:ring-1 focus:ring-info focus:outline-none"
+            className="min-h-[80px] resize-y"
             value={customPrompt}
             onChange={(e) => onPromptChange(e.target.value)}
           />

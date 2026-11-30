@@ -1,10 +1,10 @@
 "use client";
 
 import { useSearchParams } from "next/navigation";
-import { useState, Suspense, Fragment } from "react";
+import { Fragment, Suspense, useState } from "react";
 import { toast } from "sonner";
 
-import { AgendaRow, agendaDay, agendaTime } from "@/components/AgendaRow";
+import { AgendaRow } from "@/components/AgendaRow";
 import { CallAttempts } from "@/components/CallAttempts";
 import { CallTaskActions } from "@/components/CallTaskActions";
 import { MeetingBrief } from "@/components/MeetingBrief";
@@ -13,18 +13,16 @@ import {
   usePublicationDefault,
 } from "@/components/Publication";
 import { Button } from "@/components/ui/button";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { navigateWorkspace } from "@/components/WorkspaceLink";
 import { useCalendar } from "@/contexts/CalendarContext";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
 import { useRecordingStart } from "@/hooks/useRecordingStart";
 import {
-  meetingPlatform,
-  calendarPhase,
-  calendarTimeLeft,
   callContacts,
   callPurpose,
+  formatAgendaDay,
+  formatAgendaTime,
   orderedCalls,
-  suggestedMode,
 } from "@/lib/recording-context";
 import { errorMessage, voiceService } from "@/services/voiceService";
 import type { CalendarSnapshot, CallContact } from "@/types/voice";
@@ -39,65 +37,38 @@ export default function Calls() {
 
 function CallsRoute() {
   const params = useSearchParams();
+  const task = params.get("task") ?? "";
 
   return (
     <CallsContent
       key={params.toString()}
-      initialTask={params.get("task") ?? ""}
+      initialTask={task.startsWith("task:") ? task : ""}
     />
   );
 }
 
-function agendaItems(
-  snapshot: CalendarSnapshot | null | undefined,
-  now: number
-) {
-  const calls = orderedCalls(snapshot?.calls ?? [], now).map((c) => ({
-    key: `task:${c.id}`,
-    editable: c.editable,
-    title: c.title,
-    detail: callPurpose(c),
-    company: c.company.split(" | ")[0],
-    day:
-      c.due && Number.isFinite(Date.parse(c.due))
-        ? agendaDay(c.due)
-        : "Date needed",
-    time: c.due && Number.isFinite(Date.parse(c.due)) ? agendaTime(c.due) : "",
-    contacts: callContacts(c),
-    high: c.highPriority,
-    overdue: Boolean(c.due && Date.parse(c.due) < now),
-    number: c.number,
-    event: null,
-  }));
+function callItems(snapshot: CalendarSnapshot | null | undefined, now: number) {
+  return orderedCalls(snapshot?.calls ?? [], now).map((c) => {
+    const validDue = Boolean(c.due && Number.isFinite(Date.parse(c.due)));
 
-  const meetings = (snapshot?.events ?? [])
-    .filter((e) => Date.parse(e.end) >= now)
-    .toSorted((a, b) => Date.parse(a.start) - Date.parse(b.start))
-    .map((e) => ({
-      key: `event:${e.id}`,
-      editable: false,
-      title: e.title,
-      detail: meetingPlatform(e.location) ?? e.location,
-      day: agendaDay(e.start),
-      time: agendaTime(e.start),
-      overdue: false,
-      contacts: [],
-      company: "",
-      high: false,
-      number: "",
-      event: e,
-    }));
-
-  return { calls, meetings };
+    return {
+      key: `task:${c.id}`,
+      editable: c.editable,
+      title: c.title,
+      detail: callPurpose(c),
+      company: c.company.split(" | ")[0],
+      day: validDue ? formatAgendaDay(c.due) : "Date needed",
+      time: validDue ? formatAgendaTime(c.due) : "",
+      contacts: callContacts(c),
+      high: c.highPriority,
+      overdue: Boolean(c.due && Date.parse(c.due) < now),
+      number: c.number,
+    };
+  });
 }
 
 function CallsContent({ initialTask }: { initialTask: string }) {
   const { snapshot, now, checked, error } = useCalendar();
-
-  const [tab, setTab] = useState(
-    initialTask.startsWith("event:") ? "meetings" : "calls"
-  );
-
   const [selected, setSelected] = useState(initialTask);
   const { enabled, setEnabled } = usePublicationDefault();
   const { isRecording, isStartingRecording, isStopping } = useRecordingState();
@@ -106,33 +77,29 @@ function CallsContent({ initialTask }: { initialTask: string }) {
     toast.error("Activate recording in Settings.")
   );
 
-  const { calls, meetings } = agendaItems(snapshot, now);
+  const calls = callItems(snapshot, now);
 
   const busy =
     enabled === null || isRecording || isStartingRecording || isStopping;
 
-  const item = [...calls, ...meetings].find((x) => x.key === selected);
+  const item = calls.find((x) => x.key === selected);
 
   async function start(contact?: CallContact) {
-    if (
-      !item ||
-      enabled === null ||
-      (item.event && calendarPhase(item.event, now) === "ended")
-    ) {
+    if (!item || enabled === null) {
       return;
     }
 
     const id = await startRecording(
       item.title,
-      item.event ? suggestedMode(item.event) : "phone",
-      item.event,
+      "phone",
+      null,
       enabled,
       item.key,
       contact
     );
 
     if (id) {
-      window.history.pushState(null, "", "/");
+      navigateWorkspace("/");
 
       if (contact?.number) {
         try {
@@ -147,133 +114,106 @@ function CallsContent({ initialTask }: { initialTask: string }) {
   }
 
   return (
-    <main className="mx-auto h-full w-full max-w-4xl overflow-y-auto px-5 py-6">
-      <Tabs
-        value={tab}
-        onValueChange={(next) => {
-          setTab(next);
-          setSelected("");
-        }}
+    <main className="mx-auto h-full w-full max-w-4xl overflow-y-auto px-6 py-6">
+      <div
+        className={
+          item ? "grid items-start gap-6 md:grid-cols-2" : "grid items-start"
+        }
       >
-        <TabsList aria-label="Workspace">
-          <TabsTrigger value="calls">Call Tasks</TabsTrigger>
-          <TabsTrigger value="meetings">Meeting Prep</TabsTrigger>
-        </TabsList>
-        <TabsContent value={tab} className="mt-4">
-          <div
-            className={
-              item
-                ? "grid items-start gap-6 md:grid-cols-2"
-                : "grid items-start"
-            }
-          >
-            <div className={item ? "hidden space-y-5 md:block" : "space-y-5"}>
-              <section className="space-y-2">
-                {tab === "meetings" && (
-                  <h2 className="text-sm font-semibold">Upcoming Meetings</h2>
-                )}
-                {(tab === "calls" ? calls : meetings).map((row, i, rows) => (
-                  <Fragment key={row.key}>
-                    {row.day && row.day !== rows[i - 1]?.day && (
-                      <h2 className="font-semibold not-first:pt-3">
-                        {row.day} {row.time && <small>Phoenix</small>}
-                      </h2>
+        <div className={item ? "hidden space-y-5 md:block" : "space-y-5"}>
+          <section className="space-y-2">
+            {calls.map((row, i, rows) => (
+              <Fragment key={row.key}>
+                {row.day && row.day !== rows[i - 1]?.day && (
+                  <h2 className="font-semibold not-first:pt-3">
+                    {row.day}
+                    {row.time && (
+                      <small className="ml-1.5 text-xs font-normal text-muted-foreground">
+                        Phoenix
+                      </small>
                     )}
-                    <AgendaRow
-                      time={row.time}
-                      title={row.company || row.title}
-                      detail={
-                        row.event
-                          ? row.detail
-                          : [row.contacts[0]?.name, row.detail]
-                              .filter(Boolean)
-                              .join(" · ")
-                      }
-                      status={
-                        row.event && calendarPhase(row.event, now) === "current"
-                          ? calendarTimeLeft(row.event.end, now)
-                          : [
-                              row.overdue && "Past due",
-                              row.high && "High priority",
-                            ]
-                              .filter(Boolean)
-                              .join(" · ")
-                      }
-                      selected={row.key === selected}
-                      onSelect={() => setSelected(row.key)}
-                    />
-                  </Fragment>
-                ))}
-                {tab === "calls" && snapshot?.calls_stale && (
-                  <p role="status" className="text-sm text-muted-foreground">
-                    Task sync is delayed. Showing the last available call list.
-                  </p>
+                  </h2>
                 )}
-                {checked &&
-                  !(tab === "calls" && snapshot?.calls_stale) &&
-                  !(tab === "calls" ? calls : meetings).length && (
-                    <p className="text-sm text-muted-foreground">
-                      {tab === "calls"
-                        ? "No assigned calls in this agenda."
-                        : "No upcoming meetings in this agenda."}
-                    </p>
-                  )}
-              </section>
-              {error && (
-                <p role="status" className="text-sm">
-                  {error}
-                </p>
-              )}
-            </div>
-            {item && (
-              <div className="space-y-4 md:sticky md:top-0">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="md:hidden"
-                  onClick={() => setSelected("")}
-                >
-                  {tab === "calls" ? "Back to calls" : "Back to meetings"}
-                </Button>
-                <h2 className="font-semibold">{item.company || item.title}</h2>
-                <p className="text-sm text-muted-foreground">
-                  {item.day} {item.time && `${item.time} Phoenix`}
-                </p>
-                {item.detail !== (item.company || item.title) && (
-                  <p className="text-sm">{item.detail}</p>
-                )}
-                {!item.event && (
-                  <CallAttempts
-                    key={item.key}
-                    taskKey={item.key}
-                    contacts={item.contacts}
-                    disabled={busy}
-                    onCall={(c) => void start(c)}
-                  />
-                )}
-                {item.editable && (
-                  <CallTaskActions key={item.key} id={item.key.slice(5)} />
-                )}
-                {item.event ? (
-                  <MeetingBrief key={item.key} itemKey={item.key} />
-                ) : (
-                  <details key={`notes:${item.key}`}>
-                    <summary>Call notes</summary>
-                    <MeetingBrief itemKey={item.key} showAttempts={false} />
-                  </details>
-                )}
-                <PublicationChoice enabled={enabled} onChange={setEnabled} />
-                {!item.contacts.length && (
-                  <Button disabled={busy} onClick={() => void start()}>
-                    Start recording
-                  </Button>
-                )}
+                <AgendaRow
+                  time={row.time}
+                  title={row.company || row.title}
+                  detail={[row.contacts[0]?.name, row.detail]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  status={[
+                    row.overdue && "Past due",
+                    row.high && "High priority",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  selected={row.key === selected}
+                  onSelect={() => setSelected(row.key)}
+                />
+              </Fragment>
+            ))}
+            {snapshot?.calls_stale && (
+              <p role="status" className="text-sm text-muted-foreground">
+                Task sync is delayed. Showing the last available call list.
+              </p>
+            )}
+            {checked && !snapshot?.calls_stale && !calls.length && (
+              <p className="text-sm text-muted-foreground">
+                No assigned calls in this agenda.
+              </p>
+            )}
+          </section>
+          {error && (
+            <p role="status" className="text-sm">
+              {error}
+            </p>
+          )}
+        </div>
+        {item && (
+          <div key={item.key} className="space-y-4 md:sticky md:top-0">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="md:hidden"
+              onClick={() => setSelected("")}
+            >
+              Back to calls
+            </Button>
+            <h2 className="font-semibold">{item.company || item.title}</h2>
+            <p className="text-sm text-muted-foreground">
+              {item.day} {item.time && `${item.time} Phoenix`}
+            </p>
+            {item.detail !== (item.company || item.title) && (
+              <p className="text-sm">{item.detail}</p>
+            )}
+            <CallAttempts
+              taskKey={item.key}
+              contacts={item.contacts}
+              disabled={busy}
+              onCall={(c) => void start(c)}
+            />
+            {item.editable && <CallTaskActions id={item.key.slice(5)} />}
+            <details className="rounded-lg border p-3">
+              <summary className="cursor-pointer text-sm font-medium">
+                Call notes
+              </summary>
+              <div className="mt-3">
+                <MeetingBrief
+                  itemKey={item.key}
+                  showAttempts={false}
+                  showLabel={false}
+                />
               </div>
+            </details>
+            <PublicationChoice enabled={enabled} onChange={setEnabled} />
+            {!item.contacts.length && (
+              <Button disabled={busy} onClick={() => void start()}>
+                Start recording
+              </Button>
             )}
           </div>
-        </TabsContent>
-      </Tabs>
+        )}
+      </div>
     </main>
   );
 }

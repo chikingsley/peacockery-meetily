@@ -1,8 +1,9 @@
 "use client";
 
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import React, { createContext, useContext, useState, useEffect } from "react";
 
+import { navigateWorkspace } from "@/components/WorkspaceLink";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
 import { useSummaryPolling } from "@/hooks/meeting-details/useSummaryPolling";
 import { useMeetingSearch } from "@/hooks/useMeetingSearch";
@@ -59,7 +60,6 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
   const { isRecording } = useRecordingState();
 
   const pathname = usePathname();
-  const router = useRouter();
 
   const fetchMeetings = React.useCallback(async () => {
     try {
@@ -119,7 +119,7 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
   // Tray "Start Recording" opens recording setup; capture starts from there.
   const openRecordingSetup = () => {
     if (!isRecording) {
-      router.push("/");
+      navigateWorkspace("/");
     }
   };
 

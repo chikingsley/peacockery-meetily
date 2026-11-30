@@ -1,6 +1,5 @@
 "use client";
 
-import { useRouter } from "next/navigation";
 import {
   createContext,
   useCallback,
@@ -11,6 +10,7 @@ import {
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 
+import { navigateWorkspace } from "@/components/WorkspaceLink";
 import { useMeetings } from "@/contexts/MeetingContext";
 import { voiceService, errorMessage } from "@/services/voiceService";
 
@@ -47,7 +47,6 @@ export function useRecordingStop() {
 }
 
 export function RecordingStopProvider({ children }: { children: ReactNode }) {
-  const router = useRouter();
   const { setStatus } = useRecordingState();
 
   const { refetchMeetings, setCurrentMeeting } = useMeetings();
@@ -76,16 +75,14 @@ export function RecordingStopProvider({ children }: { children: ReactNode }) {
         .catch(() => null);
 
       if (origin?.startsWith("task:")) {
-        router.push(
-          `/calls?task=${encodeURIComponent(origin)}&attempt=${encodeURIComponent(meetingId)}`
-        );
+        navigateWorkspace(`/calls?task=${encodeURIComponent(origin)}`);
 
         return;
       }
 
-      router.push(`/meeting-details?id=${encodeURIComponent(meetingId)}`);
+      navigateWorkspace(`/meeting-details?id=${encodeURIComponent(meetingId)}`);
     },
-    [refetchMeetings, router, setCurrentMeeting]
+    [refetchMeetings, setCurrentMeeting]
   );
 
   const stopRecording = useCallback(async () => {

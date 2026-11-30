@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { voiceService } from "@/services/voiceService";
 
 const kana = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const hangul = /\p{Script=Hangul}/u;
@@ -100,10 +100,10 @@ export function englishCaption(
       live,
       run: async () => {
         try {
-          const english = await invoke<string>("translate_caption", {
+          const english = await voiceService.translateCaption(
             language,
-            text: captionSource(text),
-          });
+            captionSource(text)
+          );
 
           completed.add(text);
 

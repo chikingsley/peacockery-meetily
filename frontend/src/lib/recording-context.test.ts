@@ -6,9 +6,16 @@ import {
   callContacts,
   calendarPhase,
   calendarTimeLeft,
+  formatAgendaDay,
+  formatAgendaTime,
+  formatCallOutcome,
+  formatPhoenixDate,
+  formatPhoenixDateTime,
+  formatShortPhoenixDay,
   orderedCalls,
   meetingPlatform,
   eventsToday,
+  phoenixDateTimeToIso,
   suggestedMode,
 } from "./recording-context";
 
@@ -94,4 +101,25 @@ test("an ordered call keeps alternate people and numbers on the same task", () =
     { name: "Jake Zemer", number: "+12025550101" },
     { name: "office", number: "+12025550102" },
   ]);
+});
+
+test("call outcomes map to consistent human labels", () => {
+  expect(formatCallOutcome("conversation")).toBe("Spoke with contact");
+  expect(formatCallOutcome("voicemail_left")).toBe("Voicemail left");
+  expect(formatCallOutcome("no_answer")).toBe("No answer");
+  expect(formatCallOutcome("undetermined")).toBe("Outcome unclear");
+  expect(formatCallOutcome("unknown")).toBe("Outcome unclear");
+  expect(formatCallOutcome(null)).toBe("Outcome unclear");
+});
+
+test("Phoenix date and time helpers format in America/Phoenix without DST", () => {
+  const iso = "2026-11-16T16:30:00Z";
+  expect(formatAgendaTime(iso)).toBe("9:30 AM");
+  expect(formatAgendaDay(iso)).toBe("Monday, November 16");
+  expect(formatShortPhoenixDay(Date.parse(iso))).toBe("Mon, Nov 16");
+  expect(formatPhoenixDateTime(iso)).toBe("Nov 16, 9:30 AM");
+  expect(formatPhoenixDate(iso)).toBe("Nov 16, 2026");
+  expect(phoenixDateTimeToIso("2026-11-16T09:30")).toBe(
+    "2026-11-16T16:30:00.000Z"
+  );
 });

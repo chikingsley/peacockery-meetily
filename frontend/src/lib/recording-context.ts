@@ -1,5 +1,75 @@
 import type { CallTask, CalendarEvent, RecordingMode } from "@/types/voice";
 
+export const PHOENIX_TIME_ZONE = "America/Phoenix";
+
+export const CALL_OUTCOME_LABELS = {
+  conversation: "Spoke with contact",
+  voicemail_left: "Voicemail left",
+  no_answer: "No answer",
+  undetermined: "Outcome unclear",
+} as const;
+
+export function formatCallOutcome(kind: string | null | undefined): string {
+  if (!kind) {
+    return "Outcome unclear";
+  }
+
+  return (
+    Object.entries(CALL_OUTCOME_LABELS).find(([key]) => key === kind)?.[1] ??
+    "Outcome unclear"
+  );
+}
+
+export function formatAgendaTime(value: string) {
+  return new Date(value).toLocaleTimeString("en-US", {
+    timeZone: PHOENIX_TIME_ZONE,
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+export function formatAgendaDay(value: string | number) {
+  return new Date(value).toLocaleDateString("en-US", {
+    timeZone: PHOENIX_TIME_ZONE,
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+  });
+}
+
+export function formatShortPhoenixDay(value: number) {
+  return new Date(value).toLocaleDateString("en-US", {
+    timeZone: PHOENIX_TIME_ZONE,
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+}
+
+export function formatPhoenixDateTime(value: string) {
+  return new Date(value).toLocaleString("en-US", {
+    timeZone: PHOENIX_TIME_ZONE,
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+export function formatPhoenixDate(value: string) {
+  return new Date(value).toLocaleDateString("en-US", {
+    timeZone: PHOENIX_TIME_ZONE,
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+}
+
+/** Arizona does not observe DST, so Phoenix local time is always UTC-07:00. */
+export function phoenixDateTimeToIso(localDateTime: string) {
+  return new Date(`${localDateTime}-07:00`).toISOString();
+}
+
 export const RECORDING_MODES: {
   value: RecordingMode;
   label: string;

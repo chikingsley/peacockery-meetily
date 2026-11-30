@@ -91,26 +91,26 @@ if ($records.Count -gt 1) {
 }
 Follow 'New meeting'
 $null=AwaitControl 'Start recording' $button
-Capture 'new.png'
-Follow 'Calls and meeting prep'
-$null=AwaitControl 'Call Tasks' ([System.Windows.Automation.ControlType]::TabItem)
-Capture 'calls.png'
 $buttons=New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty),$button
+$prepBtn=$root.FindAll($all,$buttons) | Where-Object {$_.Current.Name -eq 'Prep'} | Select-Object -First 1
+if ($prepBtn) {
+ $prepBtn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+ $null=AwaitControl 'Meeting prep' $null
+ Start-Sleep -Milliseconds 350
+}
+Capture 'new.png'
+Follow 'Calls'
+Capture 'calls.png'
 $task=$root.FindAll($all,$buttons) | Where-Object {$_.Current.Name -like 'Call *'} | Select-Object -First 1
 if ($task) {
  $task.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
- $null=AwaitControl 'Meeting prep' $null
+ $null=AwaitControl 'Call notes' $null
  $editor=New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::AutomationIdProperty),'meeting-brief'
  $field=$root.FindFirst($all,$editor)
  if(!$field){throw 'Selected call has no prep editor'}
  Start-Sleep -Milliseconds 350
  Capture 'call-prep.png'
 }
-$tab=[System.Windows.Automation.ControlType]::TabItem
-$prep=AwaitControl 'Meeting Prep' $tab
-$prep.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
-$null=AwaitControl 'Upcoming Meetings' $null
-Capture 'upcoming.png'
 Follow 'Meetily'
 $null=AwaitControl 'Start recording' $button
 if(@($results|Where-Object{!$_.passed}).Count){throw 'Some saved meetings failed. See results.json.'}

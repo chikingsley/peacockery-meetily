@@ -1,6 +1,5 @@
 "use client";
 
-import { motion } from "framer-motion";
 import { useState, useEffect, useRef } from "react";
 import { toast } from "sonner";
 
@@ -56,8 +55,8 @@ export default function PageContent({
 }) {
   const [customPrompt, setCustomPrompt] = useState<string>("");
   const [activeTab, setActiveTab] = useState<MeetingDetailsTab>("transcript");
-  const autoSwitchedSummaryMeetingIdsRef = useRef(new Set<string>());
-  const manuallySelectedTabMeetingIdsRef = useRef(new Set<string>());
+  const autoSwitchedRef = useRef(false);
+  const manualTabRef = useRef(false);
 
   const { voiceSettings, voiceModels } = useConfig();
   // Per-meeting override of the summary model; defaults to the Voice settings choice.
@@ -100,35 +99,34 @@ export default function PageContent({
     if (
       (meetingData.aiSummary ||
         summaryGeneration.summaryStatus === "completed") &&
-      !autoSwitchedSummaryMeetingIdsRef.current.has(meeting.id) &&
-      !manuallySelectedTabMeetingIdsRef.current.has(meeting.id)
+      !autoSwitchedRef.current &&
+      !manualTabRef.current
     ) {
-      autoSwitchedSummaryMeetingIdsRef.current.add(meeting.id);
+      autoSwitchedRef.current = true;
       setActiveTab("summary");
     }
-  }, [meeting.id, meetingData.aiSummary, summaryGeneration.summaryStatus]);
+  }, [meetingData.aiSummary, summaryGeneration.summaryStatus]);
 
   return (
-    <motion.div
-      initial={false}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.3, ease: "easeOut" }}
-      className="flex h-full min-w-0 flex-col bg-muted/40"
-    >
+    <div className="flex h-full min-w-0 flex-col bg-muted/40">
       {meeting.recording_context?.brief_key && (
         <details className="border-b px-4 py-2">
-          <summary className="cursor-pointer text-sm">Meeting prep</summary>
-          <MeetingBrief
-            key={meeting.recording_context.brief_key}
-            itemKey={meeting.recording_context.brief_key}
-          />
+          <summary className="cursor-pointer text-sm font-medium">
+            Meeting prep
+          </summary>
+          <div className="mt-3">
+            <MeetingBrief
+              key={meeting.recording_context.brief_key}
+              itemKey={meeting.recording_context.brief_key}
+            />
+          </div>
         </details>
       )}
       <div className="flex min-w-0 flex-1 overflow-hidden">
         <MeetingDetailsSplitView
           activeTab={activeTab}
           onTabChange={(tab) => {
-            manuallySelectedTabMeetingIdsRef.current.add(meeting.id);
+            manualTabRef.current = true;
             setActiveTab(tab);
           }}
           transcript={
@@ -188,6 +186,6 @@ export default function PageContent({
           }
         />
       </div>
-    </motion.div>
+    </div>
   );
 }

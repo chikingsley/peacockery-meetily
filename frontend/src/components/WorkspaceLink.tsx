@@ -2,6 +2,12 @@ import type { ComponentProps } from "react";
 
 import { useSidebar } from "@/components/ui/sidebar";
 
+export function navigateWorkspace(href: string) {
+  if (location.pathname + location.search !== href) {
+    window.history.pushState(null, "", href);
+  }
+}
+
 export function WorkspaceLink({
   href,
   children,
@@ -34,9 +40,7 @@ export function WorkspaceLink({
           setOpenMobile(false);
         }
 
-        if (location.pathname + location.search !== href) {
-          window.history.pushState(null, "", href);
-        }
+        navigateWorkspace(href);
       }}
     >
       {children}

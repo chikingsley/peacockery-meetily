@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { formatCallOutcome, formatPhoenixDate } from "@/lib/recording-context";
 import { errorMessage, voiceService } from "@/services/voiceService";
 
 // Keep agent source references in the saved brief and out of the editable notes.
@@ -33,9 +34,11 @@ function splitBrief(notes: string) {
 export function MeetingBrief({
   itemKey,
   showAttempts = true,
+  showLabel = true,
 }: {
   itemKey: string;
   showAttempts?: boolean;
+  showLabel?: boolean;
 }) {
   const [saved, setSaved] = useState<{ notes: string; version: number } | null>(
     null
@@ -111,9 +114,10 @@ export function MeetingBrief({
 
   return (
     <section className="space-y-2">
-      <Label htmlFor="meeting-brief">Meeting prep</Label>
+      {showLabel && <Label htmlFor="meeting-brief">Meeting prep</Label>}
       <Textarea
         id="meeting-brief"
+        aria-label={showLabel ? undefined : "Meeting prep"}
         value={text}
         disabled={!saved || saving}
         onChange={(e) => setText(e.target.value)}
@@ -121,13 +125,15 @@ export function MeetingBrief({
         placeholder="Purpose, part numbers, drawing and RFP references, and open questions"
       />
       {attempts.map((attempt) => (
-        <p key={attempt.meeting_id} className="text-sm">
-          {new Date(attempt.created_at).toLocaleDateString()} ·{" "}
-          {attempt.manual_outcome?.replaceAll("_", " ") ||
-            attempt.outcomes
-              .map((o) => o.kind.replaceAll("_", " "))
-              .join(", ") ||
-            "Recorded call"}
+        <p key={attempt.meeting_id} className="text-sm text-muted-foreground">
+          {formatPhoenixDate(attempt.created_at)} ·{" "}
+          {attempt.manual_outcome
+            ? formatCallOutcome(attempt.manual_outcome)
+            : attempt.outcomes.length > 0
+              ? attempt.outcomes
+                  .map((o) => formatCallOutcome(o.kind))
+                  .join(", ")
+              : "Recorded call"}
         </p>
       ))}
       {error && (

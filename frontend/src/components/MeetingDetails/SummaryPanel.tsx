@@ -126,18 +126,20 @@ export function SummaryPanel({
             />
           </div>
           {summaryStatus !== "idle" && (
-            <div
-              className={`mt-4 rounded-lg p-4 ${
-                summaryStatus === "error"
-                  ? "bg-destructive/10 text-destructive"
-                  : summaryStatus === "completed"
-                    ? "bg-success/10 text-success"
-                    : "bg-info/10 text-info"
-              }`}
-            >
-              <p className="text-sm font-medium">
-                {getSummaryStatusMessage(summaryStatus)}
-              </p>
+            <div className="mx-auto w-full max-w-3xl px-4 pb-4">
+              <div
+                className={`rounded-lg p-4 ${
+                  summaryStatus === "error"
+                    ? "bg-destructive/10 text-destructive"
+                    : summaryStatus === "completed"
+                      ? "bg-success/10 text-success"
+                      : "bg-info/10 text-info"
+                }`}
+              >
+                <p className="text-sm font-medium">
+                  {getSummaryStatusMessage(summaryStatus)}
+                </p>
+              </div>
             </div>
           )}
         </div>

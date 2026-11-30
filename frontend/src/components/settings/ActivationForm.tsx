@@ -1,13 +1,12 @@
 "use client";
 
-import { invoke } from "@tauri-apps/api/core";
 import { useState } from "react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useConfig } from "@/contexts/ConfigContext";
-import { errorMessage } from "@/services/voiceService";
+import { errorMessage, voiceService } from "@/services/voiceService";
 
 export function ActivationForm({ onActivated }: { onActivated?: () => void }) {
   const { reloadVoiceSettings, refreshKeyStatus, refreshVoiceModels } =
@@ -22,7 +21,7 @@ export function ActivationForm({ onActivated }: { onActivated?: () => void }) {
     setError("");
 
     try {
-      const recipient = await invoke<string>("activate_access", { code });
+      const recipient = await voiceService.activateAccess(code);
 
       await reloadVoiceSettings();
       await refreshKeyStatus();

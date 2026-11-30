@@ -19,7 +19,7 @@ function SettingsContent() {
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-2xl px-5 py-5">
+      <div className="mx-auto max-w-2xl px-6 py-6">
         <Tabs value={tab} onValueChange={setTab}>
           <TabsList className="mb-4 w-full">
             <TabsTrigger value="voice">

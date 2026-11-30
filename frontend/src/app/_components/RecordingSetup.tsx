@@ -1,16 +1,19 @@
 import { CalendarDays, ChevronLeft, ChevronRight } from "lucide-react";
-import { useRouter } from "next/navigation";
 import { useState } from "react";
 
-import { AgendaRow, agendaTime } from "@/components/AgendaRow";
+import { AgendaRow } from "@/components/AgendaRow";
+import { MeetingBrief } from "@/components/MeetingBrief";
 import { Button } from "@/components/ui/button";
+import { navigateWorkspace } from "@/components/WorkspaceLink";
 import { useCalendar } from "@/contexts/CalendarContext";
 import { useMeetings } from "@/contexts/MeetingContext";
 import {
-  meetingPlatform,
   calendarPhase,
   calendarTimeLeft,
   eventsToday,
+  formatAgendaTime,
+  formatShortPhoenixDay,
+  meetingPlatform,
   RECORDING_MODES,
 } from "@/lib/recording-context";
 import type { CalendarEvent, RecordingMode } from "@/types/voice";
@@ -53,23 +56,25 @@ export function RecordingSetup({
   onEventChange: (event: CalendarEvent) => void;
 }) {
   const { snapshot, error, now, checked } = useCalendar();
-  const router = useRouter();
   const { meetings } = useMeetings();
   const [selectedDay, setSelectedDay] = useState<number | null>(null);
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const days = 86_400_000;
   const displayDay = selectedDay ?? now;
   const events = eventsToday(snapshot?.events ?? [], new Date(displayDay));
 
-  const formatDay = (value: number) =>
-    new Date(value).toLocaleDateString("en-US", {
-      timeZone: "America/Phoenix",
-      weekday: "short",
-      month: "short",
-      day: "numeric",
-    });
+  const selectedToday =
+    formatShortPhoenixDay(displayDay) === formatShortPhoenixDay(now);
 
-  const selectedToday = formatDay(displayDay) === formatDay(now);
   const scheduled = snapshot?.events ?? [];
+
+  const toggleEvent = (id: string) =>
+    setSelectedEventId((current) => (current === id ? null : id));
+
+  const changeDay = (day: number | null) => {
+    setSelectedDay(day);
+    setSelectedEventId(null);
+  };
 
   return (
     <div className="space-y-4">
@@ -77,7 +82,9 @@ export function RecordingSetup({
         <div className="flex items-center justify-between">
           <h2 className="flex items-center gap-2 text-sm font-medium">
             <CalendarDays className="size-4" />
-            {selectedToday ? "Today’s meetings" : formatDay(displayDay)}
+            {selectedToday
+              ? "Today’s meetings"
+              : formatShortPhoenixDay(displayDay)}
           </h2>
           <div className="flex items-center">
             {!selectedToday && (
@@ -85,7 +92,7 @@ export function RecordingSetup({
                 type="button"
                 size="sm"
                 variant="ghost"
-                onClick={() => setSelectedDay(null)}
+                onClick={() => changeDay(null)}
               >
                 Today
               </Button>
@@ -99,10 +106,11 @@ export function RecordingSetup({
                 !scheduled.some(
                   (e) =>
                     Date.parse(e.start) < displayDay &&
-                    formatDay(Date.parse(e.start)) !== formatDay(displayDay)
+                    formatShortPhoenixDay(Date.parse(e.start)) !==
+                      formatShortPhoenixDay(displayDay)
                 )
               }
-              onClick={() => setSelectedDay(displayDay - days)}
+              onClick={() => changeDay(displayDay - days)}
             >
               <ChevronLeft />
             </Button>
@@ -115,10 +123,11 @@ export function RecordingSetup({
                 !scheduled.some(
                   (e) =>
                     Date.parse(e.start) > displayDay &&
-                    formatDay(Date.parse(e.start)) !== formatDay(displayDay)
+                    formatShortPhoenixDay(Date.parse(e.start)) !==
+                      formatShortPhoenixDay(displayDay)
                 )
               }
-              onClick={() => setSelectedDay(displayDay + days)}
+              onClick={() => changeDay(displayDay + days)}
             >
               <ChevronRight />
             </Button>
@@ -132,57 +141,78 @@ export function RecordingSetup({
           );
 
           const ended = phase === "ended";
+          const isSelected = selectedEventId === item.id;
 
           return (
-            <AgendaRow
-              key={item.id}
-              title={item.title}
-              time={agendaTime(item.start)}
-              muted={ended}
-              detail={meetingPlatform(item.location) ?? item.location}
-              status={
-                phase === "current"
-                  ? calendarTimeLeft(item.end, now)
-                  : ended
-                    ? recording
-                      ? "Ended"
-                      : "No linked recording"
-                    : undefined
-              }
-              actions={
-                <>
-                  {recording && (
+            <div key={item.id} className="space-y-2">
+              <AgendaRow
+                title={item.title}
+                time={formatAgendaTime(item.start)}
+                muted={ended}
+                detail={meetingPlatform(item.location) ?? item.location}
+                selected={isSelected}
+                onSelect={() => toggleEvent(item.id)}
+                status={
+                  phase === "current"
+                    ? calendarTimeLeft(item.end, now)
+                    : ended
+                      ? recording
+                        ? "Ended"
+                        : "No linked recording"
+                      : undefined
+                }
+                actions={
+                  <>
                     <Button
                       type="button"
                       size="sm"
                       variant="ghost"
-                      onClick={() =>
-                        router.push(
-                          `/meeting-details?id=${encodeURIComponent(recording.id)}`
-                        )
-                      }
+                      aria-expanded={isSelected}
+                      onClick={() => toggleEvent(item.id)}
                     >
-                      View recording
+                      Prep
                     </Button>
-                  )}
-                  {!ended && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={!canStart}
-                      onClick={() => {
-                        if (calendarPhase(item, Date.now()) !== "ended") {
-                          onEventChange(item);
+                    {recording && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          navigateWorkspace(
+                            `/meeting-details?id=${encodeURIComponent(recording.id)}`
+                          )
                         }
-                      }}
-                    >
-                      Start
-                    </Button>
-                  )}
-                </>
-              }
-            />
+                      >
+                        View recording
+                      </Button>
+                    )}
+                    {!ended && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={!canStart}
+                        onClick={() => {
+                          if (calendarPhase(item, Date.now()) !== "ended") {
+                            onEventChange(item);
+                          }
+                        }}
+                      >
+                        Start
+                      </Button>
+                    )}
+                  </>
+                }
+              />
+              {isSelected && (
+                <div className="rounded-lg border bg-muted/20 p-3">
+                  <MeetingBrief
+                    key={`event:${item.id}`}
+                    itemKey={`event:${item.id}`}
+                  />
+                </div>
+              )}
+            </div>
           );
         })}
         {error && (

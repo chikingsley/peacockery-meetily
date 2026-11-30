@@ -1,14 +1,19 @@
 "use client";
 
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { isTauri } from "@tauri-apps/api/core";
 import { CircleCheck, CloudUpload, TriangleAlert } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { toast } from "sonner";
 
+import {
+  SettingsSection,
+  ToggleRow,
+} from "@/components/settings/SettingsParts";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { errorMessage } from "@/services/voiceService";
+import { errorMessage, voiceService } from "@/services/voiceService";
+import type { PublicationStatus } from "@/types/voice";
 
 export function usePublicationDefault() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
@@ -16,7 +21,8 @@ export function usePublicationDefault() {
     let active = true;
 
     if (isTauri()) {
-      void invoke<boolean>("publication_default")
+      void voiceService
+        .getPublicationDefault()
         .then((value) => {
           if (active) {
             setEnabled(value);
@@ -43,22 +49,18 @@ export function usePublicationDefault() {
 export function PublicationChoice({
   enabled,
   onChange,
-  global = false,
 }: {
   enabled: boolean | null;
   onChange: (enabled: boolean) => void;
-  global?: boolean;
 }) {
+  const id = useId();
+
   return (
     <div className="space-y-2 rounded-lg border p-4">
       <div className="flex items-center justify-between gap-4">
-        <Label htmlFor="publish-to-cica">
-          {global
-            ? "Publish New Meetings to CICA Meetings Portal"
-            : "Publish to CICA Meetings Portal"}
-        </Label>
+        <Label htmlFor={id}>Publish to CICA Meetings Portal</Label>
         <Switch
-          id="publish-to-cica"
+          id={id}
           checked={enabled ?? false}
           disabled={enabled === null}
           onCheckedChange={onChange}
@@ -69,16 +71,12 @@ export function PublicationChoice({
         notes and transcript. Anyone with the CICA site link can read and play
         published meetings. Turn off for a private recording.
       </p>
-      {global && (
-        <p className="text-xs text-muted-foreground">
-          Applies to new meetings. Each recording has its own switch.
-        </p>
-      )}
     </div>
   );
 }
 
 export function PublicationSettings() {
+  const id = useId();
   const { enabled, setEnabled } = usePublicationDefault();
   const [saving, setSaving] = useState(false);
 
@@ -86,7 +84,7 @@ export function PublicationSettings() {
     setSaving(true);
 
     try {
-      await invoke("publication_set_default", { enabled: next });
+      await voiceService.setPublicationDefault(next);
       setEnabled(next);
     } catch (error) {
       toast.error("Publishing preference needs attention", {
@@ -98,29 +96,17 @@ export function PublicationSettings() {
   };
 
   return (
-    <PublicationChoice
-      global
-      enabled={saving ? null : enabled}
-      onChange={(next) => void save(next)}
-    />
+    <SettingsSection title="CICA Meetings Portal">
+      <ToggleRow
+        id={id}
+        label="Publish new meetings to CICA Meetings Portal"
+        description="Audio is uploaded after recording. The website generates the shared notes and transcript. Anyone with the CICA site link can read and play published meetings. Applies to new meetings; each recording also has its own switch."
+        checked={enabled ?? false}
+        disabled={saving || enabled === null}
+        onChange={(next) => void save(next)}
+      />
+    </SettingsSection>
   );
-}
-
-interface PublicationStatus {
-  state:
-    | "held"
-    | "approved"
-    | "queued"
-    | "uploading"
-    | "processing"
-    | "published"
-    | "linked"
-    | "partial"
-    | "failed";
-  bytes_sent: number;
-  total_bytes: number;
-  error: string | null;
-  url: string | null;
 }
 
 export function PublicationProgress({ meetingId }: { meetingId: string }) {
@@ -138,10 +124,7 @@ export function PublicationProgress({ meetingId }: { meetingId: string }) {
       reading = true;
 
       try {
-        const value = await invoke<PublicationStatus | null>(
-          "publication_status",
-          { meetingId }
-        );
+        const value = await voiceService.getPublicationStatus(meetingId);
 
         if (active) {
           setStatus(value);
@@ -171,7 +154,7 @@ export function PublicationProgress({ meetingId }: { meetingId: string }) {
 
   const retry = async () => {
     try {
-      await invoke("publication_retry", { meetingId });
+      await voiceService.retryPublication(meetingId);
       setStatus((current) =>
         current ? { ...current, state: "queued", error: null } : null
       );
@@ -184,7 +167,7 @@ export function PublicationProgress({ meetingId }: { meetingId: string }) {
 
   const open = async () => {
     try {
-      await invoke("publication_open", { meetingId });
+      await voiceService.openPublication(meetingId);
     } catch (error_) {
       toast.error("Open the CICA website", {
         description: errorMessage(error_),
