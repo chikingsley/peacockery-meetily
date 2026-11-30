@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
-import type { CalendarEvent } from "@/types/voice";
+import type { AudioDevice, CalendarEvent } from "@/types/voice";
 
+import { systemDevices } from "./audio-devices";
 import {
   callContacts,
   calendarPhase,
@@ -122,4 +123,19 @@ test("Phoenix date and time helpers format in America/Phoenix without DST", () =
   expect(phoenixDateTimeToIso("2026-11-16T09:30")).toBe(
     "2026-11-16T16:30:00.000Z"
   );
+});
+
+test("systemDevices orders all-system loopback first, then Chrome, then endpoints", () => {
+  const devices: AudioDevice[] = [
+    { name: "Speakers (Realtek)", device_type: "Output" },
+    { name: "app:chrome", device_type: "Output", label: "Chrome" },
+    { name: "Microphone", device_type: "Input" },
+    { name: "app:system", device_type: "Output", label: "All computer audio" },
+  ];
+
+  expect(systemDevices(devices).map((d) => d.name)).toEqual([
+    "app:system",
+    "app:chrome",
+    "Speakers (Realtek)",
+  ]);
 });

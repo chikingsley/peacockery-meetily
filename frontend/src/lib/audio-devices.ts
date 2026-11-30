@@ -1,4 +1,4 @@
-import { CHROME_APP_DEVICE } from "@/types/voice";
+import { ALL_SYSTEM_DEVICE, CHROME_APP_DEVICE } from "@/types/voice";
 import type { AudioDevice } from "@/types/voice";
 
 /** Selection value sent to Rust: the device name plus its direction, e.g. "Headset (Jabra) (input)". */
@@ -40,13 +40,21 @@ export function inputDevices(devices: AudioDevice[]): AudioDevice[] {
   return devices.filter((d) => d.device_type === "Input");
 }
 
-/** System sources with the Chrome app pseudo device first. */
+/** System sources with `app:system` first, then `app:chrome`, then endpoints. */
 export function systemDevices(devices: AudioDevice[]): AudioDevice[] {
+  const rank = (name: string) => {
+    if (name === ALL_SYSTEM_DEVICE) {
+      return 2;
+    }
+
+    if (name === CHROME_APP_DEVICE) {
+      return 1;
+    }
+
+    return 0;
+  };
+
   return devices
     .filter((d) => d.device_type === "Output")
-    .toSorted(
-      (a, b) =>
-        Number(b.name === CHROME_APP_DEVICE) -
-        Number(a.name === CHROME_APP_DEVICE)
-    );
+    .toSorted((a, b) => rank(b.name) - rank(a.name));
 }

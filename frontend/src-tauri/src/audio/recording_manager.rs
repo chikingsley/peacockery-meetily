@@ -13,7 +13,7 @@ use super::levels::LevelsCallback;
 use super::pipeline::{AudioPipelineManager, PipelineOutputs, PipelineStats};
 use super::recording_saver::{MeetingTarget, RecordingSaver};
 use super::recording_state::{AudioChunk, RecordingState};
-use super::stream::{AudioStream, AudioStreamManager, SystemSource};
+use super::stream::{AudioStream, AudioStreamManager, SystemSource, SystemStream};
 use crate::live::{channels_for, report_unavailable, LiveConfig, LiveManager, LiveSink};
 
 /// Live transcription for a recording; `client` is `Err(message)` when it cannot run
@@ -44,6 +44,8 @@ pub struct RecordingManager {
     live: Option<LiveManager>,
     device_monitor: AudioDeviceMonitor,
     device_event_receiver: Option<mpsc::UnboundedReceiver<MicDisconnected>>,
+    system_error_sender: mpsc::UnboundedSender<String>,
+    system_error_receiver: Option<mpsc::UnboundedReceiver<String>>,
 }
 
 // SAFETY: the cpal streams inside `AudioStreamManager` are only touched through the
@@ -67,9 +69,14 @@ impl RecordingManager {
 
         // Streams first (into the not-yet-ready pipeline, chunks are skipped), so the live
         // sessions know which sources exist.
+        let (system_error_sender, system_error_receiver) = mpsc::unbounded_channel::<String>();
         let mut stream_manager = AudioStreamManager::new(state.clone());
         if let Err(e) = stream_manager
-            .start_streams(microphone_device.clone(), system_source)
+            .start_streams(
+                microphone_device.clone(),
+                system_source,
+                Some(system_error_sender.clone()),
+            )
             .await
         {
             state.stop_recording();
@@ -134,6 +141,8 @@ impl RecordingManager {
             live: live_manager,
             device_monitor,
             device_event_receiver: Some(device_event_receiver),
+            system_error_sender,
+            system_error_receiver: Some(system_error_receiver),
         })
     }
 
@@ -233,6 +242,19 @@ impl RecordingManager {
         self.device_event_receiver.take()
     }
 
+    pub fn has_system(&self) -> bool {
+        self.stream_manager.has_system()
+    }
+
+    /// Hand the runtime system-error stream to the background recovery task.
+    pub fn take_system_error_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<String>> {
+        self.system_error_receiver.take()
+    }
+
+    pub fn system_error_sender(&self) -> mpsc::UnboundedSender<String> {
+        self.system_error_sender.clone()
+    }
+
     /// Take the mic stream out for hot-swap so the caller can tear it down without
     /// holding `RECORDING_MANAGER`. System audio keeps running.
     pub fn take_mic_stream_for_swap(&mut self) -> Option<AudioStream> {
@@ -243,6 +265,16 @@ impl RecordingManager {
     pub fn set_mic_stream_after_swap(&mut self, stream: AudioStream, device: Arc<AudioDevice>) {
         self.stream_manager.set_mic_stream(stream);
         self.device_monitor.notify_mic_swapped(device.name.clone());
+    }
+
+    /// Take the system stream out for recovery outside `RECORDING_MANAGER`.
+    pub fn take_system_stream_for_swap(&mut self) -> Option<SystemStream> {
+        self.stream_manager.take_system_stream()
+    }
+
+    /// Install the replacement system stream after recovery.
+    pub fn set_system_stream_after_swap(&mut self, stream: SystemStream) {
+        self.stream_manager.set_system_stream(stream);
     }
 
     pub fn get_state(&self) -> &Arc<RecordingState> {

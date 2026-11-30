@@ -72,6 +72,17 @@ impl AppLoopbackCapture {
             .map(|inner| AppLoopbackCapture { _inner: inner })
     }
 
+    /// Starts capturing all system render audio from every process except `pid` and its child
+    /// tree, regardless of which physical playback endpoint each application uses.
+    pub fn start_system_excluding(
+        pid: u32,
+        on_samples: impl FnMut(&[f32]) + Send + 'static,
+        on_error: impl FnMut(String) + Send + 'static,
+    ) -> Result<AppLoopbackCapture, AppLoopbackError> {
+        imp::Capture::start_system_excluding(pid, on_samples, on_error)
+            .map(|inner| AppLoopbackCapture { _inner: inner })
+    }
+
     /// Stops the stream and joins the capture thread (consuming `self` drops it).
     pub fn stop(self) {}
 }
@@ -207,5 +218,7 @@ mod tests {
         assert_eq!(find_process_tree_root("chrome.exe"), None);
         let result = AppLoopbackCapture::start(1, |_| {}, |_| {});
         assert!(matches!(result, Err(AppLoopbackError::Unsupported)));
+        let sys_result = AppLoopbackCapture::start_system_excluding(1, |_| {}, |_| {});
+        assert!(matches!(sys_result, Err(AppLoopbackError::Unsupported)));
     }
 }

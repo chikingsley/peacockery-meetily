@@ -78,7 +78,8 @@ export const RECORDING_MODES: {
   {
     value: "in_person",
     label: "In person",
-    description: "Microphone only. Separates the people speaking in the room.",
+    description:
+      "Microphone and computer audio mixed together. Separates all speakers in the room and on the call.",
   },
   {
     value: "online",

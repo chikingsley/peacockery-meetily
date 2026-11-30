@@ -1,2 +1,4 @@
-- Defaulted the Calls page "Publish to CICA Meetings Portal" setting to off while keeping the per-call toggle available when a call should be published.
-- Staged finished Meetily transcripts (`uploading`, `processing`, and `published` uploads with `end:` review revisions) so portal sync uses Meetily's completed transcript without re-transcribing audio.
+- Switched default Windows computer-audio capture to system-wide process loopback excluding Meetily (`app:system`) so audio from Teams, Chrome, and Bluetooth headsets (including Jabra HFP/A2DP switches) is captured reliably regardless of output device changes.
+- Enabled computer-audio capture across all recording modes (`In person`, `Online`, and `Phone`), fixed WASAPI endpoint fallback to prefer the native shared-mode mix format (`0x88890008` fix), and added automatic runtime system-stream recovery plus immediate error alerts if computer audio cannot start.
+- Reduced audio monitor contention during calls by polling input devices only every 5 seconds and recognizing Jabra/headset Bluetooth devices.
+- Guarded `install-cica.sh` so installer runs abort when a recording is active on CICA unless `--force` is given.

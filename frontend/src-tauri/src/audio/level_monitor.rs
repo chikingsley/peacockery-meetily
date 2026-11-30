@@ -61,7 +61,7 @@ pub async fn start_monitoring<R: Runtime>(
         None => None,
     };
     let system = match &system_source {
-        Some(source) => match SystemStream::open(source, state.clone()).await {
+        Some(source) => match SystemStream::open(source, state.clone(), None).await {
             Ok(stream) => Some(stream),
             Err(e) => {
                 state.stop_recording();

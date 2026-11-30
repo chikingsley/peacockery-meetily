@@ -73,7 +73,8 @@ export interface AudioDevice {
   label?: string | null;
 }
 
-/** Pseudo system device: process-tree loopback of Chrome (Google Voice PWA). */
+/** Pseudo system devices: system-wide process loopback and Chrome process-tree loopback. */
+export const ALL_SYSTEM_DEVICE = "app:system";
 export const CHROME_APP_DEVICE = "app:chrome";
 
 export interface StartRecordingResult {

@@ -65,15 +65,39 @@ impl DeviceDiscovery {
 
 static DISCOVERY: LazyLock<DeviceDiscovery> =
     LazyLock::new(|| DeviceDiscovery::new(Duration::from_secs(10)));
+static INPUT_DISCOVERY: LazyLock<DeviceDiscovery> =
+    LazyLock::new(|| DeviceDiscovery::new(Duration::from_secs(10)));
 
 pub async fn list_audio_devices() -> Result<Vec<AudioDevice>> {
     DISCOVERY.scan(enumerate_audio_devices).await
+}
+
+pub async fn list_input_devices() -> Result<Vec<AudioDevice>> {
+    INPUT_DISCOVERY.scan(enumerate_input_devices).await
+}
+
+fn enumerate_input_devices() -> Result<Vec<AudioDevice>> {
+    let mut devices = Vec::new();
+    #[cfg(target_os = "windows")]
+    let host = cpal::host_from_id(cpal::HostId::Wasapi).unwrap_or_else(|_| cpal::default_host());
+    #[cfg(not(target_os = "windows"))]
+    let host = cpal::default_host();
+
+    if let Ok(inputs) = host.input_devices() {
+        for device in inputs {
+            if let Ok(name) = device.name() {
+                devices.push(AudioDevice::new(name, DeviceType::Input));
+            }
+        }
+    }
+    Ok(devices)
 }
 
 fn enumerate_audio_devices() -> Result<Vec<AudioDevice>> {
     let host = cpal::default_host();
 
     // Platform-specific device enumeration
+    #[cfg_attr(target_os = "windows", allow(unused_mut))]
     let mut devices = {
         #[cfg(target_os = "windows")]
         {
@@ -86,7 +110,8 @@ fn enumerate_audio_devices() -> Result<Vec<AudioDevice>> {
         }
     };
 
-    // Add any additional devices from the default host
+    // Add any additional devices from the default host on non-Windows platforms.
+    #[cfg(not(target_os = "windows"))]
     if let Ok(other_devices) = host.devices() {
         for device in other_devices {
             if let Ok(name) = device.name() {

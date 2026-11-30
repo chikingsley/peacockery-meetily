@@ -7,10 +7,10 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::devices::{list_audio_devices, AudioDevice};
+use super::devices::{list_input_devices, AudioDevice};
 
-/// How often the device list is read.
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the input device list is polled during active recording.
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The monitored microphone has been missing for its disconnect threshold.
 #[derive(Debug, Clone)]
@@ -28,10 +28,23 @@ struct MonitoredMic {
 
 impl MonitoredMic {
     fn new(name: String) -> Self {
-        // Heuristic: Bluetooth devices drop out briefly, so they get more grace.
+        // Heuristic: Bluetooth and wireless headsets drop out briefly, so they get more grace.
         let lower = name.to_lowercase();
-        let is_bluetooth =
-            lower.contains("airpods") || lower.contains("bluetooth") || lower.contains("wireless");
+        let is_bluetooth = [
+            "airpods",
+            "bluetooth",
+            "wireless",
+            "jabra",
+            "headset",
+            "hands-free",
+            "bose",
+            "sony",
+            "beats",
+            "buds",
+            "galaxy",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
         Self {
             name,
             consecutive_missing: 0,
@@ -121,7 +134,7 @@ impl AudioDeviceMonitor {
                 event_sender,
                 mailbox,
                 POLL_INTERVAL,
-                list_audio_devices,
+                list_input_devices,
             )
             .await;
         }));
@@ -190,6 +203,10 @@ mod tests {
         let airpods = MonitoredMic::new("John's AirPods Pro".to_string());
         assert!(airpods.is_bluetooth);
         assert_eq!(airpods.disconnect_threshold(), 3);
+
+        let jabra = MonitoredMic::new("Headset (Jabra Evolve 65 SE)".to_string());
+        assert!(jabra.is_bluetooth);
+        assert_eq!(jabra.disconnect_threshold(), 3);
 
         let builtin = MonitoredMic::new("Built-in Microphone".to_string());
         assert!(!builtin.is_bluetooth);

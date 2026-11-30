@@ -13,6 +13,10 @@ pub enum RecordingMode {
 
 impl RecordingMode {
     pub fn captures_system(self) -> bool {
+        let _ = self;
+        true
+    }
+    pub fn expects_system_audio(self) -> bool {
         self != Self::InPerson
     }
     pub fn live_mode(self) -> LiveMode {
@@ -111,11 +115,13 @@ pub async fn get_recording_calendar(
 mod tests {
     use super::*;
     #[test]
-    fn room_uses_only_mic_and_diarized_mix_calls_capture_both() {
-        assert!(!RecordingMode::InPerson.captures_system());
+    fn every_mode_captures_system_and_in_person_uses_mixed_live_mode() {
+        assert!(RecordingMode::InPerson.captures_system());
+        assert!(!RecordingMode::InPerson.expects_system_audio());
         assert_eq!(RecordingMode::InPerson.live_mode(), LiveMode::Mixed);
         for mode in [RecordingMode::Online, RecordingMode::Phone] {
             assert!(mode.captures_system());
+            assert!(mode.expects_system_audio());
             assert_eq!(mode.live_mode(), LiveMode::Split);
         }
     }

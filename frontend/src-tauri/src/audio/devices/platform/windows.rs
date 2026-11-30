@@ -184,9 +184,15 @@ pub fn get_windows_device(
                     info!("Checking output device: {}", name);
                     // Check if the device name contains our base name
                     if name == base_name || name.contains(base_name) {
-                        // info!("Found matching output device: {}", name);
-
-                        // For output devices, we want to use them in loopback mode
+                        // Prefer WASAPI's native shared-mode mix format first so HFP/Bluetooth
+                        // or multi-rate endpoints never fail initialization with 0x88890008.
+                        if let Ok(default_config) = device.default_output_config() {
+                            info!(
+                                "Using default output config for '{}': {:?}",
+                                name, default_config
+                            );
+                            return Ok((device, default_config));
+                        }
                         if let Ok(supported_configs) = device.supported_output_configs() {
                             let configs: Vec<_> = supported_configs.collect();
                             if configs.is_empty() {
@@ -195,9 +201,6 @@ pub fn get_windows_device(
                                     name
                                 );
                             } else {
-                                // info!("Found {} supported output configurations", configs.len());
-
-                                // Try to find a config that supports f32 format with 2 channels (stereo)
                                 for config in &configs {
                                     if config.sample_format() == cpal::SampleFormat::F32
                                         && config.channels() == 2
@@ -207,19 +210,13 @@ pub fn get_windows_device(
                                         return Ok((device, config));
                                     }
                                 }
-
-                                // Then try any F32 format
                                 for config in &configs {
                                     if config.sample_format() == cpal::SampleFormat::F32 {
                                         let config = config.with_max_sample_rate();
-                                        // info!("Using F32 output config: {:?}", config);
                                         return Ok((device, config));
                                     }
                                 }
-
-                                // Finally, use the first available config
                                 let config = configs[0].with_max_sample_rate();
-                                // info!("Using fallback output config: {:?}", config);
                                 return Ok((device, config));
                             }
                         } else {
@@ -227,12 +224,6 @@ pub fn get_windows_device(
                                 "Could not enumerate supported configurations for device: {}",
                                 name
                             );
-                        }
-
-                        // If we couldn't get supported configs, try default
-                        if let Ok(default_config) = device.default_output_config() {
-                            // info!("Using default output config: {:?}", default_config);
-                            return Ok((device, default_config));
                         }
                     }
                 }

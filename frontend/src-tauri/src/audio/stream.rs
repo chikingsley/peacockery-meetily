@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::capture::AudioCapture;
-use super::devices::{get_device_and_config, AudioDevice};
+use super::devices::{default_output_device, get_device_and_config, AudioDevice};
 use super::recording_state::{DeviceType, RecordingState};
 
 /// One cpal input stream (a capture device, or a render device opened as WASAPI loopback).
@@ -26,6 +26,16 @@ impl AudioStream {
         state: Arc<RecordingState>,
         device_type: DeviceType,
     ) -> Result<Self> {
+        Self::create_with_system_error(device, state, device_type, None).await
+    }
+
+    /// Open and start a cpal stream with an optional recovery channel for system errors.
+    pub async fn create_with_system_error(
+        device: Arc<AudioDevice>,
+        state: Arc<RecordingState>,
+        device_type: DeviceType,
+        system_error_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<Self> {
         info!(
             "Creating {:?} stream for device: {}",
             device_type, device.name
@@ -38,13 +48,16 @@ impl AudioStream {
             config.sample_format()
         );
 
-        let capture = AudioCapture::new(
+        let mut capture = AudioCapture::new(
             device.clone(),
             state,
             config.sample_rate().0,
             config.channels(),
             device_type,
         );
+        if let Some(tx) = system_error_tx {
+            capture.set_system_error_sender(tx);
+        }
         let stream = Self::build_stream(&cpal_device, &config, capture)?;
         stream.play()?;
         info!("Stream started for device: {}", device.name);
@@ -155,16 +168,24 @@ impl AudioStream {
     }
 }
 
+/// Name of the pseudo system device: system-wide process loopback excluding this app.
+pub const ALL_SYSTEM_DEVICE: &str = "app:system";
+pub const ALL_SYSTEM_LABEL: &str = "All computer audio (recommended)";
+const ALL_SYSTEM_UNSUPPORTED: &str =
+    "System-wide process audio capture needs Windows 10 build 20348 or newer";
+
 /// Name of the pseudo system device: process-tree loopback of Google Chrome.
 pub const CHROME_APP_DEVICE: &str = "app:chrome";
 pub const CHROME_APP_LABEL: &str = "Google Chrome app audio (Google Voice)";
 const CHROME_EXE: &str = "chrome.exe";
-pub const CHROME_NOT_RUNNING: &str = "Google Chrome is not running — open Google Voice first";
+pub const CHROME_NOT_RUNNING: &str = "Google Chrome is not running - open Google Voice first";
 const CHROME_UNSUPPORTED: &str = "Google Chrome app audio needs Windows 10 build 20348 or newer";
 
 /// Where system audio comes from.
 #[derive(Debug, Clone)]
 pub enum SystemSource {
+    /// System-wide process loopback excluding Meetily's own process tree.
+    AllSystemAudio,
     /// A render endpoint opened as WASAPI loopback (Linux: a monitor source).
     Endpoint(Arc<AudioDevice>),
     /// Process-tree loopback of the Chrome browser (Google Voice PWA).
@@ -172,9 +193,11 @@ pub enum SystemSource {
 }
 
 impl SystemSource {
-    /// `app:chrome` → `ChromeApp`, anything else is an endpoint.
+    /// `app:system` -> `AllSystemAudio`, `app:chrome` -> `ChromeApp`, else `Endpoint`.
     pub fn for_device(device: Arc<AudioDevice>) -> Self {
-        if device.name == CHROME_APP_DEVICE {
+        if device.name == ALL_SYSTEM_DEVICE {
+            SystemSource::AllSystemAudio
+        } else if device.name == CHROME_APP_DEVICE {
             SystemSource::ChromeApp
         } else {
             SystemSource::Endpoint(device)
@@ -184,6 +207,13 @@ impl SystemSource {
     /// Fails early when the source cannot be opened (Chrome not running / unsupported OS).
     pub fn check(&self) -> Result<()> {
         match self {
+            SystemSource::AllSystemAudio => {
+                if app_loopback::is_supported() {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!(ALL_SYSTEM_UNSUPPORTED))
+                }
+            }
             SystemSource::Endpoint(_) => Ok(()),
             SystemSource::ChromeApp => chrome_root_pid().map(|_| ()),
         }
@@ -200,18 +230,67 @@ fn chrome_root_pid() -> Result<u32> {
 
 /// A running system-audio capture.
 pub enum SystemStream {
+    AllSystem(app_loopback::AppLoopbackCapture),
     Endpoint(AudioStream),
     ChromeApp(app_loopback::AppLoopbackCapture),
 }
 
 impl SystemStream {
-    pub async fn open(source: &SystemSource, state: Arc<RecordingState>) -> Result<Self> {
+    pub async fn open(
+        source: &SystemSource,
+        state: Arc<RecordingState>,
+        on_system_error: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<Self> {
         match source {
-            SystemSource::Endpoint(device) => {
-                AudioStream::create(device.clone(), state, DeviceType::System)
-                    .await
-                    .map(SystemStream::Endpoint)
+            SystemSource::AllSystemAudio => {
+                let pid = std::process::id();
+                info!(
+                    "Capturing all computer audio via process loopback (excluding pid {})",
+                    pid
+                );
+                let device = Arc::new(AudioDevice::new(
+                    ALL_SYSTEM_DEVICE.to_string(),
+                    super::devices::DeviceType::Output,
+                ));
+                let mut capture = AudioCapture::new(
+                    device,
+                    state,
+                    app_loopback::SAMPLE_RATE,
+                    1,
+                    DeviceType::System,
+                );
+                if let Some(tx) = on_system_error {
+                    capture.set_system_error_sender(tx);
+                }
+                let on_error = capture.clone();
+                let started = tokio::task::spawn_blocking(move || {
+                    app_loopback::AppLoopbackCapture::start_system_excluding(
+                        pid,
+                        move |samples| capture.process_audio_data(samples),
+                        move |message| on_error.report_source_ended(&message),
+                    )
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("All-system audio task failed: {}", e))?;
+                match started {
+                    Ok(capture) => Ok(SystemStream::AllSystem(capture)),
+                    Err(app_loopback::AppLoopbackError::Unsupported) => {
+                        Err(anyhow::anyhow!(ALL_SYSTEM_UNSUPPORTED))
+                    }
+                    Err(e) => Err(anyhow::anyhow!(
+                        "Could not capture all computer audio: {}",
+                        e
+                    )),
+                }
             }
+            SystemSource::Endpoint(device) => AudioStream::create_with_system_error(
+                device.clone(),
+                state,
+                DeviceType::System,
+                on_system_error,
+            )
+            .await
+            .map(SystemStream::Endpoint),
             SystemSource::ChromeApp => {
                 let pid = chrome_root_pid()?;
                 info!("Capturing Google Chrome process tree (root pid {})", pid);
@@ -256,6 +335,11 @@ impl SystemStream {
 
     pub fn stop(self) -> Result<()> {
         match self {
+            SystemStream::AllSystem(capture) => {
+                capture.stop();
+                info!("All-system audio capture stopped");
+                Ok(())
+            }
             SystemStream::Endpoint(stream) => stream.stop(),
             SystemStream::ChromeApp(capture) => {
                 capture.stop();
@@ -285,13 +369,32 @@ impl AudioStreamManager {
         }
     }
 
+    async fn open_system_with_timeout(
+        source: &SystemSource,
+        state: Arc<RecordingState>,
+        on_system_error: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<SystemStream> {
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            SystemStream::open(source, state, on_system_error),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(anyhow::anyhow!(
+                "System audio capture did not start within 15 s"
+            )),
+        }
+    }
+
     /// Start the mic and the system source. A failing mic fails the start; a failing
-    /// system source does too when it is the Chrome capture (the user picked it on purpose),
-    /// while a failing endpoint only logs (the call is still recorded from the mic).
+    /// Chrome capture fails the start (chosen explicitly); a failing `AllSystemAudio`
+    /// falls back to the default output endpoint before logging and continuing mic-only.
     pub async fn start_streams(
         &mut self,
         microphone_device: Option<Arc<AudioDevice>>,
         system_source: Option<SystemSource>,
+        on_system_error: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> Result<()> {
         if let Some(mic_device) = microphone_device {
             info!("Creating microphone stream: {}", mic_device.name);
@@ -300,21 +403,35 @@ impl AudioStreamManager {
             self.microphone_stream = Some(stream);
         }
         if let Some(source) = system_source {
-            match tokio::time::timeout(
-                Duration::from_secs(15),
-                SystemStream::open(&source, self.state.clone()),
+            match Self::open_system_with_timeout(
+                &source,
+                self.state.clone(),
+                on_system_error.clone(),
             )
             .await
             {
-                Ok(Ok(stream)) => self.system_stream = Some(stream),
-                Ok(Err(e)) if matches!(source, SystemSource::ChromeApp) => return Err(e),
-                Ok(Err(e)) => warn!("Failed to create system audio stream: {}", e),
-                Err(_) if matches!(source, SystemSource::ChromeApp) => {
-                    return Err(anyhow::anyhow!(
-                        "Google Chrome audio capture did not start within 15 s"
-                    ))
+                Ok(stream) => self.system_stream = Some(stream),
+                Err(e) if matches!(source, SystemSource::ChromeApp) => return Err(e),
+                Err(e) if matches!(source, SystemSource::AllSystemAudio) => {
+                    warn!(
+                        "All-system loopback failed ({}); trying default output endpoint",
+                        e
+                    );
+                    if let Ok(device) = default_output_device() {
+                        let fallback = SystemSource::Endpoint(Arc::new(device));
+                        match Self::open_system_with_timeout(
+                            &fallback,
+                            self.state.clone(),
+                            on_system_error,
+                        )
+                        .await
+                        {
+                            Ok(stream) => self.system_stream = Some(stream),
+                            Err(err) => warn!("Fallback output endpoint failed: {}", err),
+                        }
+                    }
                 }
-                Err(_) => warn!("System audio stream did not start within 15 s"),
+                Err(e) => warn!("Failed to create system audio stream: {}", e),
             }
         }
         if self.microphone_stream.is_none() && self.system_stream.is_none() {
@@ -363,6 +480,16 @@ impl AudioStreamManager {
     /// Set a new microphone stream (used after hot-swap creation).
     pub fn set_mic_stream(&mut self, stream: AudioStream) {
         self.microphone_stream = Some(stream);
+    }
+
+    /// Take the system stream out for recovery outside the manager lock.
+    pub fn take_system_stream(&mut self) -> Option<SystemStream> {
+        self.system_stream.take()
+    }
+
+    /// Install a replacement system stream after recovery.
+    pub fn set_system_stream(&mut self, stream: SystemStream) {
+        self.system_stream = Some(stream);
     }
 }
 

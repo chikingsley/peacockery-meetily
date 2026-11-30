@@ -96,23 +96,61 @@ impl Capture {
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
+        Self::start_with_mode(pid, true, on_samples, on_error)
+    }
+
+    pub(crate) fn start_system_excluding(
+        pid: u32,
+        on_samples: impl FnMut(&[f32]) + Send + 'static,
+        on_error: impl FnMut(String) + Send + 'static,
+    ) -> Result<Capture, AppLoopbackError> {
+        Self::start_with_mode(pid, false, on_samples, on_error)
+    }
+
+    fn start_with_mode(
+        pid: u32,
+        include_tree: bool,
+        on_samples: impl FnMut(&[f32]) + Send + 'static,
+        on_error: impl FnMut(String) + Send + 'static,
+    ) -> Result<Capture, AppLoopbackError> {
         if !crate::is_supported() {
             return Err(AppLoopbackError::Unsupported);
         }
-        // SAFETY: OpenProcess/CreateEventW return owned handles or an error.
-        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
-            .map(OwnedHandle)
-            .map_err(|_| AppLoopbackError::ProcessNotFound(pid))?;
+        // Only watch target process exit when targeting an external process tree.
+        let process = if include_tree {
+            // SAFETY: OpenProcess returns an owned handle or an error.
+            Some(
+                unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+                    .map(OwnedHandle)
+                    .map_err(|_| AppLoopbackError::ProcessNotFound(pid))?,
+            )
+        } else {
+            None
+        };
+        // SAFETY: CreateEventW returns an owned handle or an error.
         let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
             .map(|handle| Arc::new(OwnedHandle(handle)))
             .map_err(|e| AppLoopbackError::Thread(format!("CreateEventW: {e}")))?;
 
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), AppLoopbackError>>(1);
         let thread_stop = Arc::clone(&stop_event);
+        let thread_name = if include_tree {
+            format!("app-loopback-{pid}")
+        } else {
+            format!("sys-loopback-{pid}")
+        };
         let thread = thread::Builder::new()
-            .name(format!("app-loopback-{pid}"))
+            .name(thread_name)
             .spawn(move || {
-                capture_thread(pid, process, thread_stop, ready_tx, on_samples, on_error)
+                capture_thread(
+                    pid,
+                    include_tree,
+                    process,
+                    thread_stop,
+                    ready_tx,
+                    on_samples,
+                    on_error,
+                )
             })
             .map_err(|e| AppLoopbackError::Thread(e.to_string()))?;
 
@@ -161,7 +199,8 @@ impl Drop for Capture {
 /// Runs COM init, stream setup, the capture loop and teardown on the capture thread.
 fn capture_thread(
     pid: u32,
-    process: OwnedHandle,
+    include_tree: bool,
+    process: Option<OwnedHandle>,
     stop_event: Arc<OwnedHandle>,
     ready_tx: mpsc::SyncSender<Result<(), AppLoopbackError>>,
     mut on_samples: impl FnMut(&[f32]),
@@ -173,13 +212,14 @@ fn capture_thread(
         ))));
         return;
     }
-    match open_stream(pid) {
+    match open_stream(pid, include_tree) {
         Err(e) => {
             let _ = ready_tx.send(Err(e));
         }
         Ok(stream) => {
             if ready_tx.send(Ok(())).is_ok() {
-                if let Err(message) = run_loop(pid, &stream, &process, &stop_event, &mut on_samples)
+                if let Err(message) =
+                    run_loop(pid, &stream, process.as_ref(), &stop_event, &mut on_samples)
                 {
                     on_error(message);
                 }
@@ -197,9 +237,10 @@ struct Stream {
     event: wasapi::Handle,
 }
 
-fn open_stream(pid: u32) -> Result<Stream, AppLoopbackError> {
+fn open_stream(pid: u32, include_tree: bool) -> Result<Stream, AppLoopbackError> {
     let activation = |e: wasapi::WasapiError| AppLoopbackError::Activation(e.to_string());
-    let mut client = AudioClient::new_application_loopback_client(pid, true).map_err(activation)?;
+    let mut client =
+        AudioClient::new_application_loopback_client(pid, include_tree).map_err(activation)?;
     let format = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE as usize, 2, None);
     let mode = StreamMode::EventsShared {
         autoconvert: true,
@@ -222,27 +263,39 @@ fn open_stream(pid: u32) -> Result<Stream, AppLoopbackError> {
 fn run_loop(
     pid: u32,
     stream: &Stream,
-    process: &OwnedHandle,
+    process: Option<&OwnedHandle>,
     stop_event: &OwnedHandle,
     on_samples: &mut impl FnMut(&[f32]),
 ) -> Result<(), String> {
     const STOP: WAIT_EVENT = WAIT_OBJECT_0;
-    const PROCESS_EXIT: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
-    const PACKET: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 2);
+    const TARGET_SECOND: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
+    const TARGET_THIRD: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 2);
 
-    let handles = [stop_event.0, process.0, stream.event.as_handle()];
+    let (handles_with_proc, handles_without_proc);
+    let (handles, packet_wait) = match process {
+        Some(proc) => {
+            handles_with_proc = [stop_event.0, proc.0, stream.event.as_handle()];
+            (&handles_with_proc[..], TARGET_THIRD)
+        }
+        None => {
+            handles_without_proc = [stop_event.0, stream.event.as_handle()];
+            (&handles_without_proc[..], TARGET_SECOND)
+        }
+    };
     let mut bytes: Vec<u8> = Vec::new();
     let mut mono: Vec<f32> = Vec::new();
     loop {
-        // SAFETY: all three handles stay open for the duration of the wait.
-        let woke = unsafe { WaitForMultipleObjects(&handles, false, IDLE_WAIT_MS) };
+        // SAFETY: all handles in `handles` stay open for the duration of the wait.
+        let woke = unsafe { WaitForMultipleObjects(handles, false, IDLE_WAIT_MS) };
         match woke {
             STOP => return Ok(()),
-            PROCESS_EXIT => {
+            w if process.is_some() && w == TARGET_SECOND => {
                 drain(&stream.capture, &mut bytes, &mut mono, on_samples)?;
                 return Err(format!("process {pid} exited"));
             }
-            PACKET | WAIT_TIMEOUT => drain(&stream.capture, &mut bytes, &mut mono, on_samples)?,
+            w if w == packet_wait || w == WAIT_TIMEOUT => {
+                drain(&stream.capture, &mut bytes, &mut mono, on_samples)?
+            }
             other => {
                 // SAFETY: reads the calling thread's last-error value.
                 let error = unsafe { GetLastError() };

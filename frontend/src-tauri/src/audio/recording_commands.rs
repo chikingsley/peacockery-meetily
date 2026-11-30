@@ -18,7 +18,10 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use super::device_monitor::MicDisconnected;
 use super::recording_manager::{LiveSetup, RecordingManager};
 use super::recording_saver::MeetingTarget;
-use super::stream::{SystemSource, CHROME_APP_DEVICE, CHROME_APP_LABEL};
+use super::stream::{
+    SystemSource, SystemStream, ALL_SYSTEM_DEVICE, ALL_SYSTEM_LABEL, CHROME_APP_DEVICE,
+    CHROME_APP_LABEL,
+};
 use super::{
     default_input_device, default_output_device, parse_audio_device, AudioDevice, DeviceType,
 };
@@ -117,8 +120,9 @@ fn resolve_mic_or_default<R: Runtime>(
     }
 }
 
-/// Resolve the system source: requested (parsed; `app:chrome` is the Chrome process capture,
-/// which fails here when Chrome is not running) → default render endpoint → none.
+/// Resolve the system source: requested (parsed; `app:system` is system-wide process
+/// loopback excluding Meetily, `app:chrome` is Chrome process loopback) -> system-wide
+/// process loopback (when supported) -> default render endpoint -> none.
 pub fn resolve_system_or_default(
     requested_name: Option<&str>,
 ) -> Result<Option<SystemSource>, String> {
@@ -131,10 +135,17 @@ pub fn resolve_system_or_default(
                 return Ok(Some(source));
             }
             Err(e) => warn!(
-                "Requested system audio '{}' not available: {} — using the default",
+                "Requested system audio '{}' not available: {} - using the default",
                 name, e
             ),
         }
+    }
+    if app_loopback::is_supported() {
+        info!(
+            "Using system-wide process loopback: '{}'",
+            ALL_SYSTEM_DEVICE
+        );
+        return Ok(Some(SystemSource::AllSystemAudio));
     }
     match default_output_device() {
         Ok(device) => {
@@ -143,7 +154,7 @@ pub fn resolve_system_or_default(
         }
         Err(e) => {
             warn!(
-                "No system audio available: {} — recording microphone only",
+                "No system audio available: {} - recording microphone only",
                 e
             );
             Ok(None)
@@ -161,6 +172,11 @@ pub async fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
         .await
         .map_err(|e| format!("Failed to list audio devices: {}", e))?;
     if app_loopback::is_supported() {
+        devices.push(AudioDevice::with_label(
+            ALL_SYSTEM_DEVICE,
+            DeviceType::Output,
+            ALL_SYSTEM_LABEL,
+        ));
         devices.push(AudioDevice::with_label(
             CHROME_APP_DEVICE,
             DeviceType::Output,
@@ -253,13 +269,9 @@ async fn start_recording(
     crate::tray::set_tray_state(app, crate::tray::RecordingState::Starting);
 
     let microphone_device = resolve_mic_or_default(app, mic_device_name.as_deref())?;
-    let system_source = if mode.captures_system() {
-        resolve_system_or_default(system_device_name.as_deref())?
-    } else {
-        None
-    };
-    if !mode.captures_system() && microphone_device.is_none() {
-        return Err("In-person recording needs an available microphone".into());
+    let system_source = resolve_system_or_default(system_device_name.as_deref())?;
+    if microphone_device.is_none() && system_source.is_none() {
+        return Err("No available microphone or computer audio source found".into());
     }
     // The device test holds the same devices open.
     super::level_monitor::stop_monitoring();
@@ -347,22 +359,37 @@ async fn start_recording(
     let levels = Box::new(move |levels: super::levels::AudioLevels| {
         let _ = app_for_levels.emit("audio-levels", levels);
     });
-    let mut manager =
-        match RecordingManager::start(target, microphone_device, system_source, live, levels).await
-        {
-            Ok(manager) => manager,
-            Err(e) => {
-                error!("Failed to start recording: {:#}", e);
-                if let Err(db_error) = MeetingsRepository::delete(&pool, &meeting_id).await {
-                    error!(
-                        "Failed to delete meeting {} after start error: {}",
-                        meeting_id, db_error
-                    );
-                }
-                remove_folder(&folder);
-                return Err(format!("Failed to start recording: {}", e));
+    let mut manager = match RecordingManager::start(
+        target,
+        microphone_device,
+        system_source.clone(),
+        live,
+        levels,
+    )
+    .await
+    {
+        Ok(manager) => manager,
+        Err(e) => {
+            error!("Failed to start recording: {:#}", e);
+            if let Err(db_error) = MeetingsRepository::delete(&pool, &meeting_id).await {
+                error!(
+                    "Failed to delete meeting {} after start error: {}",
+                    meeting_id, db_error
+                );
             }
-        };
+            remove_folder(&folder);
+            return Err(format!("Failed to start recording: {}", e));
+        }
+    };
+
+    if system_source.is_some() && !manager.has_system() {
+        let _ = app.emit(
+            "recording-error",
+            serde_json::json!({
+                "message": "Computer audio could not be started. Only your microphone is recording."
+            }),
+        );
+    }
 
     let app_for_error = app.clone();
     manager.set_error_callback(move |error| {
@@ -372,11 +399,13 @@ async fn start_recording(
         );
     });
     let device_event_receiver = manager.take_device_event_receiver();
+    let system_error_receiver = manager.take_system_error_receiver();
+    let system_error_sender = manager.system_error_sender();
     let session = manager.get_state().clone();
     *lock_manager() = Some(manager);
     IS_RECORDING.store(true, Ordering::SeqCst);
     crate::meeting_focus::changed(app);
-    session.expect_system_audio(mode.captures_system());
+    session.expect_system_audio(mode.expects_system_audio());
     if let Some(end) = context
         .calendar_event
         .as_ref()
@@ -395,7 +424,16 @@ async fn start_recording(
         });
     }
     if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session);
+        spawn_device_event_processor(app.clone(), receiver, session.clone());
+    }
+    if let Some(receiver) = system_error_receiver {
+        spawn_system_recovery_processor(
+            app.clone(),
+            receiver,
+            system_error_sender,
+            session,
+            system_source,
+        );
     }
 
     let started = RecordingStarted {
@@ -824,6 +862,112 @@ fn spawn_device_event_processor<R: Runtime>(
                     );
                     break;
                 }
+            }
+        }
+    });
+}
+
+/// Reconnects system audio capture after runtime endpoint/Bluetooth/app-loopback errors.
+fn spawn_system_recovery_processor<R: Runtime>(
+    app: AppHandle<R>,
+    mut receiver: tokio::sync::mpsc::UnboundedReceiver<String>,
+    system_error_sender: tokio::sync::mpsc::UnboundedSender<String>,
+    session: Arc<super::RecordingState>,
+    initial_source: Option<SystemSource>,
+) {
+    tokio::spawn(async move {
+        let mut preferred = initial_source;
+        while let Some(reason) = receiver.recv().await {
+            while receiver.try_recv().is_ok() {}
+            if !session_live(&session) {
+                break;
+            }
+            warn!("Attempting system audio recovery after error: {}", reason);
+
+            let old_sys = {
+                let mut guard = lock_manager();
+                guard
+                    .as_mut()
+                    .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+                    .and_then(|m| m.take_system_stream_for_swap())
+            };
+            if let Some(stream) = old_sys {
+                if let Err(e) = stream.stop() {
+                    warn!("Failed to stop old system stream during recovery: {}", e);
+                }
+            }
+
+            let mut recovered = false;
+            for attempt in 1..=5u64 {
+                let wait_ms = if attempt == 1 { 600 } else { 1000 };
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                if !session_live(&session) {
+                    return;
+                }
+
+                let mut candidates = Vec::new();
+                if let Some(src) = preferred.clone() {
+                    candidates.push(src);
+                }
+                if app_loopback::is_supported()
+                    && !matches!(preferred, Some(SystemSource::AllSystemAudio))
+                {
+                    candidates.push(SystemSource::AllSystemAudio);
+                }
+                if let Ok(device) = default_output_device() {
+                    candidates.push(SystemSource::Endpoint(Arc::new(device)));
+                }
+
+                for candidate in candidates {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        SystemStream::open(
+                            &candidate,
+                            session.clone(),
+                            Some(system_error_sender.clone()),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => {
+                            let mut guard = lock_manager();
+                            if let Some(manager) = guard.as_mut().filter(|m| {
+                                m.is_recording() && Arc::ptr_eq(m.get_state(), &session)
+                            }) {
+                                manager.set_system_stream_after_swap(stream);
+                                info!("Recovered system audio on attempt {}", attempt);
+                                while receiver.try_recv().is_ok() {}
+                                preferred = Some(candidate);
+                                recovered = true;
+                                break;
+                            }
+                            drop(guard);
+                            let _ = stream.stop();
+                            return;
+                        }
+                        Ok(Err(e)) => warn!(
+                            "System recovery attempt {} failed for {:?}: {}",
+                            attempt, candidate, e
+                        ),
+                        Err(_) => warn!(
+                            "System recovery attempt {} timed out for {:?}",
+                            attempt, candidate
+                        ),
+                    }
+                }
+                if recovered {
+                    break;
+                }
+            }
+
+            if !recovered && session_live(&session) {
+                error!("System audio recovery failed after 5 attempts");
+                let _ = app.emit(
+                    "recording-error",
+                    serde_json::json!({
+                        "message": "Computer audio stopped and could not reconnect. Your microphone is still recording."
+                    }),
+                );
             }
         }
     });

@@ -21,4 +21,12 @@ impl Capture {
     ) -> Result<Capture, AppLoopbackError> {
         Err(AppLoopbackError::Unsupported)
     }
+
+    pub(crate) fn start_system_excluding(
+        _pid: u32,
+        _on_samples: impl FnMut(&[f32]) + Send + 'static,
+        _on_error: impl FnMut(String) + Send + 'static,
+    ) -> Result<Capture, AppLoopbackError> {
+        Err(AppLoopbackError::Unsupported)
+    }
 }
