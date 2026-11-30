@@ -70,31 +70,6 @@ export function phoenixDateTimeToIso(localDateTime: string) {
   return new Date(`${localDateTime}-07:00`).toISOString();
 }
 
-export const RECORDING_MODES: {
-  value: RecordingMode;
-  label: string;
-  description: string;
-}[] = [
-  {
-    value: "in_person",
-    label: "In person",
-    description:
-      "Microphone and computer audio mixed together. Separates all speakers in the room and on the call.",
-  },
-  {
-    value: "online",
-    label: "Online meeting",
-    description:
-      "Microphone and computer audio. Separates speakers on both sides, including shared rooms.",
-  },
-  {
-    value: "phone",
-    label: "Phone call",
-    description:
-      "Microphone and computer call audio. For a phone on speaker beside the mic, choose In person.",
-  },
-];
-
 export function meetingPlatform(location: string): string | undefined {
   const value = location.trim();
   const host = URL.canParse(value) ? new URL(value).hostname.toLowerCase() : "";

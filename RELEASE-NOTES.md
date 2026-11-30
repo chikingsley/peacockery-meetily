@@ -1,4 +1,2 @@
-- Switched default Windows computer-audio capture to system-wide process loopback excluding Meetily (`app:system`) so audio from Teams, Chrome, and Bluetooth headsets (including Jabra HFP/A2DP switches) is captured reliably regardless of output device changes.
-- Enabled computer-audio capture across all recording modes (`In person`, `Online`, and `Phone`), fixed WASAPI endpoint fallback to prefer the native shared-mode mix format (`0x88890008` fix), and added automatic runtime system-stream recovery plus immediate error alerts if computer audio cannot start.
-- Reduced audio monitor contention during calls by polling input devices only every 5 seconds and recognizing Jabra/headset Bluetooth devices.
-- Guarded `install-cica.sh` so installer runs abort when a recording is active on CICA unless `--force` is given.
+- Removed the redundant "Recording type" selector from Home so ad-hoc recordings start cleanly with microphone and all-system computer audio capture (split live channels).
+- Scheduled meetings keep inferring `in_person` vs. `online` silently for metadata and idle audio warnings, and the Calls page continues setting `phone` automatically.

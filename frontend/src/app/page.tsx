@@ -17,10 +17,9 @@ import { useRecordingState } from "@/contexts/RecordingStateContext";
 import { useDesktopRuntime } from "@/hooks/useDesktopRuntime";
 import { useRecordingStart } from "@/hooks/useRecordingStart";
 import { suggestedMode } from "@/lib/recording-context";
-import type { RecordingMode } from "@/types/voice";
 
 import { LiveQuickSettings } from "./_components/LiveQuickSettings";
-import { RecordingSetup, RecordingType } from "./_components/RecordingSetup";
+import { RecordingSetup } from "./_components/RecordingSetup";
 import { TranscriptPanel } from "./_components/TranscriptPanel";
 import { VoiceNotConfiguredDialog } from "./_components/VoiceNotConfiguredDialog";
 
@@ -33,7 +32,6 @@ export default function Home() {
   const [showVoiceDialog, setShowVoiceDialog] = useState(false);
   const [activationDismissed, setActivationDismissed] = useState(false);
   const [title, setTitle] = useState("");
-  const [mode, setMode] = useState<RecordingMode>("in_person");
 
   const { isRecording, isStartingRecording, isStopping } = useRecordingState();
 
@@ -78,11 +76,10 @@ export default function Home() {
 
                 // Start is disabled until the saved devices and publishing default load.
                 if (desktop && devicesReady && publishToCica !== null) {
-                  void startRecording(title, mode, null, publishToCica);
+                  void startRecording(title, "online", null, publishToCica);
                 }
               }}
             >
-              <RecordingType mode={mode} onModeChange={setMode} />
               <div className="space-y-2">
                 <Label htmlFor="meeting-title">Meeting title (optional)</Label>
                 <Input

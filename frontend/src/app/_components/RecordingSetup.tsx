@@ -14,39 +14,8 @@ import {
   formatAgendaTime,
   formatShortPhoenixDay,
   meetingPlatform,
-  RECORDING_MODES,
 } from "@/lib/recording-context";
-import type { CalendarEvent, RecordingMode } from "@/types/voice";
-
-export function RecordingType({
-  mode,
-  onModeChange,
-}: {
-  mode: RecordingMode;
-  onModeChange: (mode: RecordingMode) => void;
-}) {
-  return (
-    <fieldset className="space-y-2">
-      <legend className="text-sm font-medium">Recording type</legend>
-      <div className="flex flex-wrap gap-2">
-        {RECORDING_MODES.map((option) => (
-          <Button
-            key={option.value}
-            type="button"
-            variant={mode === option.value ? "default" : "outline"}
-            aria-pressed={mode === option.value}
-            onClick={() => onModeChange(option.value)}
-          >
-            {option.label}
-          </Button>
-        ))}
-      </div>
-      <p className="text-sm text-muted-foreground">
-        {RECORDING_MODES.find((option) => option.value === mode)?.description}
-      </p>
-    </fieldset>
-  );
-}
+import type { CalendarEvent } from "@/types/voice";
 
 export function RecordingSetup({
   canStart,
