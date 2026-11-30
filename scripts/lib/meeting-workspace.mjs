@@ -74,13 +74,13 @@ export async function assignedCalls(memberName, includeClosed = false) {
 }
 
 export async function stageReviewedTranscripts(host) {
-  // Only the recorder's previously published rows are eligible. Read through the
-  // same view used by transcript export. A user rename also changes this output.
+  // Stage finished recorder uploads once final/end review completes, and keep
+  // updating them when speakers are renamed or the upload publishes.
   const read = `
 const fs=require("node:fs"),path=require("node:path"),{DatabaseSync}=require("node:sqlite");
 const db=new DatabaseSync(path.join(process.env.APPDATA,"studio.peacockery.meetily","peacockery-meetily.sqlite"),{readOnly:true});
 if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='named_transcripts'").get())process.exit(0);
-const records=db.prepare("SELECT p.meeting_id,p.upload_id FROM meeting_publications p JOIN meeting_reviews r ON r.meeting_id=p.meeting_id WHERE p.state='published' AND r.revision LIKE 'end:%'").all();
+const records=db.prepare("SELECT p.meeting_id,p.upload_id FROM meeting_publications p JOIN meeting_reviews r ON r.meeting_id=p.meeting_id WHERE p.state IN ('uploading','processing','published') AND p.upload_id IS NOT NULL AND r.revision LIKE 'end:%'").all();
 const turns=db.prepare("SELECT speaker,audio_start_time AS at,transcript AS text FROM named_transcripts WHERE meeting_id=? AND source=CASE WHEN EXISTS(SELECT 1 FROM transcripts WHERE meeting_id=? AND source='final') THEN 'final' ELSE 'live' END ORDER BY audio_start_time,sequence");
 console.log(JSON.stringify(records.map(r=>({id:r.upload_id,turns:turns.all(r.meeting_id,r.meeting_id)}))));`;
   const result = spawnSync(

@@ -96,10 +96,12 @@ mock.module("../src/contexts/RecordingStateContext", () => ({
   }),
 }));
 
+const startCalls: unknown[][] = [];
+
 mock.module("../src/hooks/useRecordingStart", () => ({
   useRecordingStart: () => ({
-    startRecording: async () => {
-      /* Test stub. */
+    startRecording: async (...args: unknown[]) => {
+      startCalls.push(args);
     },
   }),
 }));
@@ -116,8 +118,23 @@ mock.module("../src/services/voiceService", () => ({
 
 mock.module("../src/components/Publication", () => ({
   ...originalPublication,
-  usePublicationDefault: () => ({ enabled: true, setEnabled: () => {} }),
-  PublicationChoice: () => null,
+  PublicationChoice: ({
+    enabled,
+    onChange,
+  }: {
+    enabled: boolean | null;
+    onChange: (value: boolean) => void;
+  }) => (
+    <button
+      type="button"
+      role="switch"
+      data-testid="publication-choice"
+      aria-checked={Boolean(enabled)}
+      onClick={() => onChange(!enabled)}
+    >
+      {enabled ? "Publish on" : "Publish off"}
+    </button>
+  ),
 }));
 
 const { default: Calls } = await import("../src/app/calls/page");
@@ -125,6 +142,7 @@ const { default: Calls } = await import("../src/app/calls/page");
 let renderer: ReactTestRenderer | undefined;
 
 afterEach(async () => {
+  startCalls.length = 0;
   await act(() => renderer?.unmount());
   renderer = undefined;
 });
@@ -188,5 +206,38 @@ describe("Calls page selection and separation", () => {
     );
     expect(textOf(root)).toContain("Call Alice Alpha");
     expect(textOf(root)).not.toContain("Call Bob Beta");
+  });
+
+  test("defaults call publication to off and allows toggling before starting", async () => {
+    await act(async () => {
+      renderer = create(<Calls />);
+    });
+
+    const root = renderer!.root;
+    const alphaRow = findButtonByText(root, "Alpha Valves");
+    expect(alphaRow).toBeDefined();
+    await act(async () => {
+      alphaRow!.props.onClick();
+    });
+
+    const pubToggle = root.findByProps({ "data-testid": "publication-choice" });
+    expect(pubToggle.props["aria-checked"]).toBe(false);
+
+    const dialButton = findButtonByText(root, "Call Alice Alpha");
+    expect(dialButton).toBeDefined();
+    await act(async () => {
+      dialButton!.props.onClick();
+    });
+    expect(startCalls[0]?.[3]).toBe(false);
+
+    await act(async () => {
+      pubToggle.props.onClick();
+    });
+    expect(pubToggle.props["aria-checked"]).toBe(true);
+
+    await act(async () => {
+      dialButton!.props.onClick();
+    });
+    expect(startCalls[1]?.[3]).toBe(true);
   });
 });

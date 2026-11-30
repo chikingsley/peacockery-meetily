@@ -1,3 +1,2 @@
-- Fixed the Calls view stacking contacts and phone numbers when switching between call tasks.
-- Separated Calls from Meeting Prep: Calls is dedicated to assigned call tasks, and Meeting Prep is available inline on scheduled meetings on Home.
-- Moved Settings to an icon button in the top-right of the sidebar header, removed the sidebar scroll-down bar, tightened spacing, and cleaned up unused UI code and dependencies.
+- Defaulted the Calls page "Publish to CICA Meetings Portal" setting to off while keeping the per-call toggle available when a call should be published.
+- Staged finished Meetily transcripts (`uploading`, `processing`, and `published` uploads with `end:` review revisions) so portal sync uses Meetily's completed transcript without re-transcribing audio.

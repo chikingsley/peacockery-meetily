@@ -8,10 +8,7 @@ import { AgendaRow } from "@/components/AgendaRow";
 import { CallAttempts } from "@/components/CallAttempts";
 import { CallTaskActions } from "@/components/CallTaskActions";
 import { MeetingBrief } from "@/components/MeetingBrief";
-import {
-  PublicationChoice,
-  usePublicationDefault,
-} from "@/components/Publication";
+import { PublicationChoice } from "@/components/Publication";
 import { Button } from "@/components/ui/button";
 import { navigateWorkspace } from "@/components/WorkspaceLink";
 import { useCalendar } from "@/contexts/CalendarContext";
@@ -70,7 +67,7 @@ function callItems(snapshot: CalendarSnapshot | null | undefined, now: number) {
 function CallsContent({ initialTask }: { initialTask: string }) {
   const { snapshot, now, checked, error } = useCalendar();
   const [selected, setSelected] = useState(initialTask);
-  const { enabled, setEnabled } = usePublicationDefault();
+  const [enabled, setEnabled] = useState(false);
   const { isRecording, isStartingRecording, isStopping } = useRecordingState();
 
   const { startRecording } = useRecordingStart(() =>
@@ -79,13 +76,12 @@ function CallsContent({ initialTask }: { initialTask: string }) {
 
   const calls = callItems(snapshot, now);
 
-  const busy =
-    enabled === null || isRecording || isStartingRecording || isStopping;
+  const busy = isRecording || isStartingRecording || isStopping;
 
   const item = calls.find((x) => x.key === selected);
 
   async function start(contact?: CallContact) {
-    if (!item || enabled === null) {
+    if (!item) {
       return;
     }
 

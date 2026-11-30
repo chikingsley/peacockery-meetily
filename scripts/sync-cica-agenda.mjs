@@ -24,6 +24,10 @@ if (
   );
   process.exit(0);
 }
+if (process.argv[2] === "--stage-transcripts") {
+  await stageReviewedTranscripts("cica");
+  process.exit(0);
+}
 
 const root = join(homedir(), ".config/cica-portal");
 const load = async (file) =>
