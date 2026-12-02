@@ -44,13 +44,29 @@ export function RecordingTab() {
 
     try {
       await voiceService.setRecordingPreferences(next);
-      toast.success("Devices saved", {
-        description: `Microphone: ${selectionLabel(devices.micDevice, available)} · System: ${selectionLabel(devices.systemDevice, available)}`,
-      });
+
+      if (isRecording && !isStopping) {
+        await voiceService.switchRecordingDevices(
+          devices.micDevice,
+          devices.systemDevice
+        );
+        toast.success("Switched live recording devices", {
+          description: `Microphone: ${selectionLabel(devices.micDevice, available)} · System: ${selectionLabel(devices.systemDevice, available)}`,
+        });
+      } else {
+        toast.success("Devices saved", {
+          description: `Microphone: ${selectionLabel(devices.micDevice, available)} · System: ${selectionLabel(devices.systemDevice, available)}`,
+        });
+      }
     } catch (error) {
-      toast.error("Failed to save devices", {
-        description: errorMessage(error),
-      });
+      toast.error(
+        isRecording && !isStopping
+          ? "Failed to switch live recording devices"
+          : "Failed to save devices",
+        {
+          description: errorMessage(error),
+        }
+      );
     } finally {
       setSaving(false);
     }
@@ -59,13 +75,13 @@ export function RecordingTab() {
   return (
     <div className="space-y-6">
       <SettingsSection title="Audio Devices" icon={<Mic className="h-5 w-5" />}>
-        {isRecording && (
+        {isRecording && !isStopping && (
           <p
             role="status"
-            className="rounded-md border border-warning/30 bg-warning/10 p-2 text-sm text-warning"
+            className="rounded-md border border-muted bg-muted/40 p-2 text-sm text-muted-foreground"
           >
-            Devices are locked while recording. Stop the current meeting to
-            change them.
+            Recording is active. Changing a device switches the live recording
+            right away.
           </p>
         )}
         {preferences ? (
@@ -75,7 +91,8 @@ export function RecordingTab() {
               systemDevice: preferences.preferred_system_device,
             }}
             onDeviceChange={handleDeviceChange}
-            disabled={saving || isRecording}
+            disabled={saving || isStopping}
+            disableTest={isRecording}
           />
         ) : (
           <div className="h-32 animate-pulse rounded-lg bg-muted/40" />

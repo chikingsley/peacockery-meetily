@@ -972,3 +972,105 @@ fn spawn_system_recovery_processor<R: Runtime>(
         }
     });
 }
+
+/// Switches microphone and system audio streams on an active recording without stopping it.
+#[tauri::command]
+pub async fn switch_recording_devices(
+    app: AppHandle,
+    mic_device_name: Option<String>,
+    system_device_name: Option<String>,
+) -> Result<(), String> {
+    let _lifecycle = LIFECYCLE_LOCK.lock().await;
+    if !recording_live() {
+        return Ok(());
+    }
+    let (session, system_error_sender) = {
+        let guard = lock_manager();
+        let Some(manager) = guard.as_ref().filter(|m| m.is_recording()) else {
+            return Ok(());
+        };
+        (manager.get_state().clone(), manager.system_error_sender())
+    };
+
+    let mic_target = resolve_mic_or_default(&app, mic_device_name.as_deref())?;
+    let old_mic = {
+        let mut guard = lock_manager();
+        match guard.as_mut() {
+            Some(manager) if Arc::ptr_eq(manager.get_state(), &session) => {
+                manager.take_mic_stream_for_swap()
+            }
+            _ => return Ok(()),
+        }
+    };
+    if let Some(stream) = old_mic {
+        if let Err(e) = stream.stop() {
+            warn!("[LIVE_SWAP] Failed to stop previous mic stream: {}", e);
+        }
+    }
+    if let Some(device) = mic_target {
+        let new_mic = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::stream::AudioStream::create(
+                device.clone(),
+                session.clone(),
+                super::recording_state::DeviceType::Microphone,
+            ),
+        )
+        .await
+        .map_err(|_| format!("Timed out opening microphone '{}'", device.name))?
+        .map_err(|e| format!("Failed to open microphone '{}': {}", device.name, e))?;
+        let mut guard = lock_manager();
+        if let Some(manager) = guard
+            .as_mut()
+            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+        {
+            manager.set_mic_stream_after_swap(new_mic, device);
+        } else {
+            drop(guard);
+            let _ = new_mic.stop();
+            return Ok(());
+        }
+    }
+
+    let sys_target = resolve_system_or_default(system_device_name.as_deref())?;
+    let old_sys = {
+        let mut guard = lock_manager();
+        match guard.as_mut() {
+            Some(manager) if Arc::ptr_eq(manager.get_state(), &session) => {
+                manager.take_system_stream_for_swap()
+            }
+            _ => return Ok(()),
+        }
+    };
+    if let Some(stream) = old_sys {
+        if let Err(e) = stream.stop() {
+            warn!("[LIVE_SWAP] Failed to stop previous system stream: {}", e);
+        }
+    }
+    if let Some(source) = sys_target {
+        let new_sys = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            SystemStream::open(&source, session.clone(), Some(system_error_sender)),
+        )
+        .await
+        .map_err(|_| "Timed out switching system audio".to_string())?
+        .map_err(|e| format!("Failed to switch system audio: {}", e))?;
+        let mut guard = lock_manager();
+        if let Some(manager) = guard
+            .as_mut()
+            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+        {
+            manager.set_system_stream_after_swap(new_sys);
+        } else {
+            drop(guard);
+            let _ = new_sys.stop();
+            return Ok(());
+        }
+    }
+
+    info!(
+        "[LIVE_SWAP] Switched active recording devices (mic={:?}, system={:?})",
+        mic_device_name, system_device_name
+    );
+    Ok(())
+}

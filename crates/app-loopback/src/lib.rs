@@ -72,8 +72,8 @@ impl AppLoopbackCapture {
             .map(|inner| AppLoopbackCapture { _inner: inner })
     }
 
-    /// Starts capturing all system render audio from every process except `pid` and its child
-    /// tree, regardless of which physical playback endpoint each application uses.
+    /// Captures all active Windows render endpoints simultaneously via WASAPI endpoint loopback
+    /// and mixes them into one mono `f32` stream at [`SAMPLE_RATE`] Hz.
     pub fn start_system_excluding(
         pid: u32,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
@@ -125,6 +125,20 @@ fn select_tree_root(processes: &[ProcessEntry], exe_name: &str) -> Option<u32> {
         .map(|(pid, _)| pid)
 }
 
+/// Maximum per-endpoint buffered samples (250 ms at 48 kHz) before oldest samples are trimmed.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_QUEUE_SAMPLES: usize = (SAMPLE_RATE as usize) / 4;
+
+/// Supported native PCM layouts returned by WASAPI `GetMixFormat`.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PcmFormat {
+    F32,
+    I16,
+    I24,
+    I32,
+}
+
 /// Appends the mono downmix of interleaved little-endian f32 stereo `bytes` to `out`.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn downmix_stereo_f32le(bytes: &[u8], out: &mut Vec<f32>) {
@@ -133,6 +147,93 @@ fn downmix_stereo_f32le(bytes: &[u8], out: &mut Vec<f32>) {
         let right = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
         (left + right) * 0.5
     }));
+}
+
+/// Decodes interleaved little-endian PCM frames across `channels` into mono `f32` samples.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_to_mono_f32(bytes: &[u8], channels: usize, format: PcmFormat, out: &mut Vec<f32>) {
+    out.clear();
+    if channels == 0 {
+        return;
+    }
+    let sample_bytes = match format {
+        PcmFormat::F32 | PcmFormat::I32 => 4,
+        PcmFormat::I24 => 3,
+        PcmFormat::I16 => 2,
+    };
+    let frame_bytes = channels * sample_bytes;
+    let inv_channels = 1.0 / channels as f32;
+    for frame in bytes.chunks_exact(frame_bytes) {
+        let mut sum = 0.0f32;
+        for ch in frame.chunks_exact(sample_bytes) {
+            let sample = match format {
+                PcmFormat::F32 => f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]),
+                PcmFormat::I16 => f32::from(i16::from_le_bytes([ch[0], ch[1]])) / 32_768.0,
+                PcmFormat::I24 => {
+                    let sign = if ch[2] & 0x80 != 0 { 0xff } else { 0x00 };
+                    let raw = i32::from_le_bytes([ch[0], ch[1], ch[2], sign]);
+                    raw as f32 / 8_388_608.0
+                }
+                PcmFormat::I32 => {
+                    i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) as f32 / 2_147_483_648.0
+                }
+            };
+            sum += sample;
+        }
+        out.push(sum * inv_channels);
+    }
+}
+
+/// Linearly resamples mono `input` from `src_rate` to `dst_rate`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32, out: &mut Vec<f32>) {
+    out.clear();
+    if input.is_empty() || src_rate == 0 || dst_rate == 0 {
+        return;
+    }
+    if src_rate == dst_rate {
+        out.extend_from_slice(input);
+        return;
+    }
+    let ratio = src_rate as f64 / dst_rate as f64;
+    let out_len = ((input.len() as f64 * dst_rate as f64) / src_rate as f64).round() as usize;
+    if out_len == 0 {
+        return;
+    }
+    out.reserve(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = pos.floor() as usize;
+        let frac = (pos - idx as f64) as f32;
+        let s0 = input.get(idx).copied().unwrap_or(0.0);
+        let s1 = input.get(idx + 1).copied().unwrap_or(s0);
+        out.push(s0 + (s1 - s0) * frac);
+    }
+}
+
+/// Mixes up to `frame_count` samples from every queued endpoint into clamped mono `out`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn mix_endpoint_queues(
+    queues: &mut [&mut std::collections::VecDeque<f32>],
+    frame_count: usize,
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    out.resize(frame_count, 0.0);
+    for queue in queues.iter_mut() {
+        while queue.len() > MAX_QUEUE_SAMPLES {
+            queue.pop_front();
+        }
+        let take = frame_count.min(queue.len());
+        for dst in &mut out[..take] {
+            if let Some(sample) = queue.pop_front() {
+                *dst += sample;
+            }
+        }
+    }
+    for sample in out.iter_mut() {
+        *sample = sample.clamp(-1.0, 1.0);
+    }
 }
 
 #[cfg(test)]
@@ -209,6 +310,90 @@ mod tests {
         assert_eq!(out.len(), 4);
         assert_eq!(&out[..3], &[9.0, 0.5, -0.375]);
         assert!((out[3] - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn decode_to_mono_f32_supports_f32_i16_i24_and_i32() {
+        let mut out = Vec::new();
+
+        // F32 stereo
+        let mut bytes = Vec::new();
+        for s in [0.5f32, -0.5, 0.25, 0.75] {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        decode_to_mono_f32(&bytes, 2, PcmFormat::F32, &mut out);
+        assert_eq!(out, vec![0.0, 0.5]);
+
+        // I16 mono + stereo
+        bytes.clear();
+        for s in [16384i16, -16384i16] {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        decode_to_mono_f32(&bytes, 1, PcmFormat::I16, &mut out);
+        assert!((out[0] - 0.5).abs() < 1e-4);
+        assert!((out[1] + 0.5).abs() < 1e-4);
+        decode_to_mono_f32(&bytes, 2, PcmFormat::I16, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].abs() < 1e-6);
+
+        // I24 stereo (signed 24-bit little-endian: +4194304 = 0.5, -4194304 = -0.5)
+        bytes.clear();
+        bytes.extend_from_slice(&[0x00, 0x00, 0x40]); // +0.5
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00]); // 0.0
+        bytes.extend_from_slice(&[0x00, 0x00, 0xC0]); // -0.5
+        bytes.extend_from_slice(&[0x00, 0x00, 0xC0]); // -0.5
+        decode_to_mono_f32(&bytes, 2, PcmFormat::I24, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.25).abs() < 1e-5);
+        assert!((out[1] + 0.5).abs() < 1e-5);
+
+        // I32 mono
+        bytes.clear();
+        bytes.extend_from_slice(&(i32::MAX / 2).to_le_bytes());
+        decode_to_mono_f32(&bytes, 1, PcmFormat::I32, &mut out);
+        assert!((out[0] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn resample_linear_handles_48k_16k_and_44100() {
+        let mut out = Vec::new();
+        let src = vec![0.1f32, 0.2, 0.3];
+        resample_linear(&src, 48_000, 48_000, &mut out);
+        assert_eq!(out, src);
+
+        // Bluetooth HFP wideband (16 kHz -> 48 kHz = 3x frames)
+        let ramp = vec![0.0f32, 0.5, 1.0];
+        resample_linear(&ramp, 16_000, 48_000, &mut out);
+        assert_eq!(out.len(), 9);
+        assert!((out[0] - 0.0).abs() < 1e-5);
+        assert!((out[3] - 0.5).abs() < 1e-5);
+        assert!((out[6] - 1.0).abs() < 1e-5);
+
+        // 44.1 kHz -> 48 kHz length check (441 frames -> 480 frames)
+        let tone = vec![0.25f32; 441];
+        resample_linear(&tone, 44_100, 48_000, &mut out);
+        assert_eq!(out.len(), 480);
+        assert!(out.iter().all(|s| (*s - 0.25).abs() < 1e-5));
+    }
+
+    #[test]
+    fn mix_endpoint_queues_combines_clamps_and_trims() {
+        use std::collections::VecDeque;
+        let mut q1: VecDeque<f32> = (0..(MAX_QUEUE_SAMPLES + 10)).map(|_| 0.7).collect();
+        let mut q2: VecDeque<f32> = VecDeque::from(vec![0.6, -0.8, 0.2]);
+        let mut q3: VecDeque<f32> = VecDeque::new();
+        let mut queues = [&mut q1, &mut q2, &mut q3];
+        let mut out = Vec::new();
+
+        mix_endpoint_queues(&mut queues, 4, &mut out);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0], 1.0); // 0.7 + 0.6 clamped to 1.0
+        assert!((out[1] - (-0.1)).abs() < 1e-5);
+        assert!((out[2] - 0.9).abs() < 1e-5);
+        assert!((out[3] - 0.7).abs() < 1e-5);
+        assert_eq!(q1.len(), MAX_QUEUE_SAMPLES - 4);
+        assert!(q2.is_empty());
+        assert!(q3.is_empty());
     }
 
     #[cfg(not(windows))]

@@ -244,10 +244,7 @@ impl SystemStream {
         match source {
             SystemSource::AllSystemAudio => {
                 let pid = std::process::id();
-                info!(
-                    "Capturing all computer audio via process loopback (excluding pid {})",
-                    pid
-                );
+                info!("Capturing all computer audio across all active playback outputs");
                 let device = Arc::new(AudioDevice::new(
                     ALL_SYSTEM_DEVICE.to_string(),
                     super::devices::DeviceType::Output,

@@ -1,12 +1,18 @@
-//! Windows process-tree loopback via `wasapi` (ActivateAudioInterfaceAsync on
-//! VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK with PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE).
+//! Windows loopback capture:
+//! - Per-process tree (`Capture::start`) via `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`.
+//! - All active playback outputs (`Capture::start_system_excluding`) via multi-endpoint
+//!   WASAPI `AUDCLNT_STREAMFLAGS_LOOPBACK` mixed on a 20 ms clock with hot-plug recovery.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use wasapi::{AudioCaptureClient, AudioClient, Direction, SampleType, StreamMode, WaveFormat};
+use wasapi::{
+    AudioCaptureClient, AudioClient, Device, DeviceEnumerator, Direction, SampleType, StreamMode,
+    WaveFormat,
+};
 use windows::core::PCWSTR;
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{
@@ -17,10 +23,14 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenProcess, SetEvent, WaitForMultipleObjects, PROCESS_SYNCHRONIZE,
+    CreateEventW, OpenProcess, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    PROCESS_SYNCHRONIZE,
 };
 
-use crate::{downmix_stereo_f32le, AppLoopbackError, ProcessEntry, SAMPLE_RATE};
+use crate::{
+    decode_to_mono_f32, downmix_stereo_f32le, mix_endpoint_queues, resample_linear,
+    AppLoopbackError, PcmFormat, ProcessEntry, SAMPLE_RATE,
+};
 
 /// Stereo f32 frame size of the requested stream format.
 const BLOCK_ALIGN: usize = 8;
@@ -96,37 +106,29 @@ impl Capture {
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
-        Self::start_with_mode(pid, true, on_samples, on_error)
+        Self::start_process(pid, on_samples, on_error)
     }
 
     pub(crate) fn start_system_excluding(
-        pid: u32,
+        _pid: u32,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
-        Self::start_with_mode(pid, false, on_samples, on_error)
+        Self::start_all_endpoints(on_samples, on_error)
     }
 
-    fn start_with_mode(
+    fn start_process(
         pid: u32,
-        include_tree: bool,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
         if !crate::is_supported() {
             return Err(AppLoopbackError::Unsupported);
         }
-        // Only watch target process exit when targeting an external process tree.
-        let process = if include_tree {
-            // SAFETY: OpenProcess returns an owned handle or an error.
-            Some(
-                unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
-                    .map(OwnedHandle)
-                    .map_err(|_| AppLoopbackError::ProcessNotFound(pid))?,
-            )
-        } else {
-            None
-        };
+        // SAFETY: OpenProcess returns an owned handle or an error.
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+            .map(OwnedHandle)
+            .map_err(|_| AppLoopbackError::ProcessNotFound(pid))?;
         // SAFETY: CreateEventW returns an owned handle or an error.
         let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
             .map(|handle| Arc::new(OwnedHandle(handle)))
@@ -134,26 +136,40 @@ impl Capture {
 
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), AppLoopbackError>>(1);
         let thread_stop = Arc::clone(&stop_event);
-        let thread_name = if include_tree {
-            format!("app-loopback-{pid}")
-        } else {
-            format!("sys-loopback-{pid}")
-        };
         let thread = thread::Builder::new()
-            .name(thread_name)
+            .name(format!("app-loopback-{pid}"))
             .spawn(move || {
-                capture_thread(
-                    pid,
-                    include_tree,
-                    process,
-                    thread_stop,
-                    ready_tx,
-                    on_samples,
-                    on_error,
-                )
+                capture_thread(pid, process, thread_stop, ready_tx, on_samples, on_error)
             })
             .map_err(|e| AppLoopbackError::Thread(e.to_string()))?;
 
+        Self::wait_ready(stop_event, thread, ready_rx)
+    }
+
+    fn start_all_endpoints(
+        on_samples: impl FnMut(&[f32]) + Send + 'static,
+        on_error: impl FnMut(String) + Send + 'static,
+    ) -> Result<Capture, AppLoopbackError> {
+        // SAFETY: CreateEventW returns an owned handle or an error.
+        let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .map(|handle| Arc::new(OwnedHandle(handle)))
+            .map_err(|e| AppLoopbackError::Thread(format!("CreateEventW: {e}")))?;
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), AppLoopbackError>>(1);
+        let thread_stop = Arc::clone(&stop_event);
+        let thread = thread::Builder::new()
+            .name("sys-loopback-all".to_string())
+            .spawn(move || all_endpoints_thread(thread_stop, ready_tx, on_samples, on_error))
+            .map_err(|e| AppLoopbackError::Thread(e.to_string()))?;
+
+        Self::wait_ready(stop_event, thread, ready_rx)
+    }
+
+    fn wait_ready(
+        stop_event: Arc<OwnedHandle>,
+        thread: JoinHandle<()>,
+        ready_rx: mpsc::Receiver<Result<(), AppLoopbackError>>,
+    ) -> Result<Capture, AppLoopbackError> {
         let capture = Capture {
             stop_event,
             thread: Some(thread),
@@ -196,11 +212,10 @@ impl Drop for Capture {
     }
 }
 
-/// Runs COM init, stream setup, the capture loop and teardown on the capture thread.
+/// Runs COM init, stream setup, the capture loop and teardown for per-process capture.
 fn capture_thread(
     pid: u32,
-    include_tree: bool,
-    process: Option<OwnedHandle>,
+    process: OwnedHandle,
     stop_event: Arc<OwnedHandle>,
     ready_tx: mpsc::SyncSender<Result<(), AppLoopbackError>>,
     mut on_samples: impl FnMut(&[f32]),
@@ -212,14 +227,13 @@ fn capture_thread(
         ))));
         return;
     }
-    match open_stream(pid, include_tree) {
+    match open_stream(pid) {
         Err(e) => {
             let _ = ready_tx.send(Err(e));
         }
         Ok(stream) => {
             if ready_tx.send(Ok(())).is_ok() {
-                if let Err(message) =
-                    run_loop(pid, &stream, process.as_ref(), &stop_event, &mut on_samples)
+                if let Err(message) = run_loop(pid, &stream, &process, &stop_event, &mut on_samples)
                 {
                     on_error(message);
                 }
@@ -237,10 +251,9 @@ struct Stream {
     event: wasapi::Handle,
 }
 
-fn open_stream(pid: u32, include_tree: bool) -> Result<Stream, AppLoopbackError> {
+fn open_stream(pid: u32) -> Result<Stream, AppLoopbackError> {
     let activation = |e: wasapi::WasapiError| AppLoopbackError::Activation(e.to_string());
-    let mut client =
-        AudioClient::new_application_loopback_client(pid, include_tree).map_err(activation)?;
+    let mut client = AudioClient::new_application_loopback_client(pid, true).map_err(activation)?;
     let format = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE as usize, 2, None);
     let mode = StreamMode::EventsShared {
         autoconvert: true,
@@ -263,37 +276,27 @@ fn open_stream(pid: u32, include_tree: bool) -> Result<Stream, AppLoopbackError>
 fn run_loop(
     pid: u32,
     stream: &Stream,
-    process: Option<&OwnedHandle>,
+    process: &OwnedHandle,
     stop_event: &OwnedHandle,
     on_samples: &mut impl FnMut(&[f32]),
 ) -> Result<(), String> {
     const STOP: WAIT_EVENT = WAIT_OBJECT_0;
-    const TARGET_SECOND: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
-    const TARGET_THIRD: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 2);
+    const TARGET_EXIT: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
+    const PACKET_READY: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 2);
 
-    let (handles_with_proc, handles_without_proc);
-    let (handles, packet_wait) = match process {
-        Some(proc) => {
-            handles_with_proc = [stop_event.0, proc.0, stream.event.as_handle()];
-            (&handles_with_proc[..], TARGET_THIRD)
-        }
-        None => {
-            handles_without_proc = [stop_event.0, stream.event.as_handle()];
-            (&handles_without_proc[..], TARGET_SECOND)
-        }
-    };
+    let handles = [stop_event.0, process.0, stream.event.as_handle()];
     let mut bytes: Vec<u8> = Vec::new();
     let mut mono: Vec<f32> = Vec::new();
     loop {
         // SAFETY: all handles in `handles` stay open for the duration of the wait.
-        let woke = unsafe { WaitForMultipleObjects(handles, false, IDLE_WAIT_MS) };
+        let woke = unsafe { WaitForMultipleObjects(&handles, false, IDLE_WAIT_MS) };
         match woke {
             STOP => return Ok(()),
-            w if process.is_some() && w == TARGET_SECOND => {
+            TARGET_EXIT => {
                 drain(&stream.capture, &mut bytes, &mut mono, on_samples)?;
                 return Err(format!("process {pid} exited"));
             }
-            w if w == packet_wait || w == WAIT_TIMEOUT => {
+            w if w == PACKET_READY || w == WAIT_TIMEOUT => {
                 drain(&stream.capture, &mut bytes, &mut mono, on_samples)?
             }
             other => {
@@ -304,6 +307,288 @@ fn run_loop(
                     other.0
                 ));
             }
+        }
+    }
+}
+
+/// Captures every active Windows playback endpoint simultaneously via WASAPI endpoint
+/// loopback and mixes them into one 48 kHz mono stream with hot-plug recovery.
+fn all_endpoints_thread(
+    stop_event: Arc<OwnedHandle>,
+    ready_tx: mpsc::SyncSender<Result<(), AppLoopbackError>>,
+    mut on_samples: impl FnMut(&[f32]),
+    mut on_error: impl FnMut(String),
+) {
+    if let Err(e) = wasapi::initialize_mta().ok() {
+        let _ = ready_tx.send(Err(AppLoopbackError::Activation(format!(
+            "CoInitializeEx(MTA): {e}"
+        ))));
+        return;
+    }
+    let enumerator = match DeviceEnumerator::new() {
+        Ok(en) => en,
+        Err(e) => {
+            let _ = ready_tx.send(Err(AppLoopbackError::Activation(format!(
+                "DeviceEnumerator::new: {e}"
+            ))));
+            wasapi::deinitialize();
+            return;
+        }
+    };
+
+    let mut active: HashMap<String, EndpointStream> = HashMap::new();
+    sync_endpoints(&enumerator, &mut active);
+    log::info!(
+        "[AllSystem] Multi-endpoint WASAPI loopback started ({} playback endpoint(s))",
+        active.len()
+    );
+
+    if ready_tx.send(Ok(())).is_ok() {
+        if let Err(message) =
+            run_all_endpoints_loop(&enumerator, &mut active, &stop_event, &mut on_samples)
+        {
+            on_error(message);
+        }
+    }
+
+    for (_, ep) in active.drain() {
+        let _ = ep.client.stop_stream();
+    }
+    wasapi::deinitialize();
+}
+
+struct EndpointStream {
+    name: String,
+    client: AudioClient,
+    capture: AudioCaptureClient,
+    sample_rate: u32,
+    channels: usize,
+    format: PcmFormat,
+    block_align: usize,
+    queue: VecDeque<f32>,
+}
+
+fn pcm_format_of(wave: &WaveFormat) -> Result<PcmFormat, String> {
+    let sub = wave.get_subformat().map_err(|e| e.to_string())?;
+    let bits = wave.get_bitspersample();
+    match (sub, bits) {
+        (SampleType::Float, 32) => Ok(PcmFormat::F32),
+        (SampleType::Int, 16) => Ok(PcmFormat::I16),
+        (SampleType::Int, 24) => Ok(PcmFormat::I24),
+        (SampleType::Int, 32) => Ok(PcmFormat::I32),
+        _ => Err(format!("Unsupported WASAPI format: {sub:?} {bits}-bit")),
+    }
+}
+
+fn open_endpoint_loopback(device: &Device) -> Result<EndpointStream, String> {
+    let name = device
+        .get_friendlyname()
+        .unwrap_or_else(|_| "Playback device".into());
+    let desired = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE as usize, 2, None);
+    let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
+    let (sample_rate, channels, format, block_align) = match client.initialize_client(
+        &desired,
+        Direction::Capture,
+        StreamMode::PollingShared {
+            autoconvert: true,
+            buffer_duration_hns: BUFFER_DURATION_HNS,
+        },
+        None,
+    ) {
+        Ok(()) => (SAMPLE_RATE, 2usize, PcmFormat::F32, 8usize),
+        Err(_) => {
+            client = device.get_iaudioclient().map_err(|e| e.to_string())?;
+            let mix = client.get_mixformat().map_err(|e| e.to_string())?;
+            let format = pcm_format_of(&mix)?;
+            let sample_rate = mix.get_samplespersec();
+            let channels = usize::from(mix.get_nchannels());
+            let block_align = mix.get_blockalign() as usize;
+            client
+                .initialize_client(
+                    &mix,
+                    Direction::Capture,
+                    StreamMode::PollingShared {
+                        autoconvert: false,
+                        buffer_duration_hns: BUFFER_DURATION_HNS,
+                    },
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            (sample_rate, channels, format, block_align)
+        }
+    };
+    let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
+    client.start_stream().map_err(|e| e.to_string())?;
+    log::info!(
+        "[AllSystem] Tapping render endpoint: '{}' ({} Hz, {} ch, {:?})",
+        name,
+        sample_rate,
+        channels,
+        format
+    );
+    Ok(EndpointStream {
+        name,
+        client,
+        capture,
+        sample_rate,
+        channels,
+        format,
+        block_align,
+        queue: VecDeque::new(),
+    })
+}
+
+fn sync_endpoints(enumerator: &DeviceEnumerator, active: &mut HashMap<String, EndpointStream>) {
+    let Ok(collection) = enumerator.get_device_collection(Direction::Render) else {
+        return;
+    };
+    let Ok(count) = collection.get_nbr_devices() else {
+        return;
+    };
+    let mut present_ids = HashSet::with_capacity(count as usize);
+    for idx in 0..count {
+        let Ok(device) = collection.get_device_at_index(idx) else {
+            continue;
+        };
+        let Ok(id) = device.get_id() else {
+            continue;
+        };
+        present_ids.insert(id.clone());
+        if active.contains_key(&id) {
+            continue;
+        }
+        let name = device
+            .get_friendlyname()
+            .unwrap_or_else(|_| "Playback device".into());
+        match open_endpoint_loopback(&device) {
+            Ok(ep) => {
+                active.insert(id, ep);
+            }
+            Err(err) => {
+                log::warn!("[AllSystem] Skipping render endpoint '{}': {}", name, err);
+            }
+        }
+    }
+    let gone: Vec<String> = active
+        .keys()
+        .filter(|id| !present_ids.contains(*id))
+        .cloned()
+        .collect();
+    for id in gone {
+        if let Some(ep) = active.remove(&id) {
+            log::info!("[AllSystem] Render endpoint removed: '{}'", ep.name);
+            let _ = ep.client.stop_stream();
+        }
+    }
+}
+
+fn drain_endpoint(
+    ep: &mut EndpointStream,
+    bytes: &mut Vec<u8>,
+    mono: &mut Vec<f32>,
+    resampled: &mut Vec<f32>,
+) -> Result<(), String> {
+    if ep.block_align == 0 {
+        return Ok(());
+    }
+    loop {
+        let frames = ep
+            .capture
+            .get_next_packet_size()
+            .map_err(|e| format!("GetNextPacketSize: {e}"))?
+            .unwrap_or(0) as usize;
+        if frames == 0 {
+            return Ok(());
+        }
+        let needed = frames * ep.block_align;
+        if bytes.len() < needed {
+            bytes.resize(needed, 0);
+        }
+        let (read, info) = ep
+            .capture
+            .read_from_device(&mut bytes[..needed])
+            .map_err(|e| format!("read_from_device: {e}"))?;
+        if read == 0 {
+            return Ok(());
+        }
+        if info.flags.silent {
+            continue;
+        }
+        let byte_len = read as usize * ep.block_align;
+        decode_to_mono_f32(&bytes[..byte_len], ep.channels, ep.format, mono);
+        resample_linear(mono, ep.sample_rate, SAMPLE_RATE, resampled);
+        ep.queue.extend(resampled.iter().copied());
+    }
+}
+
+fn run_all_endpoints_loop(
+    enumerator: &DeviceEnumerator,
+    active: &mut HashMap<String, EndpointStream>,
+    stop_event: &OwnedHandle,
+    on_samples: &mut impl FnMut(&[f32]),
+) -> Result<(), String> {
+    const TICK_MS: u32 = 20;
+    const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+    const RECONNECT_DELAY: Duration = Duration::from_millis(300);
+
+    let start = Instant::now();
+    let mut emitted: u64 = 0;
+    let mut next_scan = start + SCAN_INTERVAL;
+    let mut bytes = Vec::new();
+    let mut mono = Vec::new();
+    let mut resampled = Vec::new();
+    let mut mixed = Vec::new();
+
+    loop {
+        // SAFETY: `stop_event` stays valid for the lifetime of this thread.
+        let woke = unsafe { WaitForSingleObject(stop_event.0, TICK_MS) };
+        match woke {
+            WAIT_OBJECT_0 => return Ok(()),
+            WAIT_TIMEOUT => {}
+            other => {
+                // SAFETY: reads the calling thread's last-error value.
+                let error = unsafe { GetLastError() };
+                return Err(format!(
+                    "WaitForSingleObject returned {:#x}: {error:?}",
+                    other.0
+                ));
+            }
+        }
+
+        let now = Instant::now();
+        if now >= next_scan {
+            sync_endpoints(enumerator, active);
+            next_scan = now + SCAN_INTERVAL;
+        }
+
+        let mut failed_ids = Vec::new();
+        for (id, ep) in active.iter_mut() {
+            if let Err(err) = drain_endpoint(ep, &mut bytes, &mut mono, &mut resampled) {
+                log::warn!(
+                    "[AllSystem] Render endpoint '{}' disconnected or reconfigured ({}); scheduling reconnect",
+                    ep.name,
+                    err
+                );
+                failed_ids.push(id.clone());
+            }
+        }
+        if !failed_ids.is_empty() {
+            for id in failed_ids {
+                if let Some(ep) = active.remove(&id) {
+                    let _ = ep.client.stop_stream();
+                }
+            }
+            next_scan = next_scan.min(now + RECONNECT_DELAY);
+        }
+
+        let target = (now.duration_since(start).as_secs_f64() * SAMPLE_RATE as f64) as u64;
+        let need = target.saturating_sub(emitted).min(4_800) as usize;
+        if need > 0 {
+            let mut queues: Vec<&mut VecDeque<f32>> =
+                active.values_mut().map(|ep| &mut ep.queue).collect();
+            mix_endpoint_queues(&mut queues, need, &mut mixed);
+            on_samples(&mixed);
+            emitted += need as u64;
         }
     }
 }

@@ -138,6 +138,14 @@ export const voiceService = {
   startAudioLevelMonitoring: (deviceNames: string[]) =>
     invoke<void>("start_audio_level_monitoring", { deviceNames }),
   stopAudioLevelMonitoring: () => invoke<void>("stop_audio_level_monitoring"),
+  switchRecordingDevices: (
+    micDeviceName: string | null,
+    systemDeviceName: string | null
+  ) =>
+    invoke<void>("switch_recording_devices", {
+      micDeviceName,
+      systemDeviceName,
+    }),
 
   // --- Voice settings ----------------------------------------------------
   getSettings: () => invoke<VoiceSettings>("voice_get_settings"),

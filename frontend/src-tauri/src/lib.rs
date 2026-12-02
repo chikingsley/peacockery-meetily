@@ -114,6 +114,7 @@ pub fn run() {
             audio::recording_commands::get_transcript_history,
             audio::recording_commands::start_audio_level_monitoring,
             audio::recording_commands::stop_audio_level_monitoring,
+            audio::recording_commands::switch_recording_devices,
             audio::recording_preferences::get_recording_preferences,
             audio::recording_preferences::set_recording_preferences,
             audio::recording_preferences::get_default_recordings_folder_path,

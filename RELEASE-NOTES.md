@@ -1,3 +1,2 @@
-- Restored the GMK agenda sync timer so Trello task completions and reschedules deliver cleanly without stalling on stale snapshots.
-- Completed calls now drop immediately into a collapsible Completed section at the bottom of the Calls list with one-click Undo / Reopen.
-- Added pending-change overlays so completed or reopened call tasks update in the list right away instead of waiting for the next Trello round-trip.
+- Replaced Windows process-loopback exclusion with an all-outputs WASAPI loopback mixer so All computer audio reliably captures Microsoft Teams, Chrome, Zoom, Bluetooth headsets, speakers, and monitor outputs simultaneously (with automatic hot-plug and Bluetooth HFP/A2DP recovery).
+- Unlocked live audio device switching in Settings -> Recording while a meeting is actively recording.

@@ -27,12 +27,14 @@ interface DeviceSelectionProps {
   /** `available` is the device list the selection was made from. */
   onDeviceChange: (devices: SelectedDevices, available: AudioDevice[]) => void;
   disabled?: boolean;
+  disableTest?: boolean;
 }
 
 export function DeviceSelection({
   selectedDevices,
   onDeviceChange,
   disabled = false,
+  disableTest = false,
 }: DeviceSelectionProps) {
   const desktop = useDesktopRuntime();
   const [devices, setDevices] = useState<AudioDevice[]>([]);
@@ -162,7 +164,7 @@ export function DeviceSelection({
           <button
             type="button"
             onClick={() => void toggleTest()}
-            disabled={disabled || !desktop}
+            disabled={disabled || disableTest || !desktop}
             className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
               isTesting
                 ? "bg-destructive/10 text-destructive hover:bg-destructive/10"
@@ -211,7 +213,7 @@ export function DeviceSelection({
         id="system-selection"
         icon={<Speaker className="h-4 w-4 text-muted-foreground" />}
         label="Call and system audio"
-        defaultLabel="Default playback device"
+        defaultLabel="All computer audio (recommended)"
         devices={outputDevices}
         value={selectedDevices.systemDevice}
         onChange={(systemDevice) =>
