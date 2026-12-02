@@ -213,8 +213,8 @@ export const voiceService = {
     invoke<void>("set_call_outcome", { meetingId, outcome }),
   callChangeStatus: (taskId: string) =>
     invoke<string | null>("call_change_status", { taskId }),
-  changeCallTask: (taskId: string, due: string | null) =>
-    invoke<void>("change_call_task", { taskId, due }),
+  changeCallTask: (taskId: string, due: string | null, reopen = false) =>
+    invoke<void>("change_call_task", { due, reopen, taskId }),
   callAttempts: (key: string) =>
     invoke<
       {

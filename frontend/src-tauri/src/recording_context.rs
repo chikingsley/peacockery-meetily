@@ -60,6 +60,10 @@ pub struct CalendarSnapshot {
 pub struct CallTask {
     #[serde(default)]
     pub editable: bool,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default, rename = "pendingStatus")]
+    pub pending_status: Option<String>,
     pub id: String,
     pub title: String,
     pub number: String,

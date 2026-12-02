@@ -74,6 +74,17 @@ const snapshot = {
       company: "Beta Pumps | Intro",
       source: "https://trello.com/c/beta",
     },
+    {
+      id: "call-c",
+      editable: true,
+      completed: true,
+      title: "Call Carol Gamma at 602-555-0303 about gasket spec",
+      number: "+16025550303",
+      due: "2026-11-29T18:00:00Z",
+      highPriority: false,
+      company: "Gamma Seals | Intro",
+      source: "https://trello.com/c/gamma",
+    },
   ],
 };
 
@@ -84,7 +95,13 @@ mock.module("next/navigation", () => ({
 
 mock.module("../src/contexts/CalendarContext", () => ({
   ...originalCalendar,
-  useCalendar: () => ({ snapshot, now, checked: true, error: "" }),
+  useCalendar: () => ({
+    snapshot,
+    now,
+    checked: true,
+    error: "",
+    refresh: async () => {},
+  }),
 }));
 
 mock.module("../src/contexts/RecordingStateContext", () => ({
@@ -239,5 +256,34 @@ describe("Calls page selection and separation", () => {
       dialButton!.props.onClick();
     });
     expect(startCalls[1]?.[3]).toBe(true);
+  });
+
+  test("groups completed calls under a collapsible Completed section with Reopen", async () => {
+    await act(async () => {
+      renderer = create(<Calls />);
+    });
+
+    const root = renderer!.root;
+    expect(textOf(root)).toContain("Alpha Valves");
+    expect(textOf(root)).not.toContain("Gamma Seals");
+
+    const completedToggle = findButtonByText(root, "Completed (1)");
+    expect(completedToggle).toBeDefined();
+    expect(completedToggle!.props["aria-expanded"]).toBe(false);
+
+    await act(async () => {
+      completedToggle!.props.onClick();
+    });
+
+    expect(textOf(root)).toContain("Gamma Seals");
+    const gammaRow = findButtonByText(root, "Gamma Seals");
+    expect(gammaRow).toBeDefined();
+
+    await act(async () => {
+      gammaRow!.props.onClick();
+    });
+
+    expect(textOf(root)).toContain("Reopen");
+    expect(textOf(root)).not.toContain("Mark complete");
   });
 });

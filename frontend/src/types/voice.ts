@@ -390,6 +390,8 @@ export interface CallContact {
 
 export interface CallTask {
   editable?: boolean;
+  completed?: boolean;
+  pendingStatus?: string | null;
   highPriority?: boolean;
   id: string;
   title: string;

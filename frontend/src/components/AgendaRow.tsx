@@ -9,6 +9,7 @@ export function AgendaRow({
   onSelect,
   selected,
   muted,
+  completed,
 }: {
   time: string;
   title: string;
@@ -18,6 +19,7 @@ export function AgendaRow({
   onSelect?: () => void;
   selected?: boolean;
   muted?: boolean;
+  completed?: boolean;
 }) {
   const content = (
     <>
@@ -27,7 +29,11 @@ export function AgendaRow({
         </span>
       )}
       <span className="min-w-0">
-        <span className="block text-sm font-medium">{title}</span>
+        <span
+          className={`block text-sm font-medium ${completed ? "line-through" : ""}`}
+        >
+          {title}
+        </span>
         {detail && (
           <span className="block text-xs text-muted-foreground">{detail}</span>
         )}
@@ -42,7 +48,7 @@ export function AgendaRow({
 
   return (
     <div
-      className={`flex items-center rounded-md border ${selected ? "border-primary bg-accent" : ""} ${muted ? "text-muted-foreground" : ""}`}
+      className={`flex items-center rounded-md border ${selected ? "border-primary bg-accent" : ""} ${muted || completed ? "text-muted-foreground" : ""}`}
     >
       {onSelect ? (
         <button

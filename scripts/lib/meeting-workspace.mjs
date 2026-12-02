@@ -46,22 +46,24 @@ export async function assignedCalls(memberName, includeClosed = false) {
       for (const item of list.checkItems) items.set(item.id, { ...item, highPriority, cardId: card.id });
     }
   }
-  return tasks
+  const mapped = tasks
     .filter(
       (t) =>
         t.assigneeId === members[0].id &&
         t.taskType === "CALL" &&
-        (includeClosed || t.status !== "DONE") &&
-        !t.deletedAt &&
-        (includeClosed || !t.trelloItemId || items.get(t.trelloItemId)?.state === "incomplete")
+        !t.deletedAt
     )
     .map((t) => {
       const item = items.get(t.trelloItemId);
+      const completed = item
+        ? item.state === "complete"
+        : t.status === "DONE";
       const phone = t.phone ?? {};
       const digits = (phone.primaryPhoneNumber ?? "").replace(/\D/g, "");
       return {
         id: t.id,
         editable: Boolean(item),
+        completed,
         ...(includeClosed && item ? { cardId: item.cardId, itemId: item.id, state: item.state } : {}),
         title: item?.name ?? t.title,
         company: t.trelloCard?.primaryLinkLabel ?? "",
@@ -69,8 +71,18 @@ export async function assignedCalls(memberName, includeClosed = false) {
         number: digits ? (phone.primaryPhoneCallingCode ?? "") + digits : "",
         due: (item ? item.due : t.dueAt) ?? "",
         highPriority: item?.highPriority ?? false,
+        _sortAt: Date.parse(t.updatedAt || t.dueAt || "") || 0,
       };
     });
+  if (includeClosed) {
+    return mapped.map(({ _sortAt, ...rest }) => rest);
+  }
+  const open = mapped.filter((t) => !t.completed);
+  const done = mapped
+    .filter((t) => t.completed)
+    .sort((a, b) => b._sortAt - a._sortAt)
+    .slice(0, 25);
+  return [...open, ...done].map(({ _sortAt, ...rest }) => rest);
 }
 
 export async function stageReviewedTranscripts(host) {

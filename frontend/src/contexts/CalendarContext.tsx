@@ -1,6 +1,13 @@
 "use client";
 
-import { createContext, useContext, useEffect, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import type { ReactNode } from "react";
 
 import { useDesktopRuntime } from "@/hooks/useDesktopRuntime";
@@ -15,12 +22,21 @@ export function calendarChanged() {
   window.dispatchEvent(new Event(changed));
 }
 
+const noopRefresh = () => Promise.resolve();
+
 const CalendarContext = createContext<{
   snapshot: CalendarSnapshot | null;
   error: string;
   now: number;
   checked: boolean;
-}>({ snapshot: null, error: "", now: 0, checked: false });
+  refresh: () => Promise<void>;
+}>({
+  snapshot: null,
+  error: "",
+  now: 0,
+  checked: false,
+  refresh: noopRefresh,
+});
 
 export const useCalendar = () => useContext(CalendarContext);
 
@@ -30,6 +46,8 @@ export function CalendarProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState("");
   const [now, setNow] = useState(0);
   const [checked, setChecked] = useState(false);
+  const refreshRef = useRef<() => Promise<void>>(noopRefresh);
+
   useEffect(() => {
     if (!desktop) {
       return;
@@ -60,6 +78,8 @@ export function CalendarProvider({ children }: { children: ReactNode }) {
       setNow(Date.now());
 
       if (pending) {
+        again = true;
+
         return;
       }
 
@@ -97,6 +117,8 @@ export function CalendarProvider({ children }: { children: ReactNode }) {
       }
     };
 
+    refreshRef.current = refresh;
+
     const invalidate = () => {
       revision++;
       setSnapshot(null);
@@ -113,14 +135,20 @@ export function CalendarProvider({ children }: { children: ReactNode }) {
 
     return () => {
       alive = false;
+      refreshRef.current = noopRefresh;
+
       window.clearInterval(timer);
       window.removeEventListener(changed, invalidate);
       window.removeEventListener("focus", refresh);
     };
   }, [desktop]);
 
+  const refresh = useCallback(() => refreshRef.current(), []);
+
   return (
-    <CalendarContext.Provider value={{ snapshot, error, now, checked }}>
+    <CalendarContext.Provider
+      value={{ snapshot, error, now, checked, refresh }}
+    >
       {children}
     </CalendarContext.Provider>
   );

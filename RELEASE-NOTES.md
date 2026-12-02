@@ -1,2 +1,3 @@
-- Added a Personal vs. CICA Portal toggle before recording, in the header during an active recording, and on Meeting Details so local-only recordings can be published later or unpublished queued, held, or failed recordings can be switched back to Personal.
-- Queued and retried uploads now start immediately when toggled on or retried.
+- Restored the GMK agenda sync timer so Trello task completions and reschedules deliver cleanly without stalling on stale snapshots.
+- Completed calls now drop immediately into a collapsible Completed section at the bottom of the Calls list with one-click Undo / Reopen.
+- Added pending-change overlays so completed or reopened call tasks update in the list right away instead of waiting for the next Trello round-trip.

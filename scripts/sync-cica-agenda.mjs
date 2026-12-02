@@ -126,12 +126,14 @@ if (process.argv[2] === "--list") {
           title: e.title,
           start: e.start,
         })),
-        ...(calls ?? []).map((c) => ({
-          key: "task:" + c.id,
-          title: c.title,
-          due: c.due,
-          source: c.source,
-        })),
+        ...(calls ?? [])
+          .filter((c) => !c.completed)
+          .map((c) => ({
+            key: "task:" + c.id,
+            title: c.title,
+            due: c.due,
+            source: c.source,
+          })),
       ],
       null,
       2

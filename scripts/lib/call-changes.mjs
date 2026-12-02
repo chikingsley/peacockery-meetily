@@ -34,10 +34,20 @@ function pc(calendar, receipts) {
 
 export function changeDecision(task, edit) {
   if (!task?.editable || task.title !== edit.title) return "Task changed. Review the current task.";
-  if (edit.due === null && task.state === "complete") return "Saved";
-  if (edit.due !== null && task.state === "incomplete" && Date.parse(task.due) === Date.parse(edit.due)) return "Saved";
+  const action = edit.action ?? (edit.due === null ? "complete" : "reschedule");
+  if (action === "complete") {
+    if (task.state === "complete") return "Saved";
+    if (task.state !== "incomplete" || task.due !== edit.before) return "Task changed. Review the current task.";
+    return "write";
+  }
+  if (action === "reopen") {
+    if (task.state === "incomplete") return "Saved";
+    if (task.state !== "complete") return "Task changed. Review the current task.";
+    return "write";
+  }
+  if (task.state === "incomplete" && Date.parse(task.due) === Date.parse(edit.due)) return "Saved";
   if (task.state !== "incomplete" || task.due !== edit.before) return "Task changed. Review the current task.";
-  if (edit.due !== null && !(Date.parse(edit.due) > Date.now())) return "Choose a future due time.";
+  if (!(Date.parse(edit.due) > Date.now())) return "Choose a future due time.";
   return "write";
 }
 
@@ -48,12 +58,25 @@ export async function processCallChanges(calendar) {
   const receipts = [];
   for (const edit of edits) {
     const task = tasks.find(t => t.id === edit.id);
+    const action = edit.action ?? (edit.due === null ? "complete" : "reschedule");
     let status = changeDecision(task, edit);
     if (status === "write") {
-      const result = spawnSync(join(homedir(),".local/bin/trello"), ["api","PUT",`/cards/${task.cardId}/checkItem/${task.itemId}`,"-q",edit.due === null ? "state=complete" : `due=${edit.due}`], {encoding:"utf8",timeout:12000});
+      const query = action === "complete"
+        ? "state=complete"
+        : action === "reopen"
+          ? "state=incomplete"
+          : `due=${edit.due}`;
+      const result = spawnSync(join(homedir(),".local/bin/trello"), ["api","PUT",`/cards/${task.cardId}/checkItem/${task.itemId}`,"-q",query], {encoding:"utf8",timeout:12000});
       if (result.status !== 0) continue;
       const saved = JSON.parse(result.stdout);
-      if (saved.id !== task.itemId || (edit.due === null ? saved.state !== "complete" : Date.parse(saved.due) !== Date.parse(edit.due))) continue;
+      const verified = saved.id === task.itemId && (
+        action === "complete"
+          ? saved.state === "complete"
+          : action === "reopen"
+            ? saved.state === "incomplete"
+            : Date.parse(saved.due) === Date.parse(edit.due)
+      );
+      if (!verified) continue;
       status = "Saved";
     }
     receipts.push({request:edit.request, status});

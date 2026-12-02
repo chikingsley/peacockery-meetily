@@ -11,4 +11,8 @@ test("Trello writes preserve external edits and allow safe replay",()=>{
   const due="2099-03-05T10:00:00Z";
   assert.equal(changeDecision(task,{...edit,due}),"write");
   assert.equal(changeDecision({...task,due},{...edit,due}),"Saved");
+  const reopen={title:"Call",before:"",due:null,action:"reopen"};
+  assert.equal(changeDecision({...task,state:"complete"},reopen),"write");
+  assert.equal(changeDecision(task,reopen),"Saved");
+  assert.notEqual(changeDecision({...task,state:"complete",title:"Other"},reopen),"write");
 });

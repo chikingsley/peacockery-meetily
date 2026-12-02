@@ -534,13 +534,14 @@ pub async fn snapshot(app: &tauri::AppHandle) -> Result<Option<CalendarSnapshot>
         return Ok(None);
     }
     // Managed installations receive a private agenda for their explicitly selected calendar.
-    if let Ok(bytes) = std::fs::read(
-        app.path()
-            .app_data_dir()
-            .map_err(|e| e.to_string())?
-            .join("managed-agenda.json"),
-    ) {
-        if let Some(snapshot) = managed_snapshot(&bytes, &s.calendar, chrono::Utc::now()) {
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    if let Ok(bytes) = std::fs::read(base.join("managed-agenda.json")) {
+        if let Some(mut snapshot) = managed_snapshot(&bytes, &s.calendar, chrono::Utc::now()) {
+            apply_pending_call_changes(
+                &base.join("call-changes"),
+                &s.calendar,
+                &mut snapshot.calls,
+            );
             return Ok(Some(snapshot));
         }
     }
@@ -718,6 +719,125 @@ mod tests {
         );
         assert_eq!(token_identity("malformed"), None);
     }
+
+    #[test]
+    fn pending_call_changes_overlay_complete_reopen_and_reschedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_task = |id: &str, completed: bool, due: &str| crate::recording_context::CallTask {
+            editable: true,
+            completed,
+            pending_status: None,
+            id: id.into(),
+            title: "Call".into(),
+            number: "+14805550101".into(),
+            due: due.into(),
+            high_priority: false,
+            company: "Co".into(),
+            source: "https://trello.com/c/x".into(),
+        };
+        std::fs::write(
+            dir.path().join("t-complete.json"),
+            r#"{"calendar":"cal-a","id":"t-complete","action":"complete","due":null}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("t-reopen.json"),
+            r#"{"calendar":"cal-a","id":"t-reopen","action":"reopen","due":null}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("t-resched.json"),
+            r#"{"calendar":"cal-a","id":"t-resched","due":"2099-01-01T15:00:00Z"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("t-other-cal.json"),
+            r#"{"calendar":"cal-b","id":"t-other","action":"complete","due":null}"#,
+        )
+        .unwrap();
+        let mut calls = vec![
+            make_task("t-complete", false, "2026-12-01T15:00:00Z"),
+            make_task("t-reopen", true, "2026-12-01T15:00:00Z"),
+            make_task("t-resched", false, "2026-12-01T15:00:00Z"),
+            make_task("t-other", false, "2026-12-01T15:00:00Z"),
+        ];
+        apply_pending_call_changes(dir.path(), "cal-a", &mut calls);
+        assert!(calls[0].completed);
+        assert_eq!(
+            calls[0].pending_status.as_deref(),
+            Some("Syncing to Trello")
+        );
+        assert!(!calls[1].completed);
+        assert_eq!(
+            calls[1].pending_status.as_deref(),
+            Some("Syncing to Trello")
+        );
+        assert_eq!(calls[2].due, "2099-01-01T15:00:00Z");
+        assert_eq!(
+            calls[2].pending_status.as_deref(),
+            Some("Syncing to Trello")
+        );
+        assert!(!calls[3].completed);
+        assert!(calls[3].pending_status.is_none());
+    }
+}
+
+fn call_change_action(change: &Value) -> &str {
+    change["action"].as_str().unwrap_or_else(|| {
+        if change["due"].is_null() {
+            "complete"
+        } else {
+            "reschedule"
+        }
+    })
+}
+
+fn apply_pending_call_changes(
+    dir: &std::path::Path,
+    calendar: &str,
+    calls: &mut [crate::recording_context::CallTask],
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(change) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if change["calendar"].as_str() != Some(calendar) {
+            continue;
+        }
+        let Some(id) = change["id"].as_str() else {
+            continue;
+        };
+        let Some(call) = calls.iter_mut().find(|c| c.id == id) else {
+            continue;
+        };
+        match call_change_action(&change) {
+            "complete" => {
+                call.completed = true;
+                call.pending_status = Some("Syncing to Trello".into());
+            }
+            "reopen" => {
+                call.completed = false;
+                call.pending_status = Some("Syncing to Trello".into());
+            }
+            "reschedule" => {
+                if let Some(due) = change["due"].as_str() {
+                    call.due = due.to_string();
+                    call.pending_status = Some("Syncing to Trello".into());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Stage an edit for the authenticated GMK agenda publisher. The PC holds no Trello credential.
@@ -726,27 +846,64 @@ pub async fn change_call_task(
     app: tauri::AppHandle,
     task_id: String,
     due: Option<String>,
+    reopen: Option<bool>,
 ) -> Result<(), String> {
     let calendar = selection(&app).calendar;
     let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let bytes = std::fs::read(base.join("managed-agenda.json"))
         .map_err(|_| "Managed agenda unavailable")?;
-    let task = managed_snapshot(&bytes, &calendar, chrono::Utc::now())
-        .and_then(|s| s.calls.into_iter().find(|t| t.id == task_id && t.editable))
+    let snapshot = managed_snapshot(&bytes, &calendar, chrono::Utc::now())
+        .ok_or("Agenda sync is offline or stale. Wait a minute for sync to reconnect.")?;
+    let task = snapshot
+        .calls
+        .into_iter()
+        .find(|t| t.id == task_id && t.editable)
         .ok_or("Refresh the call list before editing this task")?;
-    if let Some(time) = &due {
-        let date =
-            chrono::DateTime::parse_from_rfc3339(time).map_err(|_| "Choose a valid due time")?;
-        if date <= chrono::Utc::now() {
-            return Err("Choose a future due time".into());
-        }
-    }
+    let reopen = reopen.unwrap_or(false);
+    let action = if reopen {
+        "reopen"
+    } else if due.is_none() {
+        "complete"
+    } else {
+        "reschedule"
+    };
     let id = uuid::Uuid::parse_str(&task.id).map_err(|_| "Invalid task ID")?;
     let dir = base.join("call-changes");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{id}.json"));
+    if path.exists() {
+        if let Ok(existing_bytes) = std::fs::read(&path) {
+            if let Ok(existing) = serde_json::from_slice::<Value>(&existing_bytes) {
+                let existing_action = call_change_action(&existing);
+                if (existing_action == "complete" && action == "reopen")
+                    || (existing_action == "reopen" && action == "complete")
+                {
+                    let _ = std::fs::remove_file(&path);
+                    return Ok(());
+                }
+            }
+        }
+        return Err("A change is already queued for this task".into());
+    }
+    if (action == "reopen" && !task.completed) || (action == "complete" && task.completed) {
+        return Ok(());
+    }
+    if action == "reschedule" {
+        if let Some(time) = &due {
+            let date = chrono::DateTime::parse_from_rfc3339(time)
+                .map_err(|_| "Choose a valid due time")?;
+            if date <= chrono::Utc::now() {
+                return Err("Choose a future due time".into());
+            }
+        }
+    }
+    match std::fs::remove_file(dir.join(format!("{id}.json.result"))) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.to_string()),
+    }
     let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
-    serde_json::to_writer(&mut temp, &json!({"calendar":calendar,"id":task.id,"title":task.title,"before":task.due,"due":due,"request":uuid::Uuid::new_v4().to_string()})).map_err(|e|e.to_string())?;
+    serde_json::to_writer(&mut temp, &json!({"calendar":calendar,"id":task.id,"title":task.title,"before":task.due,"due":due,"action":action,"request":uuid::Uuid::new_v4().to_string()})).map_err(|e|e.to_string())?;
     temp.persist_noclobber(path)
         .map_err(|_| "A change is already queued for this task")?;
     Ok(())
