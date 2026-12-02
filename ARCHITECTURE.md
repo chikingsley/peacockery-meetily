@@ -186,7 +186,8 @@ Meetings / transcripts:
 - `api_get_meeting_metadata(meeting_id) -> MeetingMetadata` (all meeting columns, `live_complete: bool|null` included, + `audio_path: string|null` – the folder's `audio.*` file – + `audio_saving: bool` – the audio is still being encoded from the journal – + `has_live`, `has_final`, optional `recording_context`)
 - `api_get_meeting_transcripts(meeting_id, limit, offset, source?: "best"|"live"|"final") ->  {transcripts: Transcript[], total_count, has_more, source: "live"|"final"}` where `Transcript = {id, text, timestamp, speaker|null, source, audio_start_time, audio_end_time, duration}`
 - `api_save_meeting_title(meeting_id, title)`, `api_delete_meeting(meeting_id)`, `open_meeting_folder(meeting_id)`
-- `rename_speaker(meeting_id, from, to) -> number` – renames on `final` rows (and `live` rows) of that meeting; returns rows changed
+- `rename_speaker(meeting_id, from, to) -> number` - renames on `final` rows (and `live` rows) of that meeting; returns rows changed (speaker rename dialog prefills clickable quick-pick suggestions from `me_label`, calendar respondents / call contact, and existing transcript speakers in both Live Transcript and Meeting Details)
+- `meeting_review(meeting_id) -> {brief_key, calendar_event, contact_name, names, manual_outcome, outcomes}` - returns live auto-named speakers, meeting provenance (`brief_key`, `calendar_event`, `contact_name`), and call outcomes for the meeting
 - `start_final_transcript(meeting_id, model?: string)` – (re)run the final transcript; returns immediately
 - `get_final_transcript_status(meeting_id) -> {state, model, error}`
 - Import: `select_and_validate_audio_command()`, `validate_audio_file_command(path)`, `start_import_audio_command(source_path, title?) -> {meeting_id}` (copies the file into a new meeting folder, then runs the final transcript), `cancel_import_command()`

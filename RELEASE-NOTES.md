@@ -1,3 +1,2 @@
-- Made microphone capture automatically recover within ~250 ms without blocking popups or red error banners when a Bluetooth headset turns off, disconnects, or resets.
-- Added automatic tracking of Windows default microphone changes mid-recording (when Default microphone is selected) plus automatic reconnection when turning a headset back on after recording system audio alone.
-- Added automatic fallback to the Windows default mic or system-only capture if a selected headset is powered off when starting a recording.
+- Added clickable quick-pick name suggestions when renaming a speaker in both Live Transcript and Meeting Details, prefilled from your configured name (`me_label`), meeting respondents on the calendar invite (cleaned of org tags and `Last, First` formatting), CRM call contacts, and other speakers already present in the transcript.
+- Click a suggested name to prefill the rename box (or double-click to apply immediately), while keeping free-text entry for any custom name.

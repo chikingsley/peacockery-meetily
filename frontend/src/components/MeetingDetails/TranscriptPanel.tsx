@@ -4,10 +4,15 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { Textarea } from "@/components/ui/textarea";
+import { useCalendar } from "@/contexts/CalendarContext";
 import { useConfig } from "@/contexts/ConfigContext";
 import type { FinalTranscriptView } from "@/hooks/meeting-details/useFinalTranscript";
 import { useMeetingReview } from "@/hooks/useMeetingReview";
 import { formatCallOutcome } from "@/lib/recording-context";
+import {
+  buildSpeakerSuggestions,
+  calendarEventsForMeeting,
+} from "@/lib/speaker-suggestions";
 import { activeTranscriptId, speakersOf } from "@/lib/transcript-format";
 import {
   liveTranscriptLabel,
@@ -63,6 +68,7 @@ export function TranscriptPanel({
   onLoadMore,
 }: TranscriptPanelProps) {
   const { voiceSettings, voiceModels } = useConfig();
+  const { snapshot } = useCalendar();
   const { review } = useMeetingReview(meeting.id);
   const audioRef = useRef<HTMLAudioElement>(null);
   const [playhead, setPlayhead] = useState<number | null>(null);
@@ -88,14 +94,36 @@ export function TranscriptPanel({
     : liveTranscriptLabel(meeting, voiceModels?.final);
 
   const speakerSuggestions = useMemo(() => {
-    const names = [
-      voiceSettings?.me_label,
-      voiceSettings?.them_label,
-      ...speakersOf(transcripts),
-    ].filter((n): n is string => !!n);
+    const calendarEvents = calendarEventsForMeeting({
+      briefKey: meeting.recording_context?.brief_key ?? review.brief_key,
+      calendarEvent:
+        meeting.recording_context?.calendar_event ?? review.calendar_event,
+      contactName: review.contact_name,
+      snapshotEvents: snapshot?.events,
+      timestampMs: meeting.created_at ? Date.parse(meeting.created_at) : null,
+    });
 
-    return [...new Set(names)];
-  }, [voiceSettings?.me_label, voiceSettings?.them_label, transcripts]);
+    return buildSpeakerSuggestions({
+      calendarEvents,
+      contactName: review.contact_name,
+      currentSpeaker: renaming,
+      existingSpeakers: speakersOf(transcripts),
+      meLabel: voiceSettings?.me_label,
+      themLabel: voiceSettings?.them_label,
+    });
+  }, [
+    meeting.recording_context?.brief_key,
+    meeting.recording_context?.calendar_event,
+    meeting.created_at,
+    review.brief_key,
+    review.calendar_event,
+    review.contact_name,
+    snapshot?.events,
+    renaming,
+    transcripts,
+    voiceSettings?.me_label,
+    voiceSettings?.them_label,
+  ]);
 
   const seek = useCallback((seconds: number) => {
     const audio = audioRef.current;

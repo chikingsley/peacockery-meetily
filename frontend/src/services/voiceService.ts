@@ -250,6 +250,8 @@ export const voiceService = {
     invoke<{
       manual_outcome?: string | null;
       brief_key?: string | null;
+      calendar_event?: CalendarEvent | null;
+      contact_name?: string | null;
       names: Record<string, string>;
       outcomes: { kind: string; seconds: number; quote: string }[];
     }>("meeting_review", { meetingId }),

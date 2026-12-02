@@ -112,30 +112,44 @@ fn automatic(label: &str) -> bool {
 #[tauri::command]
 pub async fn meeting_review(app: AppHandle, meeting_id: String) -> Result<Value, String> {
     let pool = app.state::<AppState>().db_manager.pool().clone();
+    load_meeting_review(&pool, &meeting_id).await
+}
+
+async fn load_meeting_review(pool: &SqlitePool, meeting_id: &str) -> Result<Value, String> {
     let names: Vec<(String, String)> =
         sqlx::query_as("SELECT label,name FROM speaker_names WHERE meeting_id=? AND source='live'")
-            .bind(&meeting_id)
-            .fetch_all(&pool)
+            .bind(meeting_id)
+            .fetch_all(pool)
             .await
             .map_err(|e| e.to_string())?;
     let outcomes: Option<String> =
         sqlx::query_scalar("SELECT outcomes FROM meeting_reviews WHERE meeting_id=?")
-            .bind(&meeting_id)
-            .fetch_optional(&pool)
+            .bind(meeting_id)
+            .fetch_optional(pool)
             .await
             .map_err(|e| e.to_string())?;
-    let manual:Option<String>=sqlx::query_scalar("SELECT manual_outcome FROM call_destinations WHERE meeting_id=? AND manual_outcome IS NOT NULL")
-        .bind(&meeting_id).fetch_optional(&pool).await.map_err(|e|e.to_string())?;
-    let brief_key =
-        crate::database::repositories::meeting::MeetingsRepository::get(&pool, &meeting_id)
+    let destination: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT name, manual_outcome FROM call_destinations WHERE meeting_id=?")
+            .bind(meeting_id)
+            .fetch_optional(pool)
             .await
-            .map_err(|e| e.to_string())?
-            .and_then(|m| m.folder_path)
-            .and_then(|f| RecordingContext::load(Path::new(&f)))
-            .and_then(|c| c.brief_key);
-    Ok(
-        json!({"brief_key":brief_key,"names":names.into_iter().collect::<BTreeMap<_,_>>(),"manual_outcome":manual,"outcomes":outcomes.and_then(|s|serde_json::from_str::<Vec<Value>>(&s).ok()).unwrap_or_default()}),
-    )
+            .map_err(|e| e.to_string())?;
+    let (contact_name, manual) = destination.unwrap_or((None, None));
+    let context = crate::database::repositories::meeting::MeetingsRepository::get(pool, meeting_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|m| m.folder_path)
+        .and_then(|f| RecordingContext::load(Path::new(&f)));
+    let brief_key = context.as_ref().and_then(|c| c.brief_key.clone());
+    let calendar_event = context.and_then(|c| c.calendar_event);
+    Ok(json!({
+        "brief_key": brief_key,
+        "calendar_event": calendar_event,
+        "contact_name": contact_name,
+        "names": names.into_iter().collect::<BTreeMap<_, _>>(),
+        "manual_outcome": manual,
+        "outcomes": outcomes.and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()).unwrap_or_default(),
+    }))
 }
 
 async fn review_one(
@@ -433,5 +447,68 @@ mod tests {
         assert!(!introduced("Hello, Robert. This is Chi calling.", "Robert"));
         assert!(!introduced("I'm Christina", "Chris"));
         assert!(introduced("My name’s Kurt Schroeder", "Kurt Schroeder"));
+    }
+
+    #[tokio::test]
+    async fn load_meeting_review_includes_calendar_event_and_contact_name() {
+        use crate::recording_context::{CalendarEvent, CalendarPerson, RecordingMode};
+
+        let pool = crate::database::test_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let event = CalendarEvent {
+            id: "evt-1".into(),
+            title: "Design Sync".into(),
+            start: "2026-12-02T16:00:00Z".into(),
+            end: "2026-12-02T17:00:00Z".into(),
+            location: "Teams".into(),
+            online: true,
+            organizer: Some(CalendarPerson {
+                name: "Brown-Williams, Michole".into(),
+                email: "m@example.test".into(),
+            }),
+            invitees: vec![CalendarPerson {
+                name: "Chibuzor Ejimofor (Cicahuntek)".into(),
+                email: "chi@example.test".into(),
+            }],
+        };
+        RecordingContext {
+            mode: RecordingMode::Online,
+            calendar_event: Some(event.clone()),
+            brief_key: Some("event:evt-1".into()),
+        }
+        .save(dir.path())
+        .unwrap();
+
+        sqlx::query("INSERT INTO meetings(id,title,folder_path,status) VALUES('m1','Design Sync',?,'stopped')")
+            .bind(dir.path().to_string_lossy().as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO call_destinations(meeting_id,task_key,name,number,manual_outcome) VALUES('m1','task:t1','Chris Morrison','+15551234567',NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO speaker_names(meeting_id,source,label,name,evidence) VALUES('m1','live','Speaker 1','Chi','manual')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO meeting_reviews(meeting_id,revision,outcomes) VALUES('m1','end:1','[{\"kind\":\"conversation\",\"seconds\":12,\"quote\":\"hello\"}]')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let value = load_meeting_review(&pool, "m1").await.unwrap();
+        assert_eq!(value["brief_key"], "event:evt-1");
+        assert_eq!(value["contact_name"], "Chris Morrison");
+        assert_eq!(value["manual_outcome"], Value::Null);
+        assert_eq!(value["names"]["Speaker 1"], "Chi");
+        assert_eq!(value["outcomes"][0]["kind"], "conversation");
+        let parsed: CalendarEvent =
+            serde_json::from_value(value["calendar_event"].clone()).unwrap();
+        assert_eq!(parsed, event);
     }
 }

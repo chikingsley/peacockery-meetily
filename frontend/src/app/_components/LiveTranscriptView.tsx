@@ -1,14 +1,20 @@
-import { memo, useState } from "react";
+import { memo, useMemo, useState } from "react";
+import { toast } from "sonner";
 
 import { EnglishCaption } from "@/components/EnglishCaption";
 import { MeetingBrief } from "@/components/MeetingBrief";
 import { SpeakerRenameDialog } from "@/components/MeetingDetails/SpeakerRenameDialog";
 import { SpeakerChip } from "@/components/SpeakerChip";
 import { useCalendar } from "@/contexts/CalendarContext";
+import { useConfig } from "@/contexts/ConfigContext";
 import { useMeetingReview } from "@/hooks/useMeetingReview";
 import { calendarTimeLeft } from "@/lib/recording-context";
+import {
+  buildSpeakerSuggestions,
+  calendarEventsForMeeting,
+} from "@/lib/speaker-suggestions";
 import { formatRecordingTime } from "@/lib/transcript-format";
-import { voiceService } from "@/services/voiceService";
+import { errorMessage, voiceService } from "@/services/voiceService";
 import type { LiveLine, TranscriptInterim } from "@/types/voice";
 
 interface LiveTranscriptViewProps {
@@ -66,13 +72,62 @@ export function LiveTranscriptView({
 }: LiveTranscriptViewProps) {
   const { review, refresh } = useMeetingReview(meetingId);
   const { now, snapshot } = useCalendar();
+  const { voiceSettings } = useConfig();
 
-  const event = snapshot?.events.find(
-    (e) => `event:${e.id}` === review.brief_key
-  );
+  const event =
+    review.calendar_event ??
+    snapshot?.events.find((e) => `event:${e.id}` === review.brief_key);
 
   const [renaming, setRenaming] = useState<string | null>(null);
   const empty = lines.length === 0 && interims.length === 0;
+
+  const calendarEvents = useMemo(
+    () =>
+      calendarEventsForMeeting({
+        briefKey: review.brief_key,
+        calendarEvent: review.calendar_event,
+        contactName: review.contact_name,
+        snapshotEvents: snapshot?.events,
+        timestampMs: now > 0 ? now : null,
+      }),
+    [
+      review.brief_key,
+      review.calendar_event,
+      review.contact_name,
+      snapshot?.events,
+      now,
+    ]
+  );
+
+  const existingSpeakers = useMemo(() => {
+    const names = lines
+      .map((line) =>
+        line.speaker ? (review.names[line.speaker] ?? line.speaker) : null
+      )
+      .filter((s): s is string => !!s);
+
+    return [...names, ...Object.values(review.names)];
+  }, [lines, review.names]);
+
+  const speakerSuggestions = useMemo(
+    () =>
+      buildSpeakerSuggestions({
+        calendarEvents,
+        contactName: review.contact_name,
+        currentSpeaker: renaming,
+        existingSpeakers,
+        meLabel: voiceSettings?.me_label,
+        themLabel: voiceSettings?.them_label,
+      }),
+    [
+      calendarEvents,
+      review.contact_name,
+      renaming,
+      existingSpeakers,
+      voiceSettings?.me_label,
+      voiceSettings?.them_label,
+    ]
+  );
 
   return (
     <div className="px-4 py-2">
@@ -93,12 +148,22 @@ export function LiveTranscriptView({
       )}
       <SpeakerRenameDialog
         speaker={renaming}
-        suggestions={Object.values(review.names)}
+        suggestions={speakerSuggestions}
         onClose={() => setRenaming(null)}
         onRename={async (from, to) => {
-          if (meetingId) {
+          if (!meetingId) {
+            return;
+          }
+
+          try {
             await voiceService.renameSpeaker(meetingId, from, to);
             await refresh();
+            toast.success(`Renamed "${from}" to "${to}"`);
+          } catch (error) {
+            toast.error("Failed to rename speaker", {
+              description: errorMessage(error),
+            });
+            throw error;
           }
         }}
       />
