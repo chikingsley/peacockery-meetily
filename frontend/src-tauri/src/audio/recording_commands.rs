@@ -13,9 +13,10 @@ use std::sync::{
     Arc, Mutex,
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+use tauri_plugin_dialog::DialogExt;
 
-use super::device_monitor::MicDisconnected;
+use super::device_monitor::MicEvent;
+use super::devices::list_input_devices;
 use super::recording_manager::{LiveSetup, RecordingManager};
 use super::recording_saver::MeetingTarget;
 use super::stream::{
@@ -101,14 +102,19 @@ pub struct RecordingStopped {
 // DEVICE RESOLUTION
 // ============================================================================
 
-/// A selected microphone must still exist. Only a default-device selection follows Windows.
+/// A selected microphone falls back cleanly to the Windows default if disconnected at start.
 fn resolve_mic_or_default<R: Runtime>(
     app: &AppHandle<R>,
     requested_name: Option<&str>,
 ) -> Result<Option<Arc<AudioDevice>>, String> {
     if let Some(name) = requested_name {
-        let device = parse_audio_device(name).map_err(|e| e.to_string())?;
-        return Ok(Some(Arc::new(device)));
+        match parse_audio_device(name) {
+            Ok(device) => return Ok(Some(Arc::new(device))),
+            Err(e) => warn!(
+                "Requested microphone '{}' unavailable ({}); falling back to default input",
+                name, e
+            ),
+        }
     }
     match default_input_device() {
         Ok(device) => Ok(Some(Arc::new(device))),
@@ -268,6 +274,7 @@ async fn start_recording(
     let _ = app.emit("recording-starting", serde_json::json!({}));
     crate::tray::set_tray_state(app, crate::tray::RecordingState::Starting);
 
+    let follow_default_mic = mic_device_name.is_none();
     let microphone_device = resolve_mic_or_default(app, mic_device_name.as_deref())?;
     let system_source = resolve_system_or_default(system_device_name.as_deref())?;
     if microphone_device.is_none() && system_source.is_none() {
@@ -362,6 +369,7 @@ async fn start_recording(
     let mut manager = match RecordingManager::start(
         target,
         microphone_device,
+        follow_default_mic,
         system_source.clone(),
         live,
         levels,
@@ -399,6 +407,8 @@ async fn start_recording(
         );
     });
     let device_event_receiver = manager.take_device_event_receiver();
+    let mic_error_receiver = manager.take_mic_error_receiver();
+    let mic_error_sender = manager.mic_error_sender();
     let system_error_receiver = manager.take_system_error_receiver();
     let system_error_sender = manager.system_error_sender();
     let session = manager.get_state().clone();
@@ -423,8 +433,14 @@ async fn start_recording(
             }
         });
     }
-    if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session.clone());
+    if let (Some(dev_rx), Some(err_rx)) = (device_event_receiver, mic_error_receiver) {
+        spawn_device_event_processor(
+            app.clone(),
+            dev_rx,
+            err_rx,
+            mic_error_sender,
+            session.clone(),
+        );
     }
     if let Some(receiver) = system_error_receiver {
         spawn_system_recovery_processor(
@@ -672,91 +688,30 @@ pub async fn get_transcript_history() -> Vec<LiveLine> {
 }
 
 // ============================================================================
-// MIC HOT-SWAP (disconnect recovery)
+// MIC HOT-SWAP (automatic zero-popup recovery + live switching)
 // ============================================================================
 
-/// Perform mic hot-swap using phased locking — never holds RECORDING_MANAGER during I/O
-/// except the brief mic-stream stop in Phase 1.
-/// If CPAL hangs during stream creation, only this task blocks; stop flow stays unblocked.
-async fn perform_mic_hot_swap_task<R: Runtime>(
-    new_device_name: String,
-    session: &Arc<super::RecordingState>,
-    app: AppHandle<R>,
-) -> Result<(), String> {
-    info!("[HOT_SWAP] Starting mic hot-swap to '{}'", new_device_name);
-
-    match do_mic_swap(&new_device_name, session).await {
-        Ok(()) => {
-            info!("[HOT_SWAP] Mic switched to '{}'", new_device_name);
-            let _ = app.emit(
-                "mic-device-switched",
-                serde_json::json!({
-                    "device_name": new_device_name
-                }),
-            );
-            Ok(())
-        }
-        Err(e) => {
-            if !session_live(session) {
-                return Err(e);
-            }
-            warn!("[HOT_SWAP] First attempt failed: {} — retrying in 500ms", e);
-            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
-            match do_mic_swap(&new_device_name, session).await {
-                Ok(()) => {
-                    info!("[HOT_SWAP] Mic switched to '{}' on retry", new_device_name);
-                    let _ = app.emit(
-                        "mic-device-switched",
-                        serde_json::json!({
-                            "device_name": new_device_name
-                        }),
-                    );
-                    Ok(())
-                }
-                Err(e) => {
-                    error!("[HOT_SWAP] Mic swap failed after retry: {}", e);
-                    if session_live(session) {
-                        let _ = app.emit(
-                            "mic-swap-failed",
-                            serde_json::json!({
-                                "error": e,
-                                "device_name": new_device_name
-                            }),
-                        );
-                    }
-                    Err(e)
-                }
-            }
-        }
-    }
-}
-
-/// Phased mic swap — lock is never held during async I/O.
+/// Phased mic swap: lock is never held during stream teardown or async creation.
 async fn do_mic_swap(
     device_name: &str,
     session: &Arc<super::RecordingState>,
+    mic_error_sender: &tokio::sync::mpsc::UnboundedSender<String>,
+    follow_default_override: Option<bool>,
 ) -> Result<(), String> {
-    // Phase 1: Lock briefly — verify identity, take old stream OUT (no teardown under lock)
     let old_mic = {
         let mut guard = lock_manager();
         let manager = guard
             .as_mut()
             .ok_or_else(|| "Recording manager not available".to_string())?;
         if !manager.is_recording() {
-            return Err("Recording stopped — aborting mic hot-swap".to_string());
+            return Err("Recording stopped - aborting mic hot-swap".to_string());
         }
         if !Arc::ptr_eq(manager.get_state(), session) {
-            return Err("Session changed before hot-swap — aborting".to_string());
+            return Err("Session changed before hot-swap - aborting".to_string());
         }
         manager.take_mic_stream_for_swap()
-    }; // lock released
+    };
 
-    // Tear down the dead mic OUTSIDE the lock — cpal stop()/drop on a
-    // disconnected BT device can stall; doing it under RECORDING_MANAGER
-    // would freeze stop_recording.
-    // Non-fatal: the replacement stream is created next regardless, so a
-    // teardown error/stall on the already-dead device must not abort the swap.
     if let Some(s) = old_mic {
         if let Err(e) = s.stop() {
             warn!(
@@ -766,16 +721,8 @@ async fn do_mic_swap(
         }
     }
 
-    // Phase 2: Async I/O WITHOUT lock — may be slow, that's OK
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-    // Build the AudioDevice directly from the name — the caller
-    // already resolved the approved input via
-    // default_input_device(). Skipping list_audio_devices() here avoids a
-    // full cpal enumeration on the exact BT-transition hot path where it's
-    // known to hang 100+ s. The real device
-    // validation happens inside AudioStream::create → get_device_and_config
-    // which does a targeted host.input_devices() lookup by name.
     let device_arc =
         std::sync::Arc::new(AudioDevice::new(device_name.to_string(), DeviceType::Input));
 
@@ -783,84 +730,233 @@ async fn do_mic_swap(
         "[HOT_SWAP] Creating new mic stream for '{}' (lock released)",
         device_name
     );
-    let new_stream = super::stream::AudioStream::create(
-        device_arc.clone(),
-        session.clone(),
-        super::recording_state::DeviceType::Microphone,
+    let new_stream = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        super::stream::AudioStream::create_with_error(
+            device_arc.clone(),
+            session.clone(),
+            super::recording_state::DeviceType::Microphone,
+            Some(mic_error_sender.clone()),
+        ),
     )
     .await
+    .map_err(|_| format!("Timed out creating mic stream for '{}'", device_name))?
     .map_err(|e| format!("Failed to create mic stream: {}", e))?;
 
-    // Phase 3: Lock briefly — install ONLY if still the same session
     {
         let mut guard = lock_manager();
         match guard.as_mut() {
             Some(manager) if Arc::ptr_eq(manager.get_state(), session) => {
-                manager.set_mic_stream_after_swap(new_stream, device_arc);
+                manager.set_mic_stream_after_swap(new_stream, device_arc, follow_default_override);
                 info!("[HOT_SWAP] Mic hot-swap to '{}' completed", device_name);
             }
             Some(_) => {
                 return Err(
-                    "Session changed during hot-swap — discarding stale mic stream".to_string(),
+                    "Session changed during hot-swap - discarding stale mic stream".to_string(),
                 );
             }
             None => {
                 return Err("Recording manager gone during hot-swap".to_string());
             }
         }
-    } // lock released
+    }
 
     Ok(())
 }
 
-/// Serial per recording. Each replacement requires consent and a decline lasts for this session.
+async fn recover_mic_automatically<R: Runtime>(
+    app: &AppHandle<R>,
+    session: &Arc<super::RecordingState>,
+    mic_error_sender: &tokio::sync::mpsc::UnboundedSender<String>,
+    preferred_name: Option<String>,
+    previous_name: Option<String>,
+) {
+    let waits_ms = [250u64, 500, 1000, 1500];
+    let mut last_error = String::new();
+
+    for (idx, wait_ms) in waits_ms.iter().enumerate() {
+        tokio::time::sleep(tokio::time::Duration::from_millis(*wait_ms)).await;
+        if !session_live(session) {
+            return;
+        }
+
+        let mut candidates: Vec<String> = Vec::new();
+        let mut push_unique = |name: String| {
+            if !name.is_empty() && !candidates.contains(&name) {
+                candidates.push(name);
+            }
+        };
+        if let Some(pref) = &preferred_name {
+            push_unique(pref.clone());
+        }
+        if let Ok(def) = default_input_device() {
+            push_unique(def.name);
+        }
+        if let Some(prev) = &previous_name {
+            push_unique(prev.clone());
+        }
+        if let Ok(inputs) = list_input_devices().await {
+            for d in inputs {
+                push_unique(d.name);
+            }
+        }
+
+        for candidate in candidates {
+            if !session_live(session) {
+                return;
+            }
+            match do_mic_swap(&candidate, session, mic_error_sender, None).await {
+                Ok(()) => {
+                    info!(
+                        "[HOT_SWAP] Microphone automatically recovered on attempt {} using '{}'",
+                        idx + 1,
+                        candidate
+                    );
+                    if previous_name.as_deref() != Some(candidate.as_str()) {
+                        let _ = app.emit(
+                            "mic-device-switched",
+                            serde_json::json!({ "device_name": candidate }),
+                        );
+                    }
+                    return;
+                }
+                Err(err) => {
+                    warn!(
+                        "[HOT_SWAP] Auto-recovery attempt {} failed for '{}': {}",
+                        idx + 1,
+                        candidate,
+                        err
+                    );
+                    last_error = err;
+                }
+            }
+        }
+    }
+
+    if session_live(session) {
+        let mut notify_unavailable = false;
+        if let Some(manager) = lock_manager()
+            .as_mut()
+            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), session))
+        {
+            if let Some(dead_mic) = manager.take_mic_stream_for_swap() {
+                drop(dead_mic);
+            }
+            notify_unavailable = manager.active_mic_name().is_some() || previous_name.is_some();
+            manager.clear_mic_in_monitor(None);
+        }
+        warn!(
+            "[HOT_SWAP] No working microphone found right now ({}); continuing system audio while watching for mic return",
+            last_error
+        );
+        if notify_unavailable {
+            let _ = app.emit("mic-unavailable", serde_json::json!({}));
+        }
+    }
+}
+
+/// Serial per recording: handles immediate CPAL stream errors (~250 ms) and 2 s device monitor
+/// events with zero blocking popups.
 fn spawn_device_event_processor<R: Runtime>(
     app: AppHandle<R>,
-    mut receiver: tokio::sync::mpsc::UnboundedReceiver<MicDisconnected>,
+    mut device_rx: tokio::sync::mpsc::UnboundedReceiver<MicEvent>,
+    mut error_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    mic_error_sender: tokio::sync::mpsc::UnboundedSender<String>,
     session: Arc<super::RecordingState>,
 ) {
     tokio::spawn(async move {
-        let mut declined = std::collections::HashSet::new();
-        let mut failures = 0;
-        while let Some(MicDisconnected { device_name }) = receiver.recv().await {
-            if !session_live(&session) {
-                break;
-            }
-            let Ok(device) = default_input_device() else {
-                continue;
-            };
-            let name = device.name;
-            if name == device_name || declined.contains(&name) {
-                continue;
-            }
-            let (answer, response) = tokio::sync::oneshot::channel();
-            app.dialog()
-                .message(format!("{device_name} disconnected. Switch this recording to {name}? This microphone may pick up the room."))
-                .title("Microphone disconnected")
-                .buttons(MessageDialogButtons::OkCancelCustom(format!("Use {name}"), "Keep microphone off".into()))
-                .show(move |accepted| { let _ = answer.send(accepted); });
-            let accepted = response.await.unwrap_or(false);
-            while receiver.try_recv().is_ok() {}
-            if !session_live(&session) {
-                break;
-            }
-            if !accepted {
-                declined.insert(name);
-                continue;
-            }
-            if perform_mic_hot_swap_task(name, &session, app.clone())
-                .await
-                .is_ok()
-            {
-                failures = 0;
-            } else {
-                failures += 1;
-                if failures >= 3 {
-                    let _ = app.emit(
-                        "mic-recovery-exhausted",
-                        serde_json::json!({ "device_name": device_name }),
+        loop {
+            tokio::select! {
+                maybe_err = error_rx.recv() => {
+                    let Some(reason) = maybe_err else {
+                        break;
+                    };
+                    while error_rx.try_recv().is_ok() {}
+                    if !session_live(&session) {
+                        break;
+                    }
+                    let current_mic = lock_manager()
+                        .as_ref()
+                        .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+                        .and_then(|m| m.active_mic_name());
+                    warn!(
+                        "[HOT_SWAP] Immediate mic stream error ({}); recovering automatically",
+                        reason
                     );
-                    break;
+                    recover_mic_automatically(
+                        &app,
+                        &session,
+                        &mic_error_sender,
+                        None,
+                        current_mic,
+                    )
+                    .await;
+                    while error_rx.try_recv().is_ok() {}
+                    while device_rx.try_recv().is_ok() {}
+                }
+                maybe_ev = device_rx.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        break;
+                    };
+                    while device_rx.try_recv().is_ok() {}
+                    if !session_live(&session) {
+                        break;
+                    }
+                    match ev {
+                        MicEvent::Disconnected { device_name } => {
+                            let still_same = lock_manager()
+                                .as_ref()
+                                .filter(|m| Arc::ptr_eq(m.get_state(), &session))
+                                .and_then(|m| m.active_mic_name())
+                                .as_deref()
+                                == Some(device_name.as_str());
+                            if still_same {
+                                recover_mic_automatically(
+                                    &app,
+                                    &session,
+                                    &mic_error_sender,
+                                    None,
+                                    Some(device_name),
+                                )
+                                .await;
+                            }
+                        }
+                        MicEvent::DefaultChanged { from, to } => {
+                            let still_same = lock_manager()
+                                .as_ref()
+                                .filter(|m| Arc::ptr_eq(m.get_state(), &session))
+                                .and_then(|m| m.active_mic_name())
+                                .as_deref()
+                                == Some(from.as_str());
+                            if still_same {
+                                recover_mic_automatically(
+                                    &app,
+                                    &session,
+                                    &mic_error_sender,
+                                    Some(to),
+                                    Some(from),
+                                )
+                                .await;
+                            }
+                        }
+                        MicEvent::Available { device_name } => {
+                            let no_mic = lock_manager()
+                                .as_ref()
+                                .filter(|m| Arc::ptr_eq(m.get_state(), &session))
+                                .is_some_and(|m| m.active_mic_name().is_none());
+                            if no_mic {
+                                recover_mic_automatically(
+                                    &app,
+                                    &session,
+                                    &mic_error_sender,
+                                    Some(device_name),
+                                    None,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    while error_rx.try_recv().is_ok() {}
                 }
             }
         }
@@ -984,14 +1080,19 @@ pub async fn switch_recording_devices(
     if !recording_live() {
         return Ok(());
     }
-    let (session, system_error_sender) = {
+    let (session, mic_error_sender, system_error_sender) = {
         let guard = lock_manager();
         let Some(manager) = guard.as_ref().filter(|m| m.is_recording()) else {
             return Ok(());
         };
-        (manager.get_state().clone(), manager.system_error_sender())
+        (
+            manager.get_state().clone(),
+            manager.mic_error_sender(),
+            manager.system_error_sender(),
+        )
     };
 
+    let follow_default_mic = mic_device_name.is_none();
     let mic_target = resolve_mic_or_default(&app, mic_device_name.as_deref())?;
     let old_mic = {
         let mut guard = lock_manager();
@@ -1010,10 +1111,11 @@ pub async fn switch_recording_devices(
     if let Some(device) = mic_target {
         let new_mic = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            super::stream::AudioStream::create(
+            super::stream::AudioStream::create_with_error(
                 device.clone(),
                 session.clone(),
                 super::recording_state::DeviceType::Microphone,
+                Some(mic_error_sender),
             ),
         )
         .await
@@ -1024,12 +1126,17 @@ pub async fn switch_recording_devices(
             .as_mut()
             .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
         {
-            manager.set_mic_stream_after_swap(new_mic, device);
+            manager.set_mic_stream_after_swap(new_mic, device, Some(follow_default_mic));
         } else {
             drop(guard);
             let _ = new_mic.stop();
             return Ok(());
         }
+    } else if let Some(manager) = lock_manager()
+        .as_mut()
+        .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+    {
+        manager.clear_mic_in_monitor(Some(follow_default_mic));
     }
 
     let sys_target = resolve_system_or_default(system_device_name.as_deref())?;

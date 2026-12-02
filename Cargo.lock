@@ -3326,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "peacockery-meetily"
-version = "0.6.44"
+version = "0.6.45"
 dependencies = [
  "anyhow",
  "app-loopback",

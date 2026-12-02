@@ -1,2 +1,3 @@
-- Replaced Windows process-loopback exclusion with an all-outputs WASAPI loopback mixer so All computer audio reliably captures Microsoft Teams, Chrome, Zoom, Bluetooth headsets, speakers, and monitor outputs simultaneously (with automatic hot-plug and Bluetooth HFP/A2DP recovery).
-- Unlocked live audio device switching in Settings -> Recording while a meeting is actively recording.
+- Made microphone capture automatically recover within ~250 ms without blocking popups or red error banners when a Bluetooth headset turns off, disconnects, or resets.
+- Added automatic tracking of Windows default microphone changes mid-recording (when Default microphone is selected) plus automatic reconnection when turning a headset back on after recording system audio alone.
+- Added automatic fallback to the Windows default mic or system-only capture if a selected headset is powered off when starting a recording.

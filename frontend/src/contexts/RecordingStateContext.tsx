@@ -285,8 +285,8 @@ export function RecordingStateProvider({
       );
       keep(
         await voiceService.onMicUnavailable(() => {
-          toast.error(
-            "No microphone available — recording system audio only.",
+          toast.warning(
+            "No microphone connected. Recording computer audio only; your mic will reconnect automatically when available.",
             { duration: 8000 }
           );
         })
@@ -294,8 +294,8 @@ export function RecordingStateProvider({
       keep(
         await voiceService.onMicRecoveryExhausted(({ device_name }) => {
           if (isRecordingRef.current) {
-            toast.error(
-              `Microphone '${device_name}' could not be recovered — recording continues without a microphone. Stop and restart to fix.`,
+            toast.warning(
+              `Microphone '${device_name}' could not be recovered. Recording continues without a microphone.`,
               { duration: 10_000 }
             );
           }

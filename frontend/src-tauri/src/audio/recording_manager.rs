@@ -7,7 +7,7 @@ use log::{error, info, warn};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-use super::device_monitor::{AudioDeviceMonitor, MicDisconnected};
+use super::device_monitor::{AudioDeviceMonitor, MicEvent};
 use super::devices::AudioDevice;
 use super::levels::LevelsCallback;
 use super::pipeline::{AudioPipelineManager, PipelineOutputs, PipelineStats};
@@ -43,9 +43,12 @@ pub struct RecordingManager {
     recording_saver: RecordingSaver,
     live: Option<LiveManager>,
     device_monitor: AudioDeviceMonitor,
-    device_event_receiver: Option<mpsc::UnboundedReceiver<MicDisconnected>>,
+    device_event_receiver: Option<mpsc::UnboundedReceiver<MicEvent>>,
+    mic_error_sender: mpsc::UnboundedSender<String>,
+    mic_error_receiver: Option<mpsc::UnboundedReceiver<String>>,
     system_error_sender: mpsc::UnboundedSender<String>,
     system_error_receiver: Option<mpsc::UnboundedReceiver<String>>,
+    active_mic_name: Option<String>,
 }
 
 // SAFETY: the cpal streams inside `AudioStreamManager` are only touched through the
@@ -58,6 +61,7 @@ impl RecordingManager {
     pub async fn start(
         target: MeetingTarget,
         microphone_device: Option<Arc<AudioDevice>>,
+        follow_default_mic: bool,
         system_source: Option<SystemSource>,
         live: Option<LiveSetup>,
         levels: LevelsCallback,
@@ -69,22 +73,27 @@ impl RecordingManager {
 
         // Streams first (into the not-yet-ready pipeline, chunks are skipped), so the live
         // sessions know which sources exist.
+        let (mic_error_sender, mic_error_receiver) = mpsc::unbounded_channel::<String>();
         let (system_error_sender, system_error_receiver) = mpsc::unbounded_channel::<String>();
         let mut stream_manager = AudioStreamManager::new(state.clone());
-        if let Err(e) = stream_manager
+        let active_mic = match stream_manager
             .start_streams(
-                microphone_device.clone(),
+                microphone_device,
                 system_source,
+                Some(mic_error_sender.clone()),
                 Some(system_error_sender.clone()),
             )
             .await
         {
-            state.stop_recording();
-            if let Err(stop_error) = stream_manager.stop_streams() {
-                warn!("Failed to stop streams after start error: {}", stop_error);
+            Ok(active_mic) => active_mic,
+            Err(e) => {
+                state.stop_recording();
+                if let Err(stop_error) = stream_manager.stop_streams() {
+                    warn!("Failed to stop streams after start error: {}", stop_error);
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
 
         let (live_manager, taps) = match live {
             Some(mut setup) => {
@@ -127,10 +136,9 @@ impl RecordingManager {
             },
         );
 
+        let active_mic_name = active_mic.as_ref().map(|m| m.name.clone());
         let (mut device_monitor, device_event_receiver) = AudioDeviceMonitor::new();
-        if let Some(microphone) = microphone_device {
-            device_monitor.start_monitoring(microphone);
-        }
+        device_monitor.start_monitoring(active_mic, follow_default_mic);
 
         info!("Recording manager started");
         Ok(Self {
@@ -141,8 +149,11 @@ impl RecordingManager {
             live: live_manager,
             device_monitor,
             device_event_receiver: Some(device_event_receiver),
+            mic_error_sender,
+            mic_error_receiver: Some(mic_error_receiver),
             system_error_sender,
             system_error_receiver: Some(system_error_receiver),
+            active_mic_name,
         })
     }
 
@@ -235,11 +246,26 @@ impl RecordingManager {
         self.recording_saver.live_lines().lines()
     }
 
-    /// Hand the mic disconnect stream to the background hot-swap processor.
-    pub fn take_device_event_receiver(
-        &mut self,
-    ) -> Option<mpsc::UnboundedReceiver<MicDisconnected>> {
+    /// Hand the mic disconnect/default-change stream to the background recovery processor.
+    pub fn take_device_event_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<MicEvent>> {
         self.device_event_receiver.take()
+    }
+
+    /// Hand the runtime mic-error stream to the background recovery processor.
+    pub fn take_mic_error_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<String>> {
+        self.mic_error_receiver.take()
+    }
+
+    pub fn mic_error_sender(&self) -> mpsc::UnboundedSender<String> {
+        self.mic_error_sender.clone()
+    }
+
+    pub fn active_mic_name(&self) -> Option<String> {
+        self.active_mic_name.clone()
+    }
+
+    pub fn has_microphone(&self) -> bool {
+        self.stream_manager.has_microphone()
     }
 
     pub fn has_system(&self) -> bool {
@@ -261,10 +287,23 @@ impl RecordingManager {
         self.stream_manager.take_mic_stream()
     }
 
-    /// Install the replacement mic stream after a hot-swap.
-    pub fn set_mic_stream_after_swap(&mut self, stream: AudioStream, device: Arc<AudioDevice>) {
+    /// Install the replacement mic stream after a hot-swap or recovery.
+    pub fn set_mic_stream_after_swap(
+        &mut self,
+        stream: AudioStream,
+        device: Arc<AudioDevice>,
+        follow_default: Option<bool>,
+    ) {
+        self.active_mic_name = Some(device.name.clone());
         self.stream_manager.set_mic_stream(stream);
-        self.device_monitor.notify_mic_swapped(device.name.clone());
+        self.device_monitor
+            .notify_mic_swapped(Some(device.name.clone()), follow_default);
+    }
+
+    /// Clear tracked microphone when no input device is available; monitor watches for return.
+    pub fn clear_mic_in_monitor(&mut self, follow_default: Option<bool>) {
+        self.active_mic_name = None;
+        self.device_monitor.notify_mic_swapped(None, follow_default);
     }
 
     /// Take the system stream out for recovery outside `RECORDING_MANAGER`.

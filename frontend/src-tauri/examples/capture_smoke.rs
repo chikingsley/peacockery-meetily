@@ -195,6 +195,7 @@ async fn run(
     let mut manager = RecordingManager::start(
         target,
         Some(Arc::new(microphone)),
+        false,
         system_source,
         Some(live),
         Box::new(move |frame: AudioLevels| {

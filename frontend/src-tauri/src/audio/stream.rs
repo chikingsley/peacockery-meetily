@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::capture::AudioCapture;
-use super::devices::{default_output_device, get_device_and_config, AudioDevice};
+use super::devices::{
+    default_input_device, default_output_device, get_device_and_config, AudioDevice,
+};
 use super::recording_state::{DeviceType, RecordingState};
 
 /// One cpal input stream (a capture device, or a render device opened as WASAPI loopback).
@@ -26,15 +28,15 @@ impl AudioStream {
         state: Arc<RecordingState>,
         device_type: DeviceType,
     ) -> Result<Self> {
-        Self::create_with_system_error(device, state, device_type, None).await
+        Self::create_with_error(device, state, device_type, None).await
     }
 
-    /// Open and start a cpal stream with an optional recovery channel for system errors.
-    pub async fn create_with_system_error(
+    /// Open and start a cpal stream with an optional recovery channel for stream errors.
+    pub async fn create_with_error(
         device: Arc<AudioDevice>,
         state: Arc<RecordingState>,
         device_type: DeviceType,
-        system_error_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        error_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> Result<Self> {
         info!(
             "Creating {:?} stream for device: {}",
@@ -55,8 +57,8 @@ impl AudioStream {
             config.channels(),
             device_type,
         );
-        if let Some(tx) = system_error_tx {
-            capture.set_system_error_sender(tx);
+        if let Some(tx) = error_tx {
+            capture.set_error_sender(tx);
         }
         let stream = Self::build_stream(&cpal_device, &config, capture)?;
         stream.play()?;
@@ -257,7 +259,7 @@ impl SystemStream {
                     DeviceType::System,
                 );
                 if let Some(tx) = on_system_error {
-                    capture.set_system_error_sender(tx);
+                    capture.set_error_sender(tx);
                 }
                 let on_error = capture.clone();
                 let started = tokio::task::spawn_blocking(move || {
@@ -280,7 +282,7 @@ impl SystemStream {
                     )),
                 }
             }
-            SystemSource::Endpoint(device) => AudioStream::create_with_system_error(
+            SystemSource::Endpoint(device) => AudioStream::create_with_error(
                 device.clone(),
                 state,
                 DeviceType::System,
@@ -384,20 +386,60 @@ impl AudioStreamManager {
         }
     }
 
-    /// Start the mic and the system source. A failing mic fails the start; a failing
-    /// Chrome capture fails the start (chosen explicitly); a failing `AllSystemAudio`
-    /// falls back to the default output endpoint before logging and continuing mic-only.
+    /// Start the mic (falling back to default or continuing system-only on failure) and the
+    /// system source. A failing Chrome capture fails the start (chosen explicitly); a failing
+    /// `AllSystemAudio` falls back to the default output endpoint before continuing mic-only.
     pub async fn start_streams(
         &mut self,
         microphone_device: Option<Arc<AudioDevice>>,
         system_source: Option<SystemSource>,
+        on_mic_error: Option<tokio::sync::mpsc::UnboundedSender<String>>,
         on_system_error: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    ) -> Result<()> {
-        if let Some(mic_device) = microphone_device {
+    ) -> Result<Option<Arc<AudioDevice>>> {
+        let mut active_mic = None;
+        let requested_mic = microphone_device.or_else(|| default_input_device().ok().map(Arc::new));
+        if let Some(mic_device) = requested_mic {
             info!("Creating microphone stream: {}", mic_device.name);
-            let stream =
-                AudioStream::create(mic_device, self.state.clone(), DeviceType::Microphone).await?;
-            self.microphone_stream = Some(stream);
+            match AudioStream::create_with_error(
+                mic_device.clone(),
+                self.state.clone(),
+                DeviceType::Microphone,
+                on_mic_error.clone(),
+            )
+            .await
+            {
+                Ok(stream) => {
+                    self.microphone_stream = Some(stream);
+                    active_mic = Some(mic_device);
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to open microphone '{}' ({}); trying default input",
+                        mic_device.name, e
+                    );
+                    if let Ok(fallback) = default_input_device() {
+                        if fallback.name != mic_device.name {
+                            let fallback = Arc::new(fallback);
+                            match AudioStream::create_with_error(
+                                fallback.clone(),
+                                self.state.clone(),
+                                DeviceType::Microphone,
+                                on_mic_error,
+                            )
+                            .await
+                            {
+                                Ok(stream) => {
+                                    self.microphone_stream = Some(stream);
+                                    active_mic = Some(fallback);
+                                }
+                                Err(err) => {
+                                    warn!("Default fallback microphone failed: {}", err);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some(source) = system_source {
             match Self::open_system_with_timeout(
@@ -434,7 +476,7 @@ impl AudioStreamManager {
         if self.microphone_stream.is_none() && self.system_stream.is_none() {
             return Err(anyhow::anyhow!("No audio streams could be created"));
         }
-        Ok(())
+        Ok(active_mic)
     }
 
     pub fn has_microphone(&self) -> bool {

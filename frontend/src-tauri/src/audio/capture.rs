@@ -91,8 +91,8 @@ pub struct AudioCapture {
     high_pass_filter: Arc<Mutex<Option<HighPassFilter>>>,
     /// Microphone only: EBU R128 to -23 LUFS.
     normalizer: Arc<Mutex<Option<LoudnessNormalizer>>>,
-    /// Optional recovery channel for runtime system-audio failures.
-    system_error_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Optional recovery channel for runtime capture failures (mic and system).
+    stream_error_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 impl AudioCapture {
@@ -151,12 +151,12 @@ impl AudioCapture {
             ))),
             high_pass_filter: Arc::new(Mutex::new(high_pass_filter)),
             normalizer: Arc::new(Mutex::new(normalizer)),
-            system_error_tx: None,
+            stream_error_tx: None,
         }
     }
 
-    pub fn set_system_error_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<String>) {
-        self.system_error_tx = Some(sender);
+    pub fn set_error_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<String>) {
+        self.stream_error_tx = Some(sender);
     }
 
     /// Resample to 48 kHz through the persistent resampler. Returns `None` while the
@@ -297,15 +297,16 @@ impl AudioCapture {
         }
     }
 
-    /// Map a cpal stream error onto `AudioError` and report it (or schedule system recovery).
+    /// Map a cpal stream error onto `AudioError` and report it (or schedule stream recovery).
     pub fn handle_stream_error(&self, error: cpal::StreamError) {
         error!("Audio stream error for {}: {}", self.device.name, error);
-        if self.device_type == DeviceType::System {
-            if let Some(tx) = &self.system_error_tx {
-                warn!("Scheduling system audio recovery after stream error");
-                let _ = tx.send(error.to_string());
-                return;
-            }
+        if let Some(tx) = &self.stream_error_tx {
+            warn!(
+                "Scheduling {:?} audio recovery after stream error for '{}': {}",
+                self.device_type, self.device.name, error
+            );
+            let _ = tx.send(error.to_string());
+            return;
         }
         let error_str = error.to_string().to_lowercase();
         let audio_error = if [
@@ -331,10 +332,10 @@ impl AudioCapture {
         self.state.report_error(audio_error);
     }
 
-    /// A non-cpal source (Chrome or all-system process loopback) stopped delivering audio.
+    /// A non-cpal source (Chrome or all-system loopback) stopped delivering audio.
     pub fn report_source_ended(&self, message: &str) {
         error!("Audio source '{}' ended: {}", self.device.name, message);
-        if let Some(tx) = &self.system_error_tx {
+        if let Some(tx) = &self.stream_error_tx {
             let _ = tx.send(message.to_string());
             return;
         }
