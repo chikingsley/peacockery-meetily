@@ -21,7 +21,6 @@ export function RecordingControls() {
 
   const { stopRecording } = useRecordingStop();
   const [toggling, setToggling] = useState(false);
-  const levels = useAudioLevels(isRecording);
 
   async function togglePause() {
     setToggling(true);
@@ -72,6 +71,23 @@ export function RecordingControls() {
           Starting…
         </div>
       )}
+      <RecordingLevelMeters isRecording={isRecording} isPaused={isPaused} />
+    </div>
+  );
+}
+
+/** Isolated level meters so 10 Hz audio-level events do not re-render RecordingControls buttons. */
+function RecordingLevelMeters({
+  isRecording,
+  isPaused,
+}: {
+  isRecording: boolean;
+  isPaused: boolean;
+}) {
+  const levels = useAudioLevels(isRecording);
+
+  return (
+    <>
       <LevelBar label="Microphone" level={isPaused ? 0 : levels.mic} />
       <LevelBar
         label="System audio"
@@ -82,7 +98,7 @@ export function RecordingControls() {
           levels.system_silent_seconds > SYSTEM_SILENCE_WARN_SECONDS
         }
       />
-    </div>
+    </>
   );
 }
 

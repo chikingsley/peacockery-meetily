@@ -10,11 +10,37 @@ import { useConfig } from "@/contexts/ConfigContext";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
 import { useTranscripts } from "@/contexts/TranscriptContext";
 import { useAudioDeviceCheck } from "@/hooks/useAudioDeviceCheck";
-import { useAudioLevels } from "@/hooks/useAudioLevels";
-import { byChannel, isSystemSilent } from "@/lib/live-transcript";
+import { useSystemSilenceSeconds } from "@/hooks/useAudioLevels";
+import { byChannel } from "@/lib/live-transcript";
 
 import { LiveQuickSettings } from "./LiveQuickSettings";
 import { LiveTranscriptView } from "./LiveTranscriptView";
+
+/** Isolated alert so 10 Hz audio-level ticks never re-render TranscriptPanel or LiveTranscriptView. */
+function SystemSilenceAlert({ active }: { active: boolean }) {
+  const silentSeconds = useSystemSilenceSeconds(active);
+
+  if (silentSeconds <= 0) {
+    return null;
+  }
+
+  return (
+    <div
+      role="alert"
+      className="mx-auto mt-3 flex max-w-[750px] items-start gap-2 rounded-md border border-warning/30 bg-warning/10 p-2.5 text-sm text-warning"
+    >
+      <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
+      <span>
+        No call/system audio detected for {silentSeconds} s. Check the system
+        audio source in{" "}
+        <Link href="/settings?tab=recording" className="font-medium underline">
+          Settings
+        </Link>
+        ; for Google Voice choose &quot;Google Chrome app audio&quot;.
+      </span>
+    </div>
+  );
+}
 
 /** Live transcript of the current recording, with the live model, session status and copy. */
 export function TranscriptPanel() {
@@ -32,8 +58,6 @@ export function TranscriptPanel() {
   const { check, isChecking, hasMicrophone, hasSystemAudio } =
     useAudioDeviceCheck();
 
-  const levels = useAudioLevels(isRecording);
-  const systemSilent = isSystemSilent(levels, isRecording, isPaused);
   const interimLines = useMemo(() => byChannel(interims), [interims]);
 
   return (
@@ -58,26 +82,7 @@ export function TranscriptPanel() {
             </Button>
           )}
         </div>
-        {systemSilent && (
-          <div
-            role="alert"
-            className="mx-auto mt-3 flex max-w-[750px] items-start gap-2 rounded-md border border-warning/30 bg-warning/10 p-2.5 text-sm text-warning"
-          >
-            <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
-            <span>
-              No call/system audio detected for{" "}
-              {Math.round(levels.system_silent_seconds)} s. Check the system
-              audio source in{" "}
-              <Link
-                href="/settings?tab=recording"
-                className="font-medium underline"
-              >
-                Settings
-              </Link>
-              ; for Google Voice choose &quot;Google Chrome app audio&quot;.
-            </span>
-          </div>
-        )}
+        <SystemSilenceAlert active={isRecording && !isPaused} />
       </div>
 
       {!isRecording && !isChecking && (

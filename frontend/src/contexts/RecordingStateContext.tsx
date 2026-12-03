@@ -14,6 +14,27 @@ import { toast } from "sonner";
 import { voiceService } from "@/services/voiceService";
 import type { LocalProgress } from "@/types/voice";
 
+function sameProgress(
+  a: LocalProgress | undefined,
+  b: LocalProgress | undefined
+): boolean {
+  if (a === b) {
+    return true;
+  }
+
+  if (!a || !b) {
+    return false;
+  }
+
+  return (
+    a.received === b.received &&
+    a.saved === b.saved &&
+    a.write_failed === b.write_failed &&
+    a.mic_gap_seconds === b.mic_gap_seconds &&
+    a.system_audio_idle === b.system_audio_idle
+  );
+}
+
 /**
  * Single source of truth for the recording lifecycle, synced with the Rust core through
  * events (§9) plus a poll of `get_recording_state` while recording (durations).
@@ -124,6 +145,22 @@ export function RecordingStateProvider({
           statusMessage = undefined;
         }
 
+        const nextMeetingId = backend.meeting_id ?? prev.meetingId;
+
+        if (
+          prev.activeDuration === backend.active_duration &&
+          prev.recordingDuration === backend.recording_duration &&
+          prev.isActive === backend.is_active &&
+          prev.isPaused === backend.is_paused &&
+          prev.isRecording === backend.is_recording &&
+          prev.meetingId === nextMeetingId &&
+          prev.status === status &&
+          prev.statusMessage === statusMessage &&
+          sameProgress(prev.progress, backend.local_progress)
+        ) {
+          return prev;
+        }
+
         return {
           ...prev,
           progress: backend.local_progress,
@@ -131,7 +168,7 @@ export function RecordingStateProvider({
           isActive: backend.is_active,
           isPaused: backend.is_paused,
           isRecording: backend.is_recording,
-          meetingId: backend.meeting_id ?? prev.meetingId,
+          meetingId: nextMeetingId,
           recordingDuration: backend.recording_duration,
           status,
           statusMessage,

@@ -364,7 +364,12 @@ async fn start_recording(
     let live = live_setup(app, &meeting_id, &pool, &context);
     let app_for_levels = app.clone();
     let levels = Box::new(move |levels: super::levels::AudioLevels| {
-        let _ = app_for_levels.emit("audio-levels", levels);
+        if app_for_levels
+            .get_webview_window("main")
+            .is_some_and(|w| w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false))
+        {
+            let _ = app_for_levels.emit("audio-levels", levels);
+        }
     });
     let mut manager = match RecordingManager::start(
         target,
