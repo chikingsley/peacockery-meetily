@@ -73,8 +73,9 @@ pub fn text_request(settings: &VoiceSettings, req: &SummaryLlmRequest) -> TextRe
     request
 }
 
-// Desktop summaries and speaker review share this queue. The guard sets the
-// quiet period on drop, including when a waiting generation is cancelled mid-flight.
+// Desktop summaries and speaker review share this queue. Server-side
+// SuperwhisperGate owns pacing; this guard only persists server-returned
+// Retry-After backoff across requests and restarts.
 type Deadline = Option<tokio::time::Instant>;
 static TEXT_QUEUE: tokio::sync::Mutex<Deadline> = tokio::sync::Mutex::const_new(None);
 struct QuietPeriod<'a> {
@@ -83,7 +84,9 @@ struct QuietPeriod<'a> {
 }
 impl Drop for QuietPeriod<'_> {
     fn drop(&mut self) {
-        *self.deadline = tokio::time::Instant::now().checked_add(self.delay);
+        *self.deadline = (!self.delay.is_zero())
+            .then(|| tokio::time::Instant::now().checked_add(self.delay))
+            .flatten();
     }
 }
 
@@ -116,15 +119,19 @@ pub async fn generate_with(
     }
     let mut quiet = QuietPeriod {
         deadline,
-        delay: std::time::Duration::from_secs(15),
+        delay: std::time::Duration::ZERO,
     };
     let response = client.generate(&request).await;
     if let Err(peacockery_voice::Error::TextBackoff { delay, .. }) = &response {
-        quiet.delay = quiet.delay.max(*delay);
+        quiet.delay = *delay;
     }
-    let eligible = chrono::Utc::now()
-        .timestamp_millis()
-        .saturating_add(i64::try_from(quiet.delay.as_millis()).unwrap_or(i64::MAX));
+    let eligible = if quiet.delay.is_zero() {
+        0
+    } else {
+        chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_add(i64::try_from(quiet.delay.as_millis()).unwrap_or(i64::MAX))
+    };
     sqlx::query("UPDATE text_request_schedule SET eligible_ms=? WHERE id=1")
         .bind(eligible)
         .execute(pool)
@@ -193,6 +200,41 @@ mod tests {
         assert!(timeout(Duration::from_millis(30), listener.accept())
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn successful_request_sets_no_local_cooldown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let pool = crate::database::test_pool().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = VoiceClient::new(peacockery_voice::ClientConfig::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "fixture",
+        ))
+        .unwrap();
+        let serve = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut chunk = [0; 4096];
+            assert!(conn.read(&mut chunk).await.unwrap() > 0);
+            let body = r#"{"text":"Notes","model":"deepseek-deepseek-v4-flash","provider":"deepseek","finishReason":"stop","usage":{}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            conn.write_all(reply.as_bytes()).await.unwrap();
+        });
+        *TEXT_QUEUE.lock().await = None;
+        let result = generate_with(&pool, &client, &VoiceSettings::default(), &request(None, None))
+            .await
+            .unwrap();
+        serve.await.unwrap();
+        assert_eq!(result.text, "Notes");
+        let eligible: i64 = sqlx::query_scalar("SELECT eligible_ms FROM text_request_schedule")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(eligible, 0);
     }
 
     fn request(model: Option<&str>, fallbacks: Option<Vec<&str>>) -> SummaryLlmRequest {
