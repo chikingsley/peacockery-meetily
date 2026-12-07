@@ -42,7 +42,7 @@ export function FinalTranscriptDialog({
       <DialogContent className="sm:max-w-[480px]">
         <DialogHeader>
           <DialogTitle className="flex items-center">
-            <AudioLines className="h-5 w-5 text-info" />
+            <AudioLines className="mr-2 h-5 w-5 shrink-0 text-info" />
             Reprocess audio…
           </DialogTitle>
           <DialogDescription>

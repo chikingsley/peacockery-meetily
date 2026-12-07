@@ -26,7 +26,7 @@ export function VoiceNotConfiguredDialog({
       <DialogContent className="sm:max-w-[440px]">
         <DialogHeader>
           <DialogTitle className="flex items-center">
-            <KeyRound className="h-5 w-5 text-info" />
+            <KeyRound className="mr-2 h-5 w-5 shrink-0 text-info" />
             Activate Meetily
           </DialogTitle>
           <DialogDescription>

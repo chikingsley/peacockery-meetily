@@ -1,2 +1,4 @@
-- Added clickable quick-pick name suggestions when renaming a speaker in both Live Transcript and Meeting Details, prefilled from your configured name (`me_label`), meeting respondents on the calendar invite (cleaned of org tags and `Last, First` formatting), CRM call contacts, and other speakers already present in the transcript.
-- Click a suggested name to prefill the rename box (or double-click to apply immediately), while keeping free-text entry for any custom name.
+- Fixed missing icon-to-title spacing in the Activate Meetily, Import Audio, and Reprocess Audio dialogs.
+- Logged Windows Credential Manager key-read failures in `peacockery-meetily.log` instead of failing silently.
+- Removed the local 15-second summary text cooldown in favor of the Voice API Superwhisper gate.
+- Isolated 10 Hz audio-level renders, gated hidden emissions, and tuned SQLite for smoother UI responsiveness.

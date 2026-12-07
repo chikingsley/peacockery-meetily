@@ -171,17 +171,17 @@ export function ImportAudioDialog({
           <DialogTitle className="flex items-center">
             {isProcessing ? (
               <>
-                <Loader2 className="h-5 w-5 animate-spin text-info" />
+                <Loader2 className="mr-2 h-5 w-5 shrink-0 animate-spin text-info" />
                 Importing Audio...
               </>
             ) : error ? (
               <>
-                <AlertCircle className="h-5 w-5 text-destructive" />
+                <AlertCircle className="mr-2 h-5 w-5 shrink-0 text-destructive" />
                 Import Failed
               </>
             ) : (
               <>
-                <Upload className="h-5 w-5 text-info" />
+                <Upload className="mr-2 h-5 w-5 shrink-0 text-info" />
                 Import Audio File
               </>
             )}

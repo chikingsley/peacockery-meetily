@@ -66,7 +66,10 @@ pub async fn voice_save_settings(
 
 #[tauri::command]
 pub async fn voice_get_key_status() -> Result<KeyStatus, String> {
-    Ok(KeyStatus::of(credential::read_key()?.as_deref()))
+    let key = credential::read_key().inspect_err(|error| {
+        log::warn!("Cannot read Peacockery Voice key status: {}", error);
+    })?;
+    Ok(KeyStatus::of(key.as_deref()))
 }
 
 #[tauri::command]

@@ -225,9 +225,14 @@ mod tests {
             conn.write_all(reply.as_bytes()).await.unwrap();
         });
         *TEXT_QUEUE.lock().await = None;
-        let result = generate_with(&pool, &client, &VoiceSettings::default(), &request(None, None))
-            .await
-            .unwrap();
+        let result = generate_with(
+            &pool,
+            &client,
+            &VoiceSettings::default(),
+            &request(None, None),
+        )
+        .await
+        .unwrap();
         serve.await.unwrap();
         assert_eq!(result.text, "Notes");
         let eligible: i64 = sqlx::query_scalar("SELECT eligible_ms FROM text_request_schedule")
