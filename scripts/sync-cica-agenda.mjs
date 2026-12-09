@@ -9,6 +9,7 @@ import {
   assignedCalls,
   recordingCommand,
   stageReviewedTranscripts,
+  syncVoiceprintGallery,
 } from "./lib/meeting-workspace.mjs";
 
 if (
@@ -26,6 +27,11 @@ if (
 }
 if (process.argv[2] === "--stage-transcripts") {
   await stageReviewedTranscripts("cica");
+  process.exit(0);
+}
+if (process.argv[2] === "--sync-voiceprints") {
+  const summary = await syncVoiceprintGallery("cica", { force: true });
+  console.log(JSON.stringify(summary, null, 2));
   process.exit(0);
 }
 
@@ -243,3 +249,8 @@ if (result.status !== 0) {
   );
 }
 await stageReviewedTranscripts("cica");
+try {
+  await syncVoiceprintGallery("cica");
+} catch (error) {
+  console.warn("Voiceprint gallery sync skipped:", error.message);
+}

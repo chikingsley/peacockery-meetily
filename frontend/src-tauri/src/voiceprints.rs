@@ -18,7 +18,7 @@ use peacockery_voice::{
     VoiceprintMatchingOptions, VoiceprintSegment,
 };
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -33,8 +33,10 @@ use crate::voice::VoiceService;
 pub const VOICEPRINT_MODEL: &str = "wespeaker-samresnet100-vb2";
 pub const EVIDENCE_PREFIX: &str = "Voiceprint match";
 pub const EVENT_SPEAKER_NAMES_UPDATED: &str = "speaker-names-updated";
+pub const SYNCED_VOICEPRINTS_FILE: &str = "synced-voiceprints.json";
 
 const TARGET_SAMPLE_RATE: u32 = 16_000;
+const STRIDE_CHUNK_S: f64 = 4.0;
 const OVERLAP_PAD_S: f64 = 0.15;
 const MERGE_GAP_S: f64 = 0.20;
 const MIN_CLEAN_SEG_S: f64 = 1.0;
@@ -72,10 +74,42 @@ pub struct EnrolledSpeakerSummary {
     pub total_speech_seconds: f64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct SyncedVoiceprintsFile {
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub model: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub speaker_count: usize,
+    #[serde(default)]
+    pub sample_count: usize,
+    #[serde(default)]
+    pub samples: Vec<SyncedVoiceprintSample>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SyncedVoiceprintSample {
+    pub source_id: String,
+    pub source_kind: String,
+    pub speaker_label: String,
+    pub speaker_name: String,
+    #[serde(default)]
+    pub speech_seconds: f64,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    pub embedding: Vec<f32>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VoiceprintStatus {
     pub model: String,
     pub total_samples: usize,
+    pub local_speakers: usize,
+    pub synced_speakers: usize,
+    pub synced_samples: usize,
+    pub synced_updated_at: Option<String>,
     pub enrolled_speakers: Vec<EnrolledSpeakerSummary>,
 }
 
@@ -95,6 +129,40 @@ fn company_suffix_re() -> &'static Regex {
             .expect("valid company suffix regex")
     });
     &RE
+}
+
+fn bracket_tag_re() -> &'static Regex {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[[^\]]*\]").expect("valid bracket tag regex"));
+    &RE
+}
+
+fn speech_token_re() -> &'static Regex {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"[\u{3040}-\u{30ff}\u{3400}-\u{4dbf}\u{4e00}-\u{9fff}\u{f900}-\u{faff}\u{ac00}-\u{d7af}]|[^\u{3040}-\u{30ff}\u{3400}-\u{4dbf}\u{4e00}-\u{9fff}\u{f900}-\u{faff}\u{ac00}-\u{d7af}\W_]+(?:['’][^\u{3040}-\u{30ff}\u{3400}-\u{4dbf}\u{4e00}-\u{9fff}\u{f900}-\u{faff}\u{ac00}-\u{d7af}\W_]+)*",
+        )
+        .expect("valid speech token regex")
+    });
+    &RE
+}
+
+/// Count spoken alphanumeric/CJK tokens after stripping bracketed sound tags like `[laughing]`.
+pub fn count_speech_tokens(text: &str) -> usize {
+    let stripped = bracket_tag_re().replace_all(text, " ");
+    speech_token_re().find_iter(&stripped).count()
+}
+
+/// Filter out sound-tag-only turns and stretched low-density non-speech spans (matching GMK `gallery_sync.py`).
+pub fn is_usable_speech_turn(text: &str, duration_s: f64) -> bool {
+    if !duration_s.is_finite() || duration_s <= 0.0 {
+        return false;
+    }
+    let tokens = count_speech_tokens(text);
+    if tokens == 0 {
+        return false;
+    }
+    !(duration_s > 6.0 && (tokens as f64 / duration_s) < 0.4)
 }
 
 pub fn is_generic_speaker_label(label: &str) -> bool {
@@ -314,7 +382,86 @@ fn find_live_journal(folder: &Path) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// Read selected `[start, end]` intervals from the live 48 kHz mono s16le journal,
+fn strided_subset<T: Copy>(items: &[T], count: usize) -> Vec<T> {
+    if count >= items.len() {
+        return items.to_vec();
+    }
+    if count == 0 || items.is_empty() {
+        return Vec::new();
+    }
+    if count == 1 {
+        return vec![items[items.len() / 2]];
+    }
+    let last = (items.len() - 1) as f64;
+    let denom = (count - 1) as f64;
+    let mut out = Vec::with_capacity(count);
+    let mut prev_idx: Option<usize> = None;
+    for i in 0..count {
+        let idx = (((i as f64) * last / denom).round() as usize).min(items.len() - 1);
+        if prev_idx != Some(idx) {
+            out.push(items[idx]);
+            prev_idx = Some(idx);
+        }
+    }
+    out
+}
+
+/// Uniformly sample intervals across the full temporal span of `segments` up to `max_speech_s`.
+pub fn select_strided_segments(segments: &[(f64, f64)], max_speech_s: f64) -> Vec<(f64, f64)> {
+    if !max_speech_s.is_finite() || max_speech_s < MIN_CLEAN_SEG_S {
+        return Vec::new();
+    }
+    let mut valid: Vec<(f64, f64)> = segments
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s.is_finite() && e.is_finite() && (e - s) >= MIN_CLEAN_SEG_S)
+        .collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    valid.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    if total_seconds(&valid) <= max_speech_s + 1e-6 {
+        return valid;
+    }
+
+    // Break long spans into ~4s non-overlapping chunks so long monologues are sampled evenly.
+    let mut candidates: Vec<(f64, f64)> = Vec::new();
+    for (s, e) in valid {
+        let mut cursor = s;
+        while (e - cursor) >= STRIDE_CHUNK_S + MIN_CLEAN_SEG_S {
+            candidates.push((cursor, cursor + STRIDE_CHUNK_S));
+            cursor += STRIDE_CHUNK_S;
+        }
+        if (e - cursor) >= MIN_CLEAN_SEG_S {
+            candidates.push((cursor, e));
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let upper = candidates
+        .len()
+        .min((max_speech_s / MIN_CLEAN_SEG_S).ceil() as usize)
+        .max(1);
+    for count in (1..=upper).rev() {
+        let subset = strided_subset(&candidates, count);
+        if total_seconds(&subset) <= max_speech_s + 1e-6 {
+            return merge_intervals(subset, 1e-6);
+        }
+    }
+
+    let (s, e) = candidates[candidates.len() / 2];
+    let clipped_end = e.min(s + max_speech_s);
+    if (clipped_end - s) >= MIN_CLEAN_SEG_S {
+        vec![(s, clipped_end)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Read uniformly strided `[start, end]` intervals from the live 48 kHz mono s16le journal,
 /// decimating 3:1 to 16 kHz mono PCM16 in memory (zero ffmpeg subprocess needed).
 fn read_journal_segments_16k(
     journal_path: &Path,
@@ -328,24 +475,21 @@ fn read_journal_segments_16k(
         .len();
     let total_48k_samples = file_len / 2;
     let factor = (PIPELINE_SAMPLE_RATE / TARGET_SAMPLE_RATE).max(1) as u64; // 3
+    let audio_dur_s = total_48k_samples as f64 / f64::from(PIPELINE_SAMPLE_RATE);
+    let clamped: Vec<(f64, f64)> = segments
+        .iter()
+        .copied()
+        .map(|(s, e)| (s.clamp(0.0, audio_dur_s), e.clamp(0.0, audio_dur_s)))
+        .collect();
+    let chosen = select_strided_segments(&clamped, max_speech_s);
 
     let mut out = Vec::new();
-    let mut collected_s = 0.0;
-    for &(start_s, end_s) in segments {
-        if collected_s >= max_speech_s {
-            break;
-        }
-        let remaining = max_speech_s - collected_s;
-        let clipped_end = end_s.min(start_s + remaining);
-        let dur = clipped_end - start_s;
-        if dur < MIN_CLEAN_SEG_S {
-            continue;
-        }
+    for (start_s, end_s) in chosen {
         let s_idx =
             ((start_s * f64::from(PIPELINE_SAMPLE_RATE)).round() as u64).min(total_48k_samples);
         let e_idx =
-            ((clipped_end * f64::from(PIPELINE_SAMPLE_RATE)).round() as u64).min(total_48k_samples);
-        if e_idx <= s_idx + factor * u64::from(TARGET_SAMPLE_RATE) {
+            ((end_s * f64::from(PIPELINE_SAMPLE_RATE)).round() as u64).min(total_48k_samples);
+        if e_idx < s_idx + factor * u64::from(TARGET_SAMPLE_RATE) {
             continue;
         }
         let num_48k = ((e_idx - s_idx) / factor) * factor;
@@ -366,7 +510,6 @@ fn read_journal_segments_16k(
             pcm16.push((sum / factor as i32) as i16);
         }
         let actual_s = pcm16.len() as f64 / f64::from(TARGET_SAMPLE_RATE);
-        collected_s += actual_s;
         out.push((pcm16, actual_s));
     }
     Ok(out)
@@ -410,28 +553,86 @@ fn slice_pcm_segments(
     segments: &[(f64, f64)],
     max_speech_s: f64,
 ) -> Vec<(Vec<i16>, f64)> {
+    let audio_dur_s = pcm.len() as f64 / f64::from(TARGET_SAMPLE_RATE);
+    let clamped: Vec<(f64, f64)> = segments
+        .iter()
+        .copied()
+        .map(|(s, e)| (s.clamp(0.0, audio_dur_s), e.clamp(0.0, audio_dur_s)))
+        .collect();
+    let chosen = select_strided_segments(&clamped, max_speech_s);
+
     let mut out = Vec::new();
-    let mut collected_s = 0.0;
-    for &(start_s, end_s) in segments {
-        if collected_s >= max_speech_s {
-            break;
-        }
-        let remaining = max_speech_s - collected_s;
-        let clipped_end = end_s.min(start_s + remaining);
-        if clipped_end - start_s < MIN_CLEAN_SEG_S {
-            continue;
-        }
+    for (start_s, end_s) in chosen {
         let s_idx = ((start_s * f64::from(TARGET_SAMPLE_RATE)).round() as usize).min(pcm.len());
-        let e_idx = ((clipped_end * f64::from(TARGET_SAMPLE_RATE)).round() as usize).min(pcm.len());
+        let e_idx = ((end_s * f64::from(TARGET_SAMPLE_RATE)).round() as usize).min(pcm.len());
         if e_idx.saturating_sub(s_idx) < TARGET_SAMPLE_RATE as usize {
             continue;
         }
         let slice = pcm[s_idx..e_idx].to_vec();
         let dur = slice.len() as f64 / f64::from(TARGET_SAMPLE_RATE);
-        collected_s += dur;
         out.push((slice, dur));
     }
     out
+}
+
+/// Pack each speaker's uniformly strided speech segments into its own compact 16 kHz mono WAV
+/// (base64) while decoding finished audio only once. Used with `/v1/voiceprint` enrollment so
+/// every speaker benefits from server-side `consensus_trim=True`.
+fn pack_each_speaker_to_wav_b64(
+    folder: &Path,
+    speaker_segments: &BTreeMap<String, Vec<(f64, f64)>>,
+    max_speech_per_speaker_s: f64,
+) -> Result<BTreeMap<String, (String, Vec<VoiceprintSegment>)>, String> {
+    let finished = find_finished_audio(folder);
+    let journal = if finished.is_none() {
+        find_live_journal(folder)
+    } else {
+        None
+    };
+
+    let decoded_pcm = match &finished {
+        Some(path) => Some(decode_audio_16k_pcm(path)?),
+        None => None,
+    };
+
+    let gap_samples = (TARGET_SAMPLE_RATE as usize) / 10; // 100ms silence guard between clips
+    let mut packed = BTreeMap::new();
+
+    for (speaker, segs) in speaker_segments {
+        let chunks = if let Some(pcm) = &decoded_pcm {
+            slice_pcm_segments(pcm, segs, max_speech_per_speaker_s)
+        } else if let Some(j_path) = &journal {
+            read_journal_segments_16k(j_path, segs, max_speech_per_speaker_s)?
+        } else {
+            return Err("No meeting audio or live journal available".into());
+        };
+
+        let mut combined: Vec<i16> = Vec::new();
+        let mut mapped_segs = Vec::new();
+        for (chunk, dur) in chunks {
+            if dur < MIN_CLEAN_SEG_S {
+                continue;
+            }
+            let start_s = combined.len() as f64 / f64::from(TARGET_SAMPLE_RATE);
+            combined.extend_from_slice(&chunk);
+            let end_s = combined.len() as f64 / f64::from(TARGET_SAMPLE_RATE);
+            mapped_segs.push(VoiceprintSegment {
+                start: (start_s * 1000.0).round() / 1000.0,
+                end: (end_s * 1000.0).round() / 1000.0,
+            });
+            combined.resize(combined.len() + gap_samples, 0);
+        }
+        if combined.len() >= TARGET_SAMPLE_RATE as usize && !mapped_segs.is_empty() {
+            let wav = encode_wav_16k_mono(&combined);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(wav);
+            packed.insert(speaker.clone(), (b64, mapped_segs));
+        }
+    }
+
+    if packed.is_empty() {
+        return Err("Insufficient clean audio segments".into());
+    }
+    Ok(packed)
 }
 
 /// Pack clean speech segments for 1..N speakers into ONE compact 16 kHz mono WAV (base64)
@@ -495,17 +696,77 @@ fn pack_speakers_to_wav_b64(
 }
 
 // ---------------------------------------------------------------------------
-// Database helpers (gallery, samples, suggestions, meeting turns)
+// Synced gallery helpers & database helpers (gallery, samples, suggestions, meeting turns)
 // ---------------------------------------------------------------------------
+
+pub fn synced_voiceprints_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join(SYNCED_VOICEPRINTS_FILE))
+}
+
+fn load_synced_voiceprints(path: &Path) -> Option<SyncedVoiceprintsFile> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            log::warn!(
+                "Unable to read synced voiceprints at {}: {e}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    match serde_json::from_slice::<SyncedVoiceprintsFile>(&bytes) {
+        Ok(parsed) if parsed.model == VOICEPRINT_MODEL => Some(parsed),
+        Ok(parsed) => {
+            log::debug!(
+                "Ignoring synced voiceprints with model '{}' (expected '{VOICEPRINT_MODEL}')",
+                parsed.model
+            );
+            None
+        }
+        Err(e) => {
+            log::warn!(
+                "Unable to parse synced voiceprints at {}: {e}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+fn map_synced_source_kind(source_kind: &str) -> (&str, bool) {
+    match source_kind {
+        "meetily-final" => ("final", true),
+        "meetily-live" => ("live", false),
+        other => (other, true),
+    }
+}
+
+fn is_valid_embedding(vec: &[f32]) -> bool {
+    if vec.len() != 256 {
+        return false;
+    }
+    let mut norm_sq = 0.0f64;
+    for &x in vec {
+        if !x.is_finite() {
+            return false;
+        }
+        norm_sq += f64::from(x) * f64::from(x);
+    }
+    norm_sq > 1e-24
+}
 
 async fn load_source_turns(
     pool: &SqlitePool,
     meeting_id: &str,
     source: &str,
 ) -> Result<BTreeMap<String, Vec<(f64, f64)>>, String> {
-    let rows: Vec<(String, f64, f64)> = sqlx::query_as(
+    let rows: Vec<(String, f64, f64, String)> = sqlx::query_as(
         "SELECT COALESCE((SELECT te.speaker FROM transcript_edits te WHERE te.transcript_id = t.id), t.speaker) AS eff,
-                t.audio_start_time, t.audio_end_time
+                t.audio_start_time, t.audio_end_time, t.transcript
          FROM transcripts t
          WHERE t.meeting_id = ? AND t.source = ?
            AND t.speaker IS NOT NULL
@@ -520,7 +781,10 @@ async fn load_source_turns(
     .map_err(|e| e.to_string())?;
 
     let mut turns: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
-    for (label, start, end) in rows {
+    for (label, start, end, text) in rows {
+        if !is_usable_speech_turn(&text, end - start) {
+            continue;
+        }
         turns.entry(label).or_default().push((start, end));
     }
     Ok(turns)
@@ -530,9 +794,10 @@ pub async fn build_enrolled_gallery(
     pool: &SqlitePool,
     self_canonical: Option<&str>,
     exclude_meeting_id: Option<&str>,
+    synced_path: Option<&Path>,
 ) -> Result<Vec<VoiceprintEntry>, String> {
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT meeting_id, source, speaker_name, embedding_json
+    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT meeting_id, source, speaker_label, speaker_name, embedding_json
          FROM voiceprint_samples
          WHERE model = ?",
     )
@@ -542,24 +807,18 @@ pub async fn build_enrolled_gallery(
     .map_err(|e| e.to_string())?;
 
     type MeetingVectors = HashMap<String, (bool, Vec<Vec<f32>>)>;
-    // Group by canonical_name -> meeting_id -> (prefer 'final' over 'live', list of embeddings).
+    // Group by canonical_name -> source_id -> (prefer 'final'/voicememos over 'live', list of embeddings).
     let mut by_person: BTreeMap<String, MeetingVectors> = BTreeMap::new();
-    for (mid, source, raw_name, emb_json) in rows {
-        if exclude_meeting_id.is_some_and(|ex| ex == mid) {
-            continue;
-        }
-        let Some(name) = canonical_person_name(&raw_name, self_canonical) else {
-            continue;
-        };
-        let Ok(vec) = serde_json::from_str::<Vec<f32>>(&emb_json) else {
-            continue;
-        };
-        if vec.len() != 256 {
-            continue;
-        }
-        let is_final = source == "final";
+    let mut local_keys: HashSet<(String, String, String)> = HashSet::new();
+    let mut local_meeting_sources: HashSet<(String, String)> = HashSet::new();
+
+    let insert_sample = |by_person: &mut BTreeMap<String, MeetingVectors>,
+                         name: String,
+                         source_id: String,
+                         is_final: bool,
+                         vec: Vec<f32>| {
         let per_meeting = by_person.entry(name).or_default();
-        match per_meeting.get_mut(&mid) {
+        match per_meeting.get_mut(&source_id) {
             Some((existing_is_final, vecs)) => {
                 if is_final && !*existing_is_final {
                     *existing_is_final = true;
@@ -570,8 +829,61 @@ pub async fn build_enrolled_gallery(
                 }
             }
             None => {
-                per_meeting.insert(mid, (is_final, vec![vec]));
+                per_meeting.insert(source_id, (is_final, vec![vec]));
             }
+        }
+    };
+
+    for (mid, source, speaker_label, raw_name, emb_json) in rows {
+        local_keys.insert((mid.clone(), source.clone(), speaker_label));
+        local_meeting_sources.insert((mid.clone(), source.clone()));
+        if exclude_meeting_id.is_some_and(|ex| ex == mid) {
+            continue;
+        }
+        let Some(name) = canonical_person_name(&raw_name, self_canonical) else {
+            continue;
+        };
+        let Ok(vec) = serde_json::from_str::<Vec<f32>>(&emb_json) else {
+            continue;
+        };
+        if !is_valid_embedding(&vec) {
+            continue;
+        }
+        let is_final = source == "final";
+        insert_sample(&mut by_person, name, mid, is_final, vec);
+    }
+
+    if let Some(synced) = synced_path.and_then(load_synced_voiceprints) {
+        for sample in synced.samples {
+            let (mapped_source, is_final) = map_synced_source_kind(&sample.source_kind);
+            if local_keys.contains(&(
+                sample.source_id.clone(),
+                mapped_source.to_string(),
+                sample.speaker_label.clone(),
+            )) {
+                continue;
+            }
+            if mapped_source == "live"
+                && local_meeting_sources.contains(&(sample.source_id.clone(), "final".to_string()))
+            {
+                continue;
+            }
+            if exclude_meeting_id.is_some_and(|ex| ex == sample.source_id) {
+                continue;
+            }
+            let Some(name) = canonical_person_name(&sample.speaker_name, self_canonical) else {
+                continue;
+            };
+            if !is_valid_embedding(&sample.embedding) {
+                continue;
+            }
+            insert_sample(
+                &mut by_person,
+                name,
+                sample.source_id,
+                is_final,
+                sample.embedding,
+            );
         }
     }
 
@@ -794,73 +1106,58 @@ pub async fn enroll_meeting_manual_speakers(
         return Ok(0);
     }
 
-    let mut enrolled = 0usize;
     let folder_for_pack = folder.clone();
     let seg_map: BTreeMap<String, Vec<(f64, f64)>> = targets
         .iter()
         .map(|(k, (_, v))| (k.clone(), v.clone()))
         .collect();
     let packed = tokio::task::spawn_blocking(move || {
-        pack_speakers_to_wav_b64(&folder_for_pack, &seg_map, MAX_ENROLL_SPEECH_S)
+        pack_each_speaker_to_wav_b64(&folder_for_pack, &seg_map, MAX_ENROLL_SPEECH_S)
     })
     .await
     .map_err(|e| format!("join pack: {e}"))??;
 
-    let (wav_b64, remapped) = packed;
-    if targets.len() == 1 {
-        let (label, (canonical, _)) = targets.into_iter().next().unwrap();
+    // Enroll every target speaker through `/v1/voiceprint` so server-side `consensus_trim=True`
+    // filters acoustic outlier windows consistently regardless of speaker count.
+    let mut enrolled = 0usize;
+    let mut last_err: Option<String> = None;
+    for (label, (canonical, _)) in targets {
+        let Some((wav_b64, segs)) = packed.get(&label) else {
+            continue;
+        };
         let req = VoiceprintCreateRequest {
-            audio_base64: Some(wav_b64),
-            segments: remapped.get(&label).cloned(),
+            audio_base64: Some(wav_b64.clone()),
+            segments: Some(segs.clone()),
             max_speech_seconds: Some(MAX_ENROLL_SPEECH_S as f32),
             ..Default::default()
         };
-        let resp = client
-            .create_voiceprint(&req)
-            .await
-            .map_err(|e| format!("voiceprint enroll: {e}"))?;
-        upsert_sample(
-            pool,
-            meeting_id,
-            chosen_source,
-            &label,
-            &canonical,
-            &resp.voiceprint,
-            resp.speech_seconds,
-        )
-        .await?;
-        enrolled += 1;
-    } else {
-        // Multi-speaker enrollment in ONE single batched GPU round-trip via identify with empty gallery!
-        let req = VoiceprintIdentifyRequest {
-            audio_base64: Some(wav_b64),
-            segments_by_speaker: Some(remapped),
-            voiceprints: Vec::new(),
-            max_speech_seconds: Some(MAX_ENROLL_SPEECH_S as f32),
-            include_embeddings: Some(true),
-            remove_speaker_overlaps: Some(false), // already cleanly separated
-            ..Default::default()
-        };
-        let resp = client
-            .identify_voiceprints(&req)
-            .await
-            .map_err(|e| format!("voiceprint batch enroll: {e}"))?;
-        for spk in resp.speakers {
-            if let (Some(emb), Some((canonical, _))) = (spk.embedding, targets.get(&spk.speaker)) {
-                if spk.speech_seconds >= MIN_ENROLL_SPEECH_S - 1.0 && emb.len() == 256 {
+        match client.create_voiceprint(&req).await {
+            Ok(resp) => {
+                if resp.voiceprint.len() == 256 && resp.speech_seconds > 0.0 {
                     upsert_sample(
                         pool,
                         meeting_id,
                         chosen_source,
-                        &spk.speaker,
-                        canonical,
-                        &emb,
-                        spk.speech_seconds,
+                        &label,
+                        &canonical,
+                        &resp.voiceprint,
+                        resp.speech_seconds,
                     )
                     .await?;
                     enrolled += 1;
                 }
             }
+            Err(e) => {
+                let msg = format!("voiceprint enroll ({label}): {e}");
+                log::warn!("{msg} in {meeting_id}");
+                last_err = Some(msg);
+            }
+        }
+    }
+
+    if enrolled == 0 {
+        if let Some(err) = last_err {
+            return Err(err);
         }
     }
 
@@ -874,6 +1171,7 @@ pub async fn identify_meeting(
     meeting_id: &str,
     source: &str,
     self_canonical: Option<&str>,
+    synced_path: Option<&Path>,
     is_live_probe: bool,
 ) -> Result<IdentifySummary, String> {
     let Some(meeting) = MeetingsRepository::get(pool, meeting_id)
@@ -899,7 +1197,7 @@ pub async fn identify_meeting(
         });
     }
 
-    let gallery = build_enrolled_gallery(pool, self_canonical, None).await?;
+    let gallery = build_enrolled_gallery(pool, self_canonical, None, synced_path).await?;
     if gallery.is_empty() {
         return Ok(IdentifySummary {
             auto_named: 0,
@@ -1222,6 +1520,7 @@ pub fn spawn_on_speaker_renamed(app: AppHandle, meeting_id: String, new_name: St
         }
 
         // Re-check unnamed speakers in the same meeting (unlocks 2-speaker elimination & newly enrolled voices).
+        let synced_path = synced_voiceprints_path(&app);
         for src in ["final", "live"] {
             if let Ok(summary) = identify_meeting(
                 &pool,
@@ -1229,6 +1528,7 @@ pub fn spawn_on_speaker_renamed(app: AppHandle, meeting_id: String, new_name: St
                 &meeting_id,
                 src,
                 self_name.as_deref(),
+                synced_path.as_deref(),
                 false,
             )
             .await
@@ -1248,12 +1548,14 @@ pub async fn identify_after_final(app: &AppHandle, pool: &SqlitePool, meeting_id
     let Ok(client) = voice.client() else {
         return;
     };
+    let synced_path = synced_voiceprints_path(app);
     match identify_meeting(
         pool,
         &client,
         meeting_id,
         "final",
         self_name.as_deref(),
+        synced_path.as_deref(),
         false,
     )
     .await
@@ -1333,12 +1635,14 @@ pub fn start(app: &AppHandle) {
                 .fetch_optional(&pool)
                 .await
                 {
+                    let synced_path = synced_voiceprints_path(&handle);
                     match identify_meeting(
                         &pool,
                         &client,
                         &recording_id,
                         "live",
                         self_name.as_deref(),
+                        synced_path.as_deref(),
                         true,
                     )
                     .await
@@ -1366,29 +1670,75 @@ pub fn start(app: &AppHandle) {
 // Tauri commands
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
-pub async fn voiceprint_status(app: AppHandle) -> Result<VoiceprintStatus, String> {
-    let pool = app.state::<AppState>().db_manager.pool().clone();
-    let self_name = resolve_self_canonical(&app.state::<VoiceService>().settings().me_label);
-    let rows: Vec<(String, String, f64)> = sqlx::query_as(
-        "SELECT meeting_id, speaker_name, speech_seconds
+pub async fn compute_voiceprint_status(
+    pool: &SqlitePool,
+    self_canonical: Option<&str>,
+    synced_path: Option<&Path>,
+) -> Result<VoiceprintStatus, String> {
+    let rows: Vec<(String, String, String, String, f64)> = sqlx::query_as(
+        "SELECT meeting_id, source, speaker_label, speaker_name, speech_seconds
          FROM voiceprint_samples
          WHERE model = ?",
     )
     .bind(VOICEPRINT_MODEL)
-    .fetch_all(&pool)
+    .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    let total_samples = rows.len();
+    let mut total_samples = 0usize;
+    let mut local_keys: HashSet<(String, String, String)> = HashSet::new();
+    let mut local_meeting_sources: HashSet<(String, String)> = HashSet::new();
+    let mut local_speakers_set: HashSet<String> = HashSet::new();
     let mut by_name: BTreeMap<String, (HashSet<String>, f64)> = BTreeMap::new();
-    for (mid, raw_name, secs) in rows {
-        if let Some(name) = canonical_person_name(&raw_name, self_name.as_deref()) {
+
+    for (mid, source, speaker_label, raw_name, secs) in rows {
+        local_keys.insert((mid.clone(), source.clone(), speaker_label));
+        local_meeting_sources.insert((mid.clone(), source));
+        total_samples += 1;
+        if let Some(name) = canonical_person_name(&raw_name, self_canonical) {
+            local_speakers_set.insert(name.clone());
             let entry = by_name.entry(name).or_default();
             entry.0.insert(mid);
             entry.1 += secs;
         }
     }
+
+    let mut synced_speakers_set: HashSet<String> = HashSet::new();
+    let mut synced_samples = 0usize;
+    let mut synced_updated_at: Option<String> = None;
+
+    if let Some(synced) = synced_path.and_then(load_synced_voiceprints) {
+        synced_updated_at = synced.updated_at;
+        for sample in synced.samples {
+            if !is_valid_embedding(&sample.embedding) {
+                continue;
+            }
+            let Some(name) = canonical_person_name(&sample.speaker_name, self_canonical) else {
+                continue;
+            };
+            synced_samples += 1;
+            synced_speakers_set.insert(name.clone());
+
+            let (mapped_source, _) = map_synced_source_kind(&sample.source_kind);
+            if local_keys.contains(&(
+                sample.source_id.clone(),
+                mapped_source.to_string(),
+                sample.speaker_label.clone(),
+            )) {
+                continue;
+            }
+            if mapped_source == "live"
+                && local_meeting_sources.contains(&(sample.source_id.clone(), "final".to_string()))
+            {
+                continue;
+            }
+            total_samples += 1;
+            let entry = by_name.entry(name).or_default();
+            entry.0.insert(sample.source_id);
+            entry.1 += sample.speech_seconds;
+        }
+    }
+
     let enrolled_speakers = by_name
         .into_iter()
         .map(|(name, (mids, secs))| EnrolledSpeakerSummary {
@@ -1400,8 +1750,20 @@ pub async fn voiceprint_status(app: AppHandle) -> Result<VoiceprintStatus, Strin
     Ok(VoiceprintStatus {
         model: VOICEPRINT_MODEL.to_string(),
         total_samples,
+        local_speakers: local_speakers_set.len(),
+        synced_speakers: synced_speakers_set.len(),
+        synced_samples,
+        synced_updated_at,
         enrolled_speakers,
     })
+}
+
+#[tauri::command]
+pub async fn voiceprint_status(app: AppHandle) -> Result<VoiceprintStatus, String> {
+    let pool = app.state::<AppState>().db_manager.pool().clone();
+    let self_name = resolve_self_canonical(&app.state::<VoiceService>().settings().me_label);
+    let synced_path = synced_voiceprints_path(&app);
+    compute_voiceprint_status(&pool, self_name.as_deref(), synced_path.as_deref()).await
 }
 
 #[tauri::command]
@@ -1425,12 +1787,14 @@ pub async fn identify_meeting_speakers(
     let self_name = resolve_self_canonical(&voice.settings().me_label);
     let client = voice.client()?;
     let src = source.as_deref().unwrap_or("final");
+    let synced_path = synced_voiceprints_path(&app);
     let summary = identify_meeting(
         &pool,
         &client,
         &meeting_id,
         src,
         self_name.as_deref(),
+        synced_path.as_deref(),
         false,
     )
     .await?;
@@ -1539,7 +1903,7 @@ mod tests {
             .await
             .unwrap();
 
-        let gallery = build_enrolled_gallery(&pool, Some("Chi Ejimofor"), None)
+        let gallery = build_enrolled_gallery(&pool, Some("Chi Ejimofor"), None, None)
             .await
             .unwrap();
         assert_eq!(gallery.len(), 1);
@@ -1548,5 +1912,255 @@ mod tests {
         assert!(gallery[0].voiceprint[2].abs() < 1e-6);
         assert!((gallery[0].voiceprint[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
         assert!((gallery[0].voiceprint[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn filters_low_density_and_sound_tag_turns() {
+        // Stretched backchannels & sound-tag-only spans must be dropped.
+        assert!(!is_usable_speech_turn("Yeah.", 38.3));
+        assert!(!is_usable_speech_turn("[laughing]", 17.0));
+        assert!(!is_usable_speech_turn("[door closing]", 2.0));
+        assert!(!is_usable_speech_turn(
+            "Okay. [door closing] In the small room.",
+            43.0
+        ));
+        assert!(!is_usable_speech_turn("嗯。", 10.0));
+        assert!(!is_usable_speech_turn("Normal text", 0.0));
+
+        // Short real turns (<= 6s) and dense longer English & CJK turns must be kept.
+        assert!(is_usable_speech_turn("Yeah.", 1.5));
+        assert!(is_usable_speech_turn(
+            "We're confirming the revised quote today.",
+            3.5
+        ));
+        assert!(is_usable_speech_turn(
+            "We're confirming the revised quote today and sending the updated spreadsheet shortly.",
+            8.0
+        ));
+        assert!(is_usable_speech_turn("你好，今天我們確認一下報價。", 8.0));
+    }
+
+    #[tokio::test]
+    async fn load_source_turns_filters_unusable_speech_turns() {
+        let pool = crate::database::test_pool().await;
+        sqlx::raw_sql(
+            "INSERT INTO meetings(id,title,status) VALUES ('m1','A','stopped');
+             INSERT INTO transcripts(id,meeting_id,source,speaker,transcript,audio_start_time,audio_end_time) VALUES
+               ('t1','m1','final','Speaker 1','Yeah.',0.0,38.3),
+               ('t2','m1','final','Speaker 1','[laughing]',40.0,57.0),
+               ('t3','m1','final','Speaker 1','Okay. [door closing] In the small room.',60.0,103.0),
+               ('t4','m1','final','Speaker 1','Let us review the shipment schedule for next Tuesday.',110.0,115.0);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let turns = load_source_turns(&pool, "m1", "final").await.unwrap();
+        assert_eq!(turns.get("Speaker 1"), Some(&vec![(110.0, 115.0)]));
+    }
+
+    #[test]
+    fn strided_pcm_slicing_spreads_across_early_mid_and_late_segments() {
+        // 180 seconds of 16 kHz audio split into three amplitude-tagged zones:
+        // early [0..60s] = 1000, mid [60..120s] = 2000, late [120..180s] = 3000.
+        let sr = TARGET_SAMPLE_RATE as usize;
+        let mut pcm = vec![0i16; sr * 180];
+        pcm[..sr * 60].fill(1000);
+        pcm[sr * 60..sr * 120].fill(2000);
+        pcm[sr * 120..].fill(3000);
+
+        let segments = vec![
+            (0.0, 12.0),
+            (20.0, 32.0),
+            (40.0, 52.0),
+            (65.0, 77.0),
+            (85.0, 97.0),
+            (105.0, 117.0),
+            (125.0, 137.0),
+            (145.0, 157.0),
+            (165.0, 177.0),
+        ]; // 108s total clean speech across early, mid, late
+        let chunks = slice_pcm_segments(&pcm, &segments, 60.0);
+        let total_s: f64 = chunks.iter().map(|(_, dur)| *dur).sum();
+        assert!(total_s <= 60.0 + 1e-6);
+        assert!(total_s >= 52.0);
+
+        let amplitudes: HashSet<i16> = chunks
+            .iter()
+            .filter_map(|(samples, _)| samples.first().copied())
+            .collect();
+        assert!(amplitudes.contains(&1000), "missing early segment");
+        assert!(amplitudes.contains(&2000), "missing middle segment");
+        assert!(amplitudes.contains(&3000), "missing late segment");
+
+        // Also verify a single 180s uninterrupted monologue is strided across all three zones.
+        let mono_chunks = slice_pcm_segments(&pcm, &[(0.0, 180.0)], 60.0);
+        let mono_total: f64 = mono_chunks.iter().map(|(_, dur)| *dur).sum();
+        assert!(mono_total <= 60.0 + 1e-6);
+        assert!(mono_total >= 56.0);
+        let mono_amps: HashSet<i16> = mono_chunks
+            .iter()
+            .filter_map(|(samples, _)| samples.first().copied())
+            .collect();
+        assert!(mono_amps.contains(&1000), "monologue missing early window");
+        assert!(mono_amps.contains(&2000), "monologue missing middle window");
+        assert!(mono_amps.contains(&3000), "monologue missing late window");
+    }
+
+    #[tokio::test]
+    async fn gallery_merges_local_and_synced_with_local_precedence_and_exclusion() {
+        let pool = crate::database::test_pool().await;
+        sqlx::raw_sql(
+            "INSERT INTO meetings(id,title,status) VALUES ('m1','A','stopped'),('m2','B','stopped');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let unit_axis = |axis: usize| {
+            let mut v = vec![0.0f32; 256];
+            v[axis] = 1.0;
+            v
+        };
+
+        // Local SQLite has m1/final/Speaker 1 renamed to "Alice" (axis 0)
+        // and m2/final/Speaker 2 as "David Kenzler" (axis 1).
+        upsert_sample(
+            &pool,
+            "m1",
+            "final",
+            "Speaker 1",
+            "Alice",
+            &unit_axis(0),
+            30.0,
+        )
+        .await
+        .unwrap();
+        upsert_sample(
+            &pool,
+            "m2",
+            "final",
+            "Speaker 2",
+            "David Kenzler",
+            &unit_axis(1),
+            35.0,
+        )
+        .await
+        .unwrap();
+
+        // Synced JSON has:
+        // 1) Stale copy of m1/meetily-final/Speaker 1 still labeled "Stale Bob" (axis 2) -> MUST be overridden by local!
+        // 2) Voice Memo sample for "David Kenzler" (axis 3) -> MUST average with local m2 centroid!
+        // 3) Voice-Memo-only speaker "Jeff Wu" (axis 4) -> MUST be added!
+        // 4) Synced sample for meeting m2 under another label (axis 5) -> MUST be excluded when exclude_meeting_id=Some("m2")!
+        let dir = tempfile::tempdir().unwrap();
+        let synced_path = dir.path().join(SYNCED_VOICEPRINTS_FILE);
+        let synced_json = serde_json::json!({
+            "namespace": "cica",
+            "model": VOICEPRINT_MODEL,
+            "updated_at": "2026-12-09T04:53:34.286319Z",
+            "speaker_count": 4,
+            "sample_count": 4,
+            "samples": [
+                {
+                    "source_id": "m1",
+                    "source_kind": "meetily-final",
+                    "speaker_label": "Speaker 1",
+                    "speaker_name": "Stale Bob",
+                    "speech_seconds": 30.0,
+                    "updated_at": "2026-12-08T10:00:00Z",
+                    "embedding": unit_axis(2)
+                },
+                {
+                    "source_id": "vm-uuid-david",
+                    "source_kind": "voicememos",
+                    "speaker_label": "C01-S01",
+                    "speaker_name": "David Kenzler",
+                    "speech_seconds": 45.0,
+                    "updated_at": "2026-12-09T04:53:34.286319Z",
+                    "embedding": unit_axis(3)
+                },
+                {
+                    "source_id": "vm-uuid-jeff",
+                    "source_kind": "voicememos",
+                    "speaker_label": "C01-S02",
+                    "speaker_name": "Jeff Wu",
+                    "speech_seconds": 50.0,
+                    "updated_at": "2026-12-09T04:53:34.286319Z",
+                    "embedding": unit_axis(4)
+                },
+                {
+                    "source_id": "m2",
+                    "source_kind": "meetily-final",
+                    "speaker_label": "Speaker 9",
+                    "speaker_name": "Excluded Guest",
+                    "speech_seconds": 25.0,
+                    "updated_at": "2026-12-09T01:00:00Z",
+                    "embedding": unit_axis(5)
+                }
+            ]
+        });
+        std::fs::write(&synced_path, serde_json::to_vec(&synced_json).unwrap()).unwrap();
+
+        let gallery = build_enrolled_gallery(&pool, Some("Chi"), None, Some(&synced_path))
+            .await
+            .unwrap();
+        let by_label: HashMap<&str, &Vec<f32>> = gallery
+            .iter()
+            .map(|e| (e.label.as_str(), &e.voiceprint))
+            .collect();
+
+        assert!(by_label.contains_key("Alice"));
+        assert!(!by_label.contains_key("Stale Bob"));
+        assert!(by_label.contains_key("David Kenzler"));
+        assert!(by_label.contains_key("Jeff Wu"));
+        assert!(by_label.contains_key("Excluded Guest"));
+        assert_eq!(gallery.len(), 4);
+
+        // Alice uses local axis 0 (not stale synced axis 2).
+        assert!((by_label["Alice"][0] - 1.0).abs() < 1e-5);
+        assert!(by_label["Alice"][2].abs() < 1e-6);
+
+        // David Kenzler averages local m2 (axis 1) + synced voicememos (axis 3).
+        assert!((by_label["David Kenzler"][1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert!((by_label["David Kenzler"][3] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+
+        // Jeff Wu comes purely from synced voicememos (axis 4).
+        assert!((by_label["Jeff Wu"][4] - 1.0).abs() < 1e-5);
+
+        // Excluding m2 drops both local m2 David sample and synced m2 Excluded Guest,
+        // leaving David with only his vm-uuid-david (axis 3) voiceprint!
+        let excluded_gallery =
+            build_enrolled_gallery(&pool, Some("Chi"), Some("m2"), Some(&synced_path))
+                .await
+                .unwrap();
+        let ex_by_label: HashMap<&str, &Vec<f32>> = excluded_gallery
+            .iter()
+            .map(|e| (e.label.as_str(), &e.voiceprint))
+            .collect();
+        assert!(!ex_by_label.contains_key("Excluded Guest"));
+        assert!((ex_by_label["David Kenzler"][3] - 1.0).abs() < 1e-5);
+        assert!(ex_by_label["David Kenzler"][1].abs() < 1e-6);
+
+        // Status reports unified counts accurately.
+        let status = compute_voiceprint_status(&pool, Some("Chi"), Some(&synced_path))
+            .await
+            .unwrap();
+        assert_eq!(status.local_speakers, 2);
+        assert_eq!(status.synced_speakers, 4);
+        assert_eq!(status.synced_samples, 4);
+        assert_eq!(
+            status.synced_updated_at.as_deref(),
+            Some("2026-12-09T04:53:34.286319Z")
+        );
+        // Deduplicated unified samples: 2 local + 3 non-overridden synced = 5.
+        assert_eq!(status.total_samples, 5);
+        assert_eq!(status.enrolled_speakers.len(), 4);
+        let david = status
+            .enrolled_speakers
+            .iter()
+            .find(|s| s.name == "David Kenzler")
+            .unwrap();
+        assert_eq!(david.meetings, 2);
     }
 }

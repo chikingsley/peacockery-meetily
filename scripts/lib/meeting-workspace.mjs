@@ -1,8 +1,9 @@
 // GMK owns the CRM mirror and the portal's staged recording folders.
 import { spawnSync } from "node:child_process";
-import { readFile, readdir, rename, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export async function assignedCalls(memberName, includeClosed = false) {
   const key = (
@@ -283,4 +284,249 @@ export async function recordingCommand(host, action, id, version) {
       result.stderr.match(/^Error: (.+)$/m)?.[1] ?? "Recording command failed"
     );
   console.log(result.stdout.trim());
+}
+
+function parseVoiceprintsApiKey(envText) {
+  for (const rawLine of envText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq === -1) continue;
+    const key = line.slice(0, eq).trim();
+    if (key !== "VOICEPRINTS_API_KEY") continue;
+    let value = line.slice(eq + 1).trim();
+    if (
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'")))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (value) return value;
+  }
+  return null;
+}
+
+async function writeJsonAtomic(filePath, data) {
+  await mkdir(dirname(filePath), { recursive: true });
+  const temporary = filePath + "." + process.pid + ".tmp";
+  await writeFile(temporary, JSON.stringify(data, null, 2) + "\n", {
+    mode: 0o600,
+  });
+  await rename(temporary, filePath);
+}
+
+// Executed on the CICA PC over SSH to replace synced-voiceprints.json atomically on the same volume.
+function receiveSyncedVoiceprints(payload) {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const base = path.join(process.env.APPDATA, "studio.peacockery.meetily");
+  fs.mkdirSync(base, { recursive: true });
+  const file = path.join(base, "synced-voiceprints.json");
+  const temporary = file + "." + process.pid + ".tmp";
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(payload));
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+export async function syncVoiceprintGallery(host, { force = false } = {}) {
+  const stateFile = join(
+    homedir(),
+    ".cache/cica-portal/meetily-vp-sync.json"
+  );
+  const state =
+    (await readFile(stateFile, "utf8")
+      .then((text) => JSON.parse(text))
+      .catch(() => null)) ?? {};
+
+  // Step A (Meetily -> GMK): inspect CICA voiceprint_samples read-only and sync if changed.
+  const probeScript = `
+const fs=require("node:fs"),path=require("node:path"),{DatabaseSync}=require("node:sqlite");
+const base=path.join(process.env.APPDATA,"studio.peacockery.meetily");
+const dbPath=path.join(base,"peacockery-meetily.sqlite");
+const syncedExists=fs.existsSync(path.join(base,"synced-voiceprints.json"));
+if(!fs.existsSync(dbPath)){console.log(JSON.stringify({table_exists:false,count:0,max_updated_at:"",synced_exists:syncedExists}));process.exit(0);}
+const db=new DatabaseSync(dbPath,{readOnly:true});
+const hasTable=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='voiceprint_samples'").get());
+if(!hasTable){console.log(JSON.stringify({table_exists:false,count:0,max_updated_at:"",synced_exists:syncedExists}));process.exit(0);}
+const row=db.prepare("SELECT COUNT(*) AS count, COALESCE(MAX(updated_at), '') AS max_updated_at FROM voiceprint_samples").get();
+console.log(JSON.stringify({table_exists:true,count:Number(row.count)||0,max_updated_at:String(row.max_updated_at||""),synced_exists:syncedExists}));`;
+
+  const probe = spawnSync(
+    "ssh",
+    [
+      "-o",
+      "BatchMode=yes",
+      "-o",
+      "ConnectTimeout=5",
+      host,
+      "node --no-warnings -",
+    ],
+    {
+      input: probeScript,
+      encoding: "utf8",
+      timeout: 15000,
+      maxBuffer: 4 * 1024 * 1024,
+    }
+  );
+  if (probe.status !== 0) {
+    throw Error(
+      "CICA voiceprint probe failed: " +
+        (probe.error?.code ?? probe.signal ?? probe.status)
+    );
+  }
+  const cicaState = JSON.parse(probe.stdout.trim());
+  const localChanged =
+    state.cica_count !== cicaState.count ||
+    state.cica_max_updated_at !== cicaState.max_updated_at;
+
+  let stepA;
+  if (!cicaState.table_exists) {
+    stepA = {
+      status: "table_absent",
+      count: 0,
+      max_updated_at: "",
+    };
+  } else if (force || localChanged) {
+    const vpProject = join(
+      homedir(),
+      "github/gpu/peacockery-voice/deployments/voiceprints"
+    );
+    const localUv = join(homedir(), ".local/bin/uv");
+    const uvBin = existsSync(localUv) ? localUv : "uv";
+    const syncRun = spawnSync(
+      uvBin,
+      [
+        "run",
+        "--project",
+        vpProject,
+        "--locked",
+        join(vpProject, "gallery_sync.py"),
+        "sync-meetily",
+      ],
+      {
+        cwd: vpProject,
+        encoding: "utf8",
+        timeout: 25000,
+        maxBuffer: 8 * 1024 * 1024,
+      }
+    );
+    if (syncRun.status === 0) {
+      state.cica_count = cicaState.count;
+      state.cica_max_updated_at = cicaState.max_updated_at;
+      await writeJsonAtomic(stateFile, state);
+      let syncDetails = null;
+      try {
+        syncDetails = JSON.parse(syncRun.stdout.trim());
+      } catch {
+        syncDetails = null;
+      }
+      stepA = {
+        status: "synced",
+        count: cicaState.count,
+        max_updated_at: cicaState.max_updated_at,
+        ...(syncDetails?.cica_sync ? { cica_sync: syncDetails.cica_sync } : {}),
+      };
+    } else {
+      const detail =
+        syncRun.stderr?.trim() ||
+        syncRun.error?.message ||
+        String(syncRun.signal ?? syncRun.status);
+      console.warn("Voiceprint Meetily->GMK sync warning:", detail);
+      stepA = {
+        status: "warning",
+        count: cicaState.count,
+        max_updated_at: cicaState.max_updated_at,
+        error: detail,
+      };
+    }
+  } else {
+    stepA = {
+      status: "unchanged",
+      count: cicaState.count,
+      max_updated_at: cicaState.max_updated_at,
+    };
+  }
+
+  // Step B (GMK -> Meetily): export unified cica gallery and atomically deliver if changed or missing.
+  const envPath = join(homedir(), ".config/voiceprints/service.env");
+  const envText = await readFile(envPath, "utf8");
+  const apiKey = parseVoiceprintsApiKey(envText);
+  if (!apiKey) {
+    throw Error("VOICEPRINTS_API_KEY not found in " + envPath);
+  }
+  const response = await fetch(
+    "http://127.0.0.1:8047/v1/galleries/cica/export",
+    {
+      headers: { authorization: "Bearer " + apiKey },
+      signal: AbortSignal.timeout(10000),
+    }
+  );
+  if (!response.ok) {
+    throw Error("GMK voiceprint gallery export returned " + response.status);
+  }
+  const payload = await response.json();
+  if (!payload || typeof payload.model !== "string" || !Array.isArray(payload.samples)) {
+    throw Error("Invalid GMK voiceprint gallery export payload");
+  }
+
+  const galleryChanged =
+    state.pushed_updated_at !== (payload.updated_at ?? null) ||
+    state.pushed_sample_count !== payload.sample_count ||
+    state.pushed_speaker_count !== payload.speaker_count;
+  const shouldPush = force || galleryChanged || !cicaState.synced_exists;
+
+  let stepB;
+  if (shouldPush) {
+    const push = spawnSync(
+      "ssh",
+      [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        host,
+        "node --no-warnings -",
+      ],
+      {
+        input: `(${receiveSyncedVoiceprints.toString()})(${JSON.stringify(payload)});`,
+        encoding: "utf8",
+        timeout: 25000,
+        maxBuffer: 16 * 1024 * 1024,
+      }
+    );
+    if (push.status !== 0) {
+      throw Error(
+        "CICA voiceprint gallery delivery failed: " +
+          (push.stderr?.trim() || push.error?.code || push.signal || push.status)
+      );
+    }
+    state.pushed_updated_at = payload.updated_at ?? null;
+    state.pushed_speaker_count = payload.speaker_count;
+    state.pushed_sample_count = payload.sample_count;
+    await writeJsonAtomic(stateFile, state);
+    stepB = {
+      status: "pushed",
+      updated_at: payload.updated_at ?? null,
+      speaker_count: payload.speaker_count,
+      sample_count: payload.sample_count,
+    };
+  } else {
+    stepB = {
+      status: "unchanged",
+      updated_at: payload.updated_at ?? null,
+      speaker_count: payload.speaker_count,
+      sample_count: payload.sample_count,
+    };
+  }
+
+  return {
+    host,
+    force,
+    meetily_to_gmk: stepA,
+    gmk_to_meetily: stepB,
+  };
 }

@@ -271,6 +271,10 @@ export const voiceService = {
     invoke<{
       model: string;
       total_samples: number;
+      local_speakers: number;
+      synced_speakers: number;
+      synced_samples: number;
+      synced_updated_at: string | null;
       enrolled_speakers: {
         name: string;
         meetings: number;
@@ -281,6 +285,10 @@ export const voiceService = {
     invoke<{
       model: string;
       total_samples: number;
+      local_speakers: number;
+      synced_speakers: number;
+      synced_samples: number;
+      synced_updated_at: string | null;
       enrolled_speakers: {
         name: string;
         meetings: number;

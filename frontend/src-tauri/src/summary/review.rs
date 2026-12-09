@@ -109,6 +109,21 @@ fn automatic(label: &str) -> bool {
                 .is_some_and(|n| n.parse::<u32>().is_ok())
         })
 }
+
+/// Preserve a fuller multi-word voiceprint match (e.g. `"David Kenzler"`) when an LLM review
+/// self-introduction only yields its matching single first name (e.g. `"David"`).
+fn should_preserve_voiceprint_full_name(existing_name: &str, new_name: &str) -> bool {
+    let new_trimmed = new_name.trim();
+    if new_trimmed.is_empty() || new_trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let mut existing_words = existing_name.split_whitespace();
+    let Some(first_word) = existing_words.next() else {
+        return false;
+    };
+    let is_multi_word = existing_words.next().is_some();
+    is_multi_word && first_word.to_lowercase() == new_trimmed.to_lowercase()
+}
 #[tauri::command]
 pub async fn meeting_review(app: AppHandle, meeting_id: String) -> Result<Value, String> {
     let pool = app.state::<AppState>().db_manager.pool().clone();
@@ -252,6 +267,23 @@ async fn apply_review(
         );
         if menu || mixed || items.iter().any(|(n, _)| *n != name) {
             continue;
+        }
+        let existing: Option<(String, String, i64)> = sqlx::query_as(
+            "SELECT name, evidence, manual FROM speaker_names WHERE meeting_id=? AND source=? AND label=?",
+        )
+        .bind(id)
+        .bind(source)
+        .bind(label)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some((existing_name, existing_evidence, manual)) = existing {
+            if manual == 0
+                && existing_evidence.starts_with(crate::voiceprints::EVIDENCE_PREFIX)
+                && should_preserve_voiceprint_full_name(&existing_name, name)
+            {
+                continue;
+            }
         }
         sqlx::query("INSERT INTO speaker_names(meeting_id,source,label,name,evidence) VALUES(?,?,?,?,?) ON CONFLICT(meeting_id,source,label) DO UPDATE SET name=excluded.name,evidence=excluded.evidence WHERE speaker_names.manual=0")
           .bind(id).bind(source).bind(label).bind(name).bind(quote).execute(&mut *tx).await.map_err(|e|e.to_string())?;
@@ -514,5 +546,86 @@ mod tests {
         let parsed: CalendarEvent =
             serde_json::from_value(value["calendar_event"].clone()).unwrap();
         assert_eq!(parsed, event);
+    }
+
+    #[tokio::test]
+    async fn single_word_llm_intro_does_not_downgrade_full_voiceprint_name() {
+        let pool = crate::database::test_pool().await;
+        sqlx::raw_sql(
+            "INSERT INTO meetings(id,title,status) VALUES ('m1','Weekly Sync','stopped');
+             INSERT INTO transcripts(id,meeting_id,source,speaker,transcript,audio_start_time,sequence) VALUES
+               ('t1','m1','final','Speaker 1','Hi everyone, this is David calling in.',1.0,1),
+               ('t2','m1','final','Speaker 2','Hello, my name is David Smith.',5.0,2),
+               ('t3','m1','final','Speaker 3','Hey team, this is Sarah.',10.0,3);
+             INSERT INTO speaker_names(meeting_id,source,label,name,evidence,manual) VALUES
+               ('m1','final','Speaker 1','David Kenzler','Voiceprint match (88%)',0),
+               ('m1','final','Speaker 2','David Kenzler','Voiceprint match (84%)',0),
+               ('m1','final','Speaker 3','David Kenzler','Voiceprint match (79%)',0);
+             INSERT INTO meeting_reviews(meeting_id,attempted_revision,attempts) VALUES ('m1','end:3:3',1);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let rows = sqlx::query_as::<_, TranscriptRow>(
+            "SELECT * FROM transcripts WHERE meeting_id='m1' ORDER BY sequence",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let review = Review {
+            identities: vec![
+                Identity {
+                    turn: 0,
+                    name: "David".into(),
+                    quote: "this is David".into(),
+                },
+                Identity {
+                    turn: 1,
+                    name: "David Smith".into(),
+                    quote: "my name is David Smith".into(),
+                },
+                Identity {
+                    turn: 2,
+                    name: "Sarah".into(),
+                    quote: "this is Sarah".into(),
+                },
+            ],
+            outcomes: vec![],
+        };
+
+        apply_review(&pool, "m1", "end:3:3", &rows, &review, "test-model", None)
+            .await
+            .unwrap();
+
+        let saved: Vec<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT label, name, evidence, manual FROM speaker_names WHERE meeting_id='m1' ORDER BY label",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            saved,
+            vec![
+                (
+                    "Speaker 1".into(),
+                    "David Kenzler".into(),
+                    "Voiceprint match (88%)".into(),
+                    0
+                ),
+                (
+                    "Speaker 2".into(),
+                    "David Smith".into(),
+                    "my name is David Smith".into(),
+                    0
+                ),
+                (
+                    "Speaker 3".into(),
+                    "Sarah".into(),
+                    "this is Sarah".into(),
+                    0
+                ),
+            ]
+        );
     }
 }
