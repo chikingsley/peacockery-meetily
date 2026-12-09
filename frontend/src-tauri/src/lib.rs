@@ -17,6 +17,7 @@ pub mod tray;
 mod updates;
 pub mod utils;
 pub mod voice;
+pub mod voiceprints;
 
 use log::LevelFilter;
 use tauri::Manager;
@@ -62,6 +63,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     audio::recording_preferences::allow_recordings_folder(app.handle());
     publication::start(app.handle());
     summary::review::start(app.handle());
+    voiceprints::start(app.handle());
 
     let handle = app.handle().clone();
     tauri::async_runtime::spawn(async move {
@@ -129,6 +131,9 @@ pub fn run() {
             api::api_delete_meeting,
             api::open_meeting_folder,
             api::rename_speaker,
+            voiceprints::voiceprint_status,
+            voiceprints::backfill_voiceprints,
+            voiceprints::identify_meeting_speakers,
             summary::review::meeting_review,
             briefs::meeting_brief,
             outlook_calendar::change_call_task,

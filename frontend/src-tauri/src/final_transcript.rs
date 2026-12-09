@@ -578,6 +578,18 @@ async fn execute(reporter: &Reporter) {
             reporter
                 .report(final_state::DONE, None, Some(outcome.segments_count), true)
                 .await;
+            if outcome.segments_count > 0 && !reporter.token.is_cancelled() {
+                // Run fast GPU voiceprint identification before auto-summary so notes use real names.
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    crate::voiceprints::identify_after_final(
+                        app,
+                        &reporter.pool,
+                        &reporter.meeting_id,
+                    ),
+                )
+                .await;
+            }
             if settings.auto_summary
                 && outcome.segments_count > 0
                 && !reporter.token.is_cancelled()

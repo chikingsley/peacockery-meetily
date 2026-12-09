@@ -111,6 +111,7 @@ export function TranscriptPanel({
       meLabel: voiceSettings?.me_label,
       selfEmail: snapshot?.account,
       themLabel: voiceSettings?.them_label,
+      voiceprintSuggestions: review.voiceprint_suggestions,
     });
   }, [
     meeting.recording_context?.brief_key,
@@ -119,6 +120,7 @@ export function TranscriptPanel({
     review.brief_key,
     review.calendar_event,
     review.contact_name,
+    review.voiceprint_suggestions,
     snapshot?.account,
     snapshot?.events,
     renaming,

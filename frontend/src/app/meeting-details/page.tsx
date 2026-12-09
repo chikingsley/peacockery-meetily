@@ -1,5 +1,6 @@
 "use client";
 
+import { listen } from "@tauri-apps/api/event";
 import { LoaderIcon } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { useState, useEffect, useCallback, useRef, Suspense } from "react";
@@ -249,6 +250,32 @@ function MeetingDetailsContent({ meetingId }: { meetingId: string | null }) {
   autoSummaryRef.current = !!voiceSettings?.auto_summary;
   const visibleMeetingRef = useRef(meetingId);
   visibleMeetingRef.current = meetingId;
+
+  useEffect(() => {
+    if (!meetingId) {
+      return;
+    }
+
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    void listen<{ meeting_id?: string }>("speaker-names-updated", (event) => {
+      if (event.payload?.meeting_id === meetingId) {
+        void refetch();
+      }
+    }).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [meetingId, refetch]);
 
   // A finished final transcript replaces the rows shown. With `auto_summary`, Rust starts the
   // summary right after (§6.6); re-read it until that run shows up so its polling attaches.

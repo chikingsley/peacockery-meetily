@@ -234,4 +234,42 @@ describe("buildSpeakerSuggestions", () => {
       { name: "Chibuzor Ejimofor" },
     ]);
   });
+
+  test("prioritizes voiceprint and elimination suggestions for the selected speaker without duplicates", () => {
+    const groups = buildSpeakerSuggestions({
+      calendarEvents: [
+        makeEvent({
+          invitees: [
+            { email: "howard@cicahuntek.us", name: "Howard Hsu (Cicahuntek)" },
+            {
+              email: "david@cicahuntek.us",
+              name: "David Kenzler (Cicahuntek)",
+            },
+          ],
+        }),
+      ],
+      currentSpeaker: "Speaker 2",
+      meLabel: "Chi",
+      voiceprintSuggestions: [
+        {
+          candidate_name: "Howard Hsu",
+          label: "Speaker 2",
+          reason: "voiceprint",
+          score: 0.52,
+        },
+        {
+          candidate_name: "David Kenzler",
+          label: "Speaker 3",
+          reason: "calendar_elimination",
+          score: 0,
+        },
+      ],
+    });
+
+    expect(groups.people).toEqual([
+      { badge: "52% voice", name: "Howard Hsu" },
+      { isMe: true, name: "Chi" },
+      { name: "David Kenzler" },
+    ]);
+  });
 });

@@ -51,6 +51,7 @@ pub mod realtime;
 pub mod speakers;
 pub mod text;
 pub mod turns;
+pub mod voiceprints;
 
 pub use artifact::{Artifact, Content, LanguageInfo, Metrics, Provenance, TimedText, Track};
 pub use batch::{
@@ -74,3 +75,8 @@ pub use speakers::{name_speakers, rms_dbfs};
 pub use text::{Message, Role, Routing, TextContext, TextRequest, TextResponse, TextUsage};
 pub use tokio_util::sync::CancellationToken;
 pub use turns::{turns_from_artifact, turns_with_source, Turn, TurnSource};
+pub use voiceprints::{
+    VoiceprintCandidateScore, VoiceprintCreateRequest, VoiceprintCreateResponse, VoiceprintEntry,
+    VoiceprintIdentifyRequest, VoiceprintIdentifyResponse, VoiceprintMatchingOptions,
+    VoiceprintSegment, VoiceprintSpeakerMatch,
+};

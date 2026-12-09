@@ -92,7 +92,9 @@ mod tests {
                 "summary_processes",
                 "text_request_schedule",
                 "transcript_edits",
-                "transcripts"
+                "transcripts",
+                "voiceprint_samples",
+                "voiceprint_suggestions"
             ]
         );
         db.cleanup().await;

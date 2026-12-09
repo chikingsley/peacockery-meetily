@@ -257,9 +257,41 @@ export const voiceService = {
       contact_name?: string | null;
       names: Record<string, string>;
       outcomes: { kind: string; seconds: number; quote: string }[];
+      voiceprint_suggestions?: {
+        label: string;
+        candidate_name: string;
+        score: number;
+        margin: number;
+        reason: string;
+      }[];
     }>("meeting_review", { meetingId }),
   renameSpeaker: (meetingId: string, from: string, to: string) =>
     invoke<number>("rename_speaker", { from, meetingId, to }),
+  voiceprintStatus: () =>
+    invoke<{
+      model: string;
+      total_samples: number;
+      enrolled_speakers: {
+        name: string;
+        meetings: number;
+        total_speech_seconds: number;
+      }[];
+    }>("voiceprint_status"),
+  backfillVoiceprints: () =>
+    invoke<{
+      model: string;
+      total_samples: number;
+      enrolled_speakers: {
+        name: string;
+        meetings: number;
+        total_speech_seconds: number;
+      }[];
+    }>("backfill_voiceprints"),
+  identifyMeetingSpeakers: (meetingId: string, source?: "live" | "final") =>
+    invoke<{ auto_named: number; suggested: number }>(
+      "identify_meeting_speakers",
+      { meetingId, source: source ?? null }
+    ),
   startFinalTranscript: (meetingId: string, model?: string | null) =>
     invoke<void>("start_final_transcript", { meetingId, model: model ?? null }),
   getFinalTranscriptStatus: (meetingId: string) =>

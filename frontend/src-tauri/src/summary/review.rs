@@ -142,6 +142,9 @@ async fn load_meeting_review(pool: &SqlitePool, meeting_id: &str) -> Result<Valu
         .and_then(|f| RecordingContext::load(Path::new(&f)));
     let brief_key = context.as_ref().and_then(|c| c.brief_key.clone());
     let calendar_event = context.and_then(|c| c.calendar_event);
+    let voiceprint_suggestions = crate::voiceprints::load_suggestions(pool, meeting_id)
+        .await
+        .unwrap_or_default();
     Ok(json!({
         "brief_key": brief_key,
         "calendar_event": calendar_event,
@@ -149,6 +152,7 @@ async fn load_meeting_review(pool: &SqlitePool, meeting_id: &str) -> Result<Valu
         "names": names.into_iter().collect::<BTreeMap<_, _>>(),
         "manual_outcome": manual,
         "outcomes": outcomes.and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()).unwrap_or_default(),
+        "voiceprint_suggestions": voiceprint_suggestions,
     }))
 }
 
@@ -216,7 +220,7 @@ async fn apply_review(
         log::info!("Discarded superseded review for {id} at {revision}");
         return tx.rollback().await.map_err(|e| e.to_string());
     }
-    sqlx::query("DELETE FROM speaker_names WHERE meeting_id=? AND manual=0")
+    sqlx::query("DELETE FROM speaker_names WHERE meeting_id=? AND manual=0 AND evidence NOT LIKE 'Voiceprint match%'")
         .bind(id)
         .execute(&mut *tx)
         .await
@@ -249,7 +253,7 @@ async fn apply_review(
         if menu || mixed || items.iter().any(|(n, _)| *n != name) {
             continue;
         }
-        sqlx::query("INSERT INTO speaker_names(meeting_id,source,label,name,evidence) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO speaker_names(meeting_id,source,label,name,evidence) VALUES(?,?,?,?,?) ON CONFLICT(meeting_id,source,label) DO UPDATE SET name=excluded.name,evidence=excluded.evidence WHERE speaker_names.manual=0")
           .bind(id).bind(source).bind(label).bind(name).bind(quote).execute(&mut *tx).await.map_err(|e|e.to_string())?;
     }
     let outcomes: Vec<_> = review

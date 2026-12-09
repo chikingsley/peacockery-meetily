@@ -1,4 +1,4 @@
-- Added a Discard recording button with confirmation dialog so accidental or unwanted recordings can be deleted immediately without saving, encoding, or publishing.
-- Replaced the bottom native audio meters with a unified dual-channel Mic & System Audio LED strip (12-segment peak-hold meters at 0 Hz React renders) and an upward live device switcher popover with 1-click Switch to Chrome recovery.
-- Deduplicated the user's own Outlook calendar entry (e.g. Chibuzor Ejimofor vs Chi) in speaker rename quick-pick suggestions.
-- Fixed dark-mode contrast on destructive buttons, stabilized the live recording timer with tabular numerals, and moved toast notifications to bottom-right so they stay clear of the recording controls.
+- Added automatic speaker voiceprint identification powered by WeSpeaker SimAM-ResNet100 on Peacockery Voice (`/v1/voiceprint` and `/v1/voiceprints/identify`).
+- Added passive voiceprint enrollment in SQLite (`voiceprint_samples` and `voiceprint_suggestions`) that learns per-meeting voice centroids automatically whenever you rename a speaker and backfills your existing labeled meetings on startup.
+- Added live in-meeting auto-naming (reading directly from the recording PCM journal without spawning ffmpeg) and post-finalization auto-naming right before auto-summary generation so both transcripts and summaries carry real speaker names.
+- Added 1-click voiceprint and two-speaker calendar/contact elimination badges in the speaker rename dialog and real-time transcript name updates via `speaker-names-updated`.

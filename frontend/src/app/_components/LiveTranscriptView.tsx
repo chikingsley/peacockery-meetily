@@ -120,10 +120,12 @@ export const LiveTranscriptView = memo(
           meLabel: voiceSettings?.me_label,
           selfEmail: snapshot?.account,
           themLabel: voiceSettings?.them_label,
+          voiceprintSuggestions: review.voiceprint_suggestions,
         }),
       [
         calendarEvents,
         review.contact_name,
+        review.voiceprint_suggestions,
         renaming,
         existingSpeakers,
         snapshot?.account,

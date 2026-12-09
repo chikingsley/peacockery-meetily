@@ -83,6 +83,11 @@ function SuggestionChips({
             >
               <span>{item.name}</span>
               {showYou && <span className="ml-1 text-xs opacity-70">You</span>}
+              {item.badge && (
+                <span className="ml-1.5 rounded bg-info/15 px-1 py-px text-xs font-medium text-info">
+                  {item.badge}
+                </span>
+              )}
             </button>
           );
         })}

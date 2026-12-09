@@ -3,6 +3,14 @@ import type { CalendarEvent, CalendarPerson } from "@/types/voice";
 export interface SpeakerSuggestion {
   name: string;
   isMe?: boolean;
+  badge?: string;
+}
+
+export interface VoiceprintHint {
+  label: string;
+  candidate_name: string;
+  score: number;
+  reason: string;
 }
 
 export interface SpeakerSuggestionGroups {
@@ -21,6 +29,7 @@ export interface SpeakerSuggestionInput {
   calendarEvents?: CalendarEvent[];
   contactName?: string | null;
   existingSpeakers?: string[];
+  voiceprintSuggestions?: VoiceprintHint[];
 }
 
 const CREDENTIAL_OR_CORP_SUFFIX =
@@ -236,6 +245,27 @@ function addParticipantSuggestions(
   tryAdd: (raw: string | null | undefined) => string | null
 ): SpeakerSuggestion[] {
   const people: SpeakerSuggestion[] = [];
+
+  const currentLabel = input.currentSpeaker?.trim().toLowerCase() ?? "";
+
+  if (currentLabel && input.voiceprintSuggestions?.length) {
+    for (const hint of input.voiceprintSuggestions) {
+      if (hint.label.trim().toLowerCase() !== currentLabel) {
+        continue;
+      }
+
+      const added = tryAdd(hint.candidate_name);
+
+      if (added) {
+        const badge =
+          hint.reason === "voiceprint" && hint.score > 0
+            ? `${Math.round(hint.score * 100)}% voice`
+            : "Likely";
+
+        people.push({ badge, name: added });
+      }
+    }
+  }
 
   const me = tryAdd(input.meLabel);
 

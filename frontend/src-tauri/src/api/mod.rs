@@ -227,6 +227,7 @@ pub async fn open_meeting_folder(
 /// Returns the number of rows changed.
 #[tauri::command]
 pub async fn rename_speaker(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     meeting_id: String,
     from: String,
@@ -236,9 +237,14 @@ pub async fn rename_speaker(
     if to.is_empty() {
         return Err("Speaker name cannot be empty".to_string());
     }
-    TranscriptsRepository::rename_speaker(state.db_manager.pool(), &meeting_id, &from, to)
-        .await
-        .map_err(|e| db_error("Failed to rename speaker", e))
+    let changed =
+        TranscriptsRepository::rename_speaker(state.db_manager.pool(), &meeting_id, &from, to)
+            .await
+            .map_err(|e| db_error("Failed to rename speaker", e))?;
+    if changed > 0 {
+        crate::voiceprints::spawn_on_speaker_renamed(app, meeting_id, to.to_string());
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
