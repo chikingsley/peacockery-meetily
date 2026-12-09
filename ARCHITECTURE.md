@@ -20,7 +20,7 @@ The fork removed local Whisper/Parakeet/llama engines, Silero VAD + ONNX Runtime
 
 Windows is the only shipped target. The workspace also compiles on Linux so `cargo test` runs on GMK. The non-Windows code is limited to that: cpal device enumeration and lookup in `audio/devices/`, `xdg-open` for folders, the Linux keyring backend, and stubs that return errors for process loopback, Outlook sign-in, DPAPI and opening the website.
 
-Identity: productName `Peacockery Meetily`, identifier `studio.peacockery.meetily`, Cargo package `peacockery-meetily`. The version is synchronized in the frontend package, Tauri configuration and Cargo package. App data: `%APPDATA%\studio.peacockery.meetily\`. Recordings: `%USERPROFILE%\Music\Peacockery Meetily\<title>_<YYYY-MM-DD_HH-MM>\`.
+Identity: productName `Peacockery Meetily`, identifier `studio.peacockery.meetily`, Cargo package `peacockery-meetily`. The version is synchronized in the frontend package, Tauri configuration and Cargo package. App data: `%APPDATA%\studio.peacockery.meetily\`. Recordings: `%USERPROFILE%\Music\Peacockery Meetily\<title>_<YYYY-MM-DD_HH-MM>\` (the folder's `<title>` slug is sanitized and capped to at most 80 UTF-16 code units, shrinking further for deep base paths so the folder and its internal files stay within Windows `MAX_PATH`; SQLite keeps the full meeting title).
 
 ## 2. Credential and settings
 
