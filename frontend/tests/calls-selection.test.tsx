@@ -13,8 +13,16 @@ const originalRecordingState = {
   ...(await import("../src/contexts/RecordingStateContext")),
 };
 
+const originalRecordingStop = {
+  ...(await import("../src/contexts/RecordingStopContext")),
+};
+
 const originalRecordingStart = {
   ...(await import("../src/hooks/useRecordingStart")),
+};
+
+const originalWorkspaceLink = {
+  ...(await import("../src/components/WorkspaceLink")),
 };
 
 const originalVoiceService = {
@@ -32,7 +40,12 @@ afterAll(() => {
     "../src/contexts/RecordingStateContext",
     () => originalRecordingState
   );
+  mock.module(
+    "../src/contexts/RecordingStopContext",
+    () => originalRecordingStop
+  );
   mock.module("../src/hooks/useRecordingStart", () => originalRecordingStart);
+  mock.module("../src/components/WorkspaceLink", () => originalWorkspaceLink);
   mock.module("../src/services/voiceService", () => originalVoiceService);
   mock.module("../src/components/Publication", () => originalPublication);
 });
@@ -104,31 +117,78 @@ mock.module("../src/contexts/CalendarContext", () => ({
   }),
 }));
 
+const mockRecordingState = {
+  isRecording: false,
+  isStartingRecording: false,
+  isStopping: false,
+  meetingId: null as string | null,
+};
+
+let stopResult = true;
+const stopCalls: unknown[][] = [];
+
 mock.module("../src/contexts/RecordingStateContext", () => ({
   ...originalRecordingState,
-  useRecordingState: () => ({
-    isRecording: false,
-    isStartingRecording: false,
-    isStopping: false,
+  useRecordingState: () => mockRecordingState,
+}));
+
+mock.module("../src/contexts/RecordingStopContext", () => ({
+  ...originalRecordingStop,
+  useRecordingStop: () => ({
+    stopRecording: async (...args: unknown[]) => {
+      stopCalls.push(args);
+
+      return stopResult;
+    },
+    discardRecording: async () => {},
   }),
 }));
 
 const startCalls: unknown[][] = [];
+let nextStartId: string | undefined;
 
 mock.module("../src/hooks/useRecordingStart", () => ({
   useRecordingStart: () => ({
     startRecording: async (...args: unknown[]) => {
       startCalls.push(args);
+
+      return nextStartId;
     },
   }),
 }));
+
+const navigatedTo: string[] = [];
+
+mock.module("../src/components/WorkspaceLink", () => ({
+  ...originalWorkspaceLink,
+  navigateWorkspace: (href: string) => {
+    navigatedTo.push(href);
+  },
+}));
+
+let mockAttempts: {
+  meeting_id: string;
+  title: string;
+  created_at: string;
+  number: string | null;
+  name: string | null;
+  manual_outcome: string | null;
+  reviewed: boolean;
+  editable: boolean;
+  outcomes: { kind: string }[];
+}[] = [];
+
+const dialedNumbers: string[] = [];
 
 mock.module("../src/services/voiceService", () => ({
   ...originalVoiceService,
   voiceService: {
     ...originalVoiceService.voiceService,
-    callAttempts: async () => [],
+    callAttempts: async () => mockAttempts,
     callChangeStatus: async () => null,
+    dialPhone: async (number: string) => {
+      dialedNumbers.push(number);
+    },
     meetingBrief: async () => ({ notes: "", version: 0 }),
   },
 }));
@@ -160,6 +220,16 @@ let renderer: ReactTestRenderer | undefined;
 
 afterEach(async () => {
   startCalls.length = 0;
+  stopCalls.length = 0;
+  navigatedTo.length = 0;
+  dialedNumbers.length = 0;
+  mockAttempts = [];
+  stopResult = true;
+  nextStartId = undefined;
+  mockRecordingState.isRecording = false;
+  mockRecordingState.isStartingRecording = false;
+  mockRecordingState.isStopping = false;
+  mockRecordingState.meetingId = null;
   await act(() => renderer?.unmount());
   renderer = undefined;
 });
@@ -286,5 +356,97 @@ describe("Calls page selection and separation", () => {
 
     expect(textOf(root)).toContain("Reopen");
     expect(textOf(root)).not.toContain("Mark complete");
+  });
+
+  test("shows Recording now and supports one-click End & call handoff while recording", async () => {
+    mockRecordingState.isRecording = true;
+    mockRecordingState.meetingId = "meeting-active-1";
+    nextStartId = "meeting-next-2";
+    mockAttempts = [
+      {
+        meeting_id: "meeting-active-1",
+        title: "Call Alice Alpha — Alpha Valves",
+        created_at: "2026-11-30T16:05:00Z",
+        number: "+14805550101",
+        name: "Alice Alpha",
+        manual_outcome: null,
+        reviewed: false,
+        editable: true,
+        outcomes: [],
+      },
+    ];
+
+    await act(async () => {
+      renderer = create(<Calls />);
+    });
+
+    const root = renderer!.root;
+    const alphaRow = findButtonByText(root, "Alpha Valves");
+    expect(alphaRow).toBeDefined();
+
+    await act(async () => {
+      alphaRow!.props.onClick();
+    });
+
+    expect(textOf(root)).toContain("Recording now");
+    expect(textOf(root)).not.toContain("Awaiting transcript review");
+
+    const handoffButton = findButtonByText(root, "End & call Alice Alpha");
+    expect(handoffButton).toBeDefined();
+    expect(handoffButton!.props.disabled).toBe(false);
+
+    await act(async () => {
+      await handoffButton!.props.onClick();
+    });
+
+    expect(stopCalls).toEqual([[{ navigate: false }]]);
+    expect(startCalls).toHaveLength(1);
+    expect(startCalls[0]?.[0]).toBe("Call Alice Alpha — Alpha Valves");
+    expect(startCalls[0]?.[6]).toEqual({ afterStop: true });
+    expect(navigatedTo).toEqual(["/"]);
+    expect(dialedNumbers).toEqual(["+14805550101"]);
+  });
+
+  test("aborts back-to-back call start if stopRecording fails and disables while stopping", async () => {
+    mockRecordingState.isRecording = true;
+    mockRecordingState.meetingId = "meeting-active-1";
+    stopResult = false;
+
+    await act(async () => {
+      renderer = create(<Calls />);
+    });
+
+    const root = renderer!.root;
+    const alphaRow = findButtonByText(root, "Alpha Valves");
+    await act(async () => {
+      alphaRow!.props.onClick();
+    });
+
+    const handoffButton = findButtonByText(root, "End & call Alice Alpha");
+    await act(async () => {
+      await handoffButton!.props.onClick();
+    });
+
+    expect(stopCalls).toEqual([[{ navigate: false }]]);
+    expect(startCalls).toHaveLength(0);
+
+    await act(() => renderer?.unmount());
+    renderer = undefined;
+
+    mockRecordingState.isRecording = false;
+    mockRecordingState.isStopping = true;
+
+    await act(async () => {
+      renderer = create(<Calls />);
+    });
+
+    const stoppingRoot = renderer!.root;
+    const row = findButtonByText(stoppingRoot, "Alpha Valves");
+    await act(async () => {
+      row!.props.onClick();
+    });
+
+    const callButton = findButtonByText(stoppingRoot, "Call Alice Alpha");
+    expect(callButton!.props.disabled).toBe(true);
   });
 });

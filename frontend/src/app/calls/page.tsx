@@ -2,7 +2,7 @@
 
 import { CheckCircle2, ChevronDown, ChevronRight } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { Fragment, Suspense, useState } from "react";
+import { Fragment, Suspense, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { AgendaRow } from "@/components/AgendaRow";
@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { navigateWorkspace } from "@/components/WorkspaceLink";
 import { useCalendar } from "@/contexts/CalendarContext";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
+import { useRecordingStop } from "@/contexts/RecordingStopContext";
 import { useRecordingStart } from "@/hooks/useRecordingStart";
 import {
   callContacts,
@@ -128,7 +129,17 @@ function CallsContent({ initialTask }: { initialTask: string }) {
   const [selected, setSelected] = useState(initialTask);
   const [showCompleted, setShowCompleted] = useState(false);
   const [enabled, setEnabled] = useState(false);
-  const { isRecording, isStartingRecording, isStopping } = useRecordingState();
+  const [switching, setSwitching] = useState(false);
+  const switchingRef = useRef(false);
+
+  const {
+    isRecording,
+    isStartingRecording,
+    isStopping,
+    meetingId: recordingMeetingId,
+  } = useRecordingState();
+
+  const { stopRecording } = useRecordingStop();
 
   const { startRecording } = useRecordingStart(() =>
     toast.error("Activate recording in Settings.")
@@ -149,25 +160,53 @@ function CallsContent({ initialTask }: { initialTask: string }) {
     )
     .map((c) => mapCallItem(c, now));
 
-  const busy = isRecording || isStartingRecording || isStopping;
+  const busy = isStartingRecording || isStopping || switching;
 
   const item =
     openCalls.find((x) => x.key === selected) ??
     completedCalls.find((x) => x.key === selected);
 
   async function start(contact?: CallContact) {
-    if (!item) {
+    if (!item || busy || switchingRef.current) {
       return;
     }
 
-    const id = await startRecording(
-      callRecordingTitle(item, contact),
-      "phone",
-      null,
-      enabled,
-      item.key,
-      contact
-    );
+    let id: string | undefined;
+
+    if (isRecording) {
+      switchingRef.current = true;
+      setSwitching(true);
+
+      try {
+        const stopped = await stopRecording({ navigate: false });
+
+        if (!stopped) {
+          return;
+        }
+
+        id = await startRecording(
+          callRecordingTitle(item, contact),
+          "phone",
+          null,
+          enabled,
+          item.key,
+          contact,
+          { afterStop: true }
+        );
+      } finally {
+        switchingRef.current = false;
+        setSwitching(false);
+      }
+    } else {
+      id = await startRecording(
+        callRecordingTitle(item, contact),
+        "phone",
+        null,
+        enabled,
+        item.key,
+        contact
+      );
+    }
 
     if (id) {
       navigateWorkspace("/");
@@ -268,6 +307,8 @@ function CallsContent({ initialTask }: { initialTask: string }) {
             <CallAttempts
               taskKey={item.key}
               contacts={item.contacts}
+              activeRecordingMeetingId={isRecording ? recordingMeetingId : null}
+              isRecordingActive={isRecording}
               disabled={busy}
               onCall={(c) => void start(c)}
             />
@@ -294,7 +335,7 @@ function CallsContent({ initialTask }: { initialTask: string }) {
             <PublicationChoice enabled={enabled} onChange={setEnabled} />
             {!item.contacts.length && (
               <Button disabled={busy} onClick={() => void start()}>
-                Start recording
+                {isRecording ? "End & start recording" : "Start recording"}
               </Button>
             )}
           </div>

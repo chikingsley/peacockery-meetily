@@ -12,7 +12,8 @@ import {
 } from "@/components/ui/select";
 import {
   CALL_OUTCOME_LABELS,
-  formatCallOutcome,
+  callAttemptStatusLabel,
+  callContactButtonLabel,
   formatPhoenixDateTime,
 } from "@/lib/recording-context";
 import { errorMessage, voiceService } from "@/services/voiceService";
@@ -25,11 +26,15 @@ export function CallAttempts({
   contacts,
   disabled,
   onCall,
+  activeRecordingMeetingId = null,
+  isRecordingActive = false,
 }: {
   taskKey: string;
   contacts: CallContact[];
   disabled: boolean;
   onCall: (contact: CallContact) => void;
+  activeRecordingMeetingId?: string | null;
+  isRecordingActive?: boolean;
 }) {
   const [rows, setRows] = useState<Attempt[]>([]);
   const [error, setError] = useState("");
@@ -80,7 +85,10 @@ export function CallAttempts({
   }
 
   function attempt(row: Attempt) {
-    const outcome = row.manual_outcome ?? row.outcomes.at(-1)?.kind;
+    const { isLiveRecording, label } = callAttemptStatusLabel(
+      row,
+      activeRecordingMeetingId
+    );
 
     return (
       <div
@@ -88,13 +96,17 @@ export function CallAttempts({
         className="flex flex-wrap items-center gap-2 text-sm"
       >
         <time>{row.created_at && formatPhoenixDateTime(row.created_at)}</time>
-        <span>
-          {outcome
-            ? formatCallOutcome(outcome)
-            : row.reviewed
-              ? "Outcome unclear"
-              : "Awaiting transcript review"}
-        </span>
+        {isLiveRecording ? (
+          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+            <span
+              aria-hidden="true"
+              className="size-2 shrink-0 animate-pulse rounded-full bg-destructive"
+            />
+            {label}
+          </span>
+        ) : (
+          <span>{label}</span>
+        )}
         {row.editable &&
           (editing === row.meeting_id ? (
             <Select
@@ -148,7 +160,7 @@ export function CallAttempts({
               disabled={disabled}
               onClick={() => onCall(c)}
             >
-              Call {c.name}
+              {callContactButtonLabel(c.name, isRecordingActive)}
             </Button>
           </div>
           {rows.filter((r) => r.number === c.number).map(attempt)}

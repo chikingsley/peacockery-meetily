@@ -3,6 +3,7 @@
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
 
+import { ActiveRecordingBanner } from "@/components/ActiveRecordingBanner";
 import { PublicationProgress } from "@/components/Publication";
 import { Separator } from "@/components/ui/separator";
 import { SidebarInset, SidebarTrigger } from "@/components/ui/sidebar";
@@ -35,9 +36,13 @@ export default function MainContent({ children }: { children: ReactNode }) {
 
   const {
     isRecording,
+    isStartingRecording,
     isStopping,
     meetingId: recordingMeetingId,
   } = useRecordingState();
+
+  const showActiveBanner =
+    (isRecording || isStartingRecording || isStopping) && path !== "/";
 
   const recordingOnHome =
     path === "/" && isRecording && !isStopping && Boolean(recordingMeetingId);
@@ -69,6 +74,7 @@ export default function MainContent({ children }: { children: ReactNode }) {
           />
         )}
       </header>
+      {showActiveBanner && <ActiveRecordingBanner />}
       {!desktop && (
         <p className="border-b px-4 py-2 text-xs text-muted-foreground">
           Browser preview · Open Peacockery Meetily on your PC to record and

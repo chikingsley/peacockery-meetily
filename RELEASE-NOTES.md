@@ -1,3 +1,4 @@
-- Call recordings started from the Calls tab now use a clean, concise starting title (e.g. `Call Brad Standridge — GEMU` or `Call Asahi (office)`) instead of the full Trello checklist wording.
-- Post-call and post-meeting transcript review (`end:` revision) now automatically generates a concise ChatGPT-style title summarizing the call or meeting for auto-titled calls and untitled recordings, updating the sidebar and meeting header live via `meeting-title-updated`.
-- Manual renames, calendar event titles, and user-entered titles stay authoritative (`meetings.auto_title = 0`) and are never overwritten.
+- Added a persistent active-recording banner below the header on all non-Home routes (`/calls`, `/meeting-details`, `/settings`) showing live status, elapsed `MM:SS` duration, active recording title, and Return, Stop, and confirmed Discard actions.
+- Active call attempts on `/calls` now show a live pulsing `Recording now` status (preserving manual outcomes as `Recording now · <outcome>`) instead of `Awaiting transcript review`.
+- Enabled seamless one-click back-to-back calling (`End & call <Name>` / `End & start recording`) on `/calls`, cleanly stopping the current recording without intermediate navigation before starting and dialing the next call.
+- Hardened recording lifecycle reconciliation so backend polls recover stuck `RECORDING`/`STOPPING` UI states to `IDLE` and delayed `recording-stopped`/`recording-discarded` events for an older meeting never overwrite a newly starting or active call.

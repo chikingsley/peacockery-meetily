@@ -86,7 +86,11 @@ export function RecordingControls() {
               {isPaused ? <Play /> : <Pause />}
               {isPaused ? "Resume" : "Pause"}
             </Button>
-            <Button variant="default" disabled={busy} onClick={stopRecording}>
+            <Button
+              variant="default"
+              disabled={busy}
+              onClick={() => void stopRecording()}
+            >
               <Square className="size-3.5 fill-destructive text-destructive" />
               Stop recording
             </Button>

@@ -110,6 +110,31 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
     };
   }, [fetchMeetings]);
 
+  // Refresh the meeting list when a recording starts so the sidebar and active banner show its title immediately.
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    voiceService
+      .onRecordingStarted(() => {
+        void fetchMeetings();
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch((error) =>
+        console.error("Native event synchronization failed", error)
+      );
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [fetchMeetings]);
+
   // Apply automatic post-call / summary title updates live in the sidebar and active header.
   useEffect(() => {
     let cancelled = false;

@@ -11,62 +11,31 @@ import React, {
 } from "react";
 import { toast } from "sonner";
 
+import {
+  applyRecordingStoppedEvent,
+  DISCARDING_MESSAGE,
+  INITIAL_RECORDING_STATE,
+  reconcileRecordingStateFromBackend,
+  RecordingStatus,
+  STOPPING_MESSAGE,
+} from "@/lib/recording-state";
+import type { RecordingStateSnapshot } from "@/lib/recording-state";
 import { voiceService } from "@/services/voiceService";
-import type { LocalProgress } from "@/types/voice";
 
-function sameProgress(
-  a: LocalProgress | undefined,
-  b: LocalProgress | undefined
-): boolean {
-  if (a === b) {
-    return true;
-  }
-
-  if (!a || !b) {
-    return false;
-  }
-
-  return (
-    a.received === b.received &&
-    a.saved === b.saved &&
-    a.write_failed === b.write_failed &&
-    a.mic_gap_seconds === b.mic_gap_seconds &&
-    a.system_audio_idle === b.system_audio_idle
-  );
-}
+export {
+  applyRecordingStoppedEvent,
+  DISCARDING_MESSAGE,
+  reconcileRecordingStateFromBackend,
+  RecordingStatus,
+  STOPPING_MESSAGE,
+} from "@/lib/recording-state";
 
 /**
  * Single source of truth for the recording lifecycle, synced with the Rust core through
  * events (§9) plus a poll of `get_recording_state` while recording (durations).
  */
 
-export enum RecordingStatus {
-  IDLE = "idle",
-  STARTING = "starting",
-  RECORDING = "recording",
-  STOPPING = "stopping",
-  ERROR = "error",
-}
-
-interface RecordingState {
-  isRecording: boolean;
-  isPaused: boolean;
-  isActive: boolean;
-  recordingDuration: number | null;
-  /** Disk progress from the `get_recording_state` poll. */
-  progress?: LocalProgress;
-  activeDuration: number | null;
-  /** Meeting being recorded (from `recording-started` / `get_recording_state` sync). */
-  meetingId: string | null;
-  /** Resolved active OS microphone name while recording; null if unavailable or unknown. */
-  activeMicName: string | null;
-  /** True when capture has no working microphone and is waiting for one to reconnect. */
-  micUnavailable: boolean;
-  status: RecordingStatus;
-  statusMessage?: string;
-}
-
-interface RecordingStateContextType extends RecordingState {
+interface RecordingStateContextType extends RecordingStateSnapshot {
   setStatus: (status: RecordingStatus, message?: string) => void;
   setMeetingId: (meetingId: string | null) => void;
   isStopping: boolean;
@@ -91,29 +60,14 @@ export const useRecordingState = () => {
 
 const POLL_MS = 500;
 
-/** Shown from the stop request until `recording-stopped`. */
-export const STOPPING_MESSAGE = "Stopping recording…";
-
-/** Shown from the discard request until `recording-discarded`. */
-export const DISCARDING_MESSAGE = "Discarding recording…";
-
 export function RecordingStateProvider({
   children,
 }: {
   children: React.ReactNode;
 }) {
-  const [state, setState] = useState<RecordingState>({
-    activeDuration: null,
-    activeMicName: null,
-    isActive: false,
-    isPaused: false,
-    isRecording: false,
-    meetingId: null,
-    micUnavailable: false,
-    recordingDuration: null,
-    status: RecordingStatus.IDLE,
-    statusMessage: undefined,
-  });
+  const [state, setState] = useState<RecordingStateSnapshot>(
+    INITIAL_RECORDING_STATE
+  );
 
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // Bumped by every lifecycle event, so a poll answered after one cannot overwrite it.
@@ -143,60 +97,7 @@ export function RecordingStateProvider({
         return true;
       }
 
-      setState((prev) => {
-        let { status, statusMessage } = prev;
-
-        if (backend.is_stopping) {
-          status = RecordingStatus.STOPPING;
-          statusMessage = prev.statusMessage ?? STOPPING_MESSAGE;
-        } else if (backend.is_recording && status === RecordingStatus.IDLE) {
-          status = RecordingStatus.RECORDING;
-          statusMessage = undefined;
-        }
-
-        const nextMeetingId = backend.meeting_id ?? prev.meetingId;
-        const hasBackendMic = backend.active_mic_name !== undefined;
-
-        const nextActiveMicName = hasBackendMic
-          ? (backend.active_mic_name ?? null)
-          : prev.activeMicName;
-
-        const nextMicUnavailable =
-          backend.is_recording && hasBackendMic
-            ? backend.active_mic_name === null
-            : prev.micUnavailable;
-
-        if (
-          prev.activeDuration === backend.active_duration &&
-          prev.activeMicName === nextActiveMicName &&
-          prev.recordingDuration === backend.recording_duration &&
-          prev.isActive === backend.is_active &&
-          prev.isPaused === backend.is_paused &&
-          prev.isRecording === backend.is_recording &&
-          prev.meetingId === nextMeetingId &&
-          prev.micUnavailable === nextMicUnavailable &&
-          prev.status === status &&
-          prev.statusMessage === statusMessage &&
-          sameProgress(prev.progress, backend.local_progress)
-        ) {
-          return prev;
-        }
-
-        return {
-          ...prev,
-          progress: backend.local_progress,
-          activeDuration: backend.active_duration,
-          activeMicName: nextActiveMicName,
-          isActive: backend.is_active,
-          isPaused: backend.is_paused,
-          isRecording: backend.is_recording,
-          meetingId: nextMeetingId,
-          micUnavailable: nextMicUnavailable,
-          recordingDuration: backend.recording_duration,
-          status,
-          statusMessage,
-        };
-      });
+      setState((prev) => reconcileRecordingStateFromBackend(prev, backend));
 
       return backend.is_recording || backend.is_stopping;
     } catch (error) {
@@ -231,6 +132,12 @@ export function RecordingStateProvider({
   }, []);
 
   useEffect(() => {
+    if (!state.isRecording && state.status !== RecordingStatus.STOPPING) {
+      stopPolling();
+    }
+  }, [state.isRecording, state.status, stopPolling]);
+
+  useEffect(() => {
     let cancelled = false;
     const unsubscribers: (() => void)[] = [];
 
@@ -250,8 +157,12 @@ export function RecordingStateProvider({
               ? prev
               : {
                   ...prev,
+                  activeDuration: null,
                   activeMicName: null,
+                  meetingId: null,
                   micUnavailable: false,
+                  progress: undefined,
+                  recordingDuration: null,
                   status: RecordingStatus.STARTING,
                   statusMessage: "Starting recording...",
                 }
@@ -263,10 +174,13 @@ export function RecordingStateProvider({
           lifecycleEpochRef.current += 1;
           setState((prev) => ({
             ...prev,
+            activeDuration: null,
             isActive: true,
             isPaused: false,
             isRecording: true,
             meetingId: meeting_id,
+            progress: undefined,
+            recordingDuration: null,
             status: RecordingStatus.RECORDING,
             statusMessage: undefined,
           }));
@@ -288,23 +202,16 @@ export function RecordingStateProvider({
         })
       );
 
-      const resetIdle = () => {
-        lifecycleEpochRef.current += 1;
-        setState((prev) => ({
-          ...prev,
-          progress: undefined,
-          activeDuration: null,
-          activeMicName: null,
-          isActive: false,
-          isPaused: false,
-          isRecording: false,
-          meetingId: null,
-          micUnavailable: false,
-          recordingDuration: null,
-          status: RecordingStatus.IDLE,
-          statusMessage: undefined,
-        }));
-        stopPolling();
+      const resetIdle = (payload?: { meeting_id?: string }) => {
+        setState((prev) => {
+          const next = applyRecordingStoppedEvent(prev, payload);
+
+          if (next !== prev) {
+            lifecycleEpochRef.current += 1;
+          }
+
+          return next;
+        });
       };
 
       keep(await voiceService.onRecordingStopped(resetIdle));

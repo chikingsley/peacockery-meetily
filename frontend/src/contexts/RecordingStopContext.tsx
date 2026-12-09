@@ -28,8 +28,12 @@ import {
  * `recording-discarded`), clears live transcripts, refreshes the sidebar and returns to setup.
  */
 
+export interface StopRecordingOptions {
+  navigate?: boolean;
+}
+
 interface RecordingStopContextType {
-  stopRecording: () => Promise<void>;
+  stopRecording: (options?: StopRecordingOptions) => Promise<boolean>;
   discardRecording: () => Promise<void>;
 }
 
@@ -59,9 +63,10 @@ export function RecordingStopProvider({ children }: { children: ReactNode }) {
 
   const settledMeetingIdRef = useRef<string | null>(null);
   const stopInProgressRef = useRef(false);
+  const suppressNextStopNavigationRef = useRef(false);
 
   const openStoppedMeeting = useCallback(
-    async (meetingId: string, title?: string) => {
+    async (meetingId: string, title?: string, navigate = true) => {
       if (settledMeetingIdRef.current === meetingId) {
         return;
       }
@@ -70,6 +75,10 @@ export function RecordingStopProvider({ children }: { children: ReactNode }) {
       void refetchMeetings().catch((error) =>
         console.error("Meeting list refresh failed", error)
       );
+
+      if (!navigate || suppressNextStopNavigationRef.current) {
+        return;
+      }
 
       if (title) {
         setCurrentMeeting({ id: meetingId, title });
@@ -120,31 +129,45 @@ export function RecordingStopProvider({ children }: { children: ReactNode }) {
     [clearTranscripts, refetchMeetings, setCurrentMeeting]
   );
 
-  const stopRecording = useCallback(async () => {
-    if (stopInProgressRef.current) {
-      return;
-    }
+  const stopRecording = useCallback(
+    async (options?: StopRecordingOptions): Promise<boolean> => {
+      if (stopInProgressRef.current) {
+        return false;
+      }
 
-    stopInProgressRef.current = true;
-    setStatus(RecordingStatus.STOPPING, STOPPING_MESSAGE);
+      const shouldNavigate = options?.navigate !== false;
+      stopInProgressRef.current = true;
 
-    try {
-      // Resolves once capture ends and the audio journal is closed; the audio
-      // file is encoded afterwards (`recording-audio`). A failed save still resolves and is
-      // reported once through `recording-error`.
-      const result = await voiceService.stopRecording();
-      setStatus(RecordingStatus.IDLE);
-      await openStoppedMeeting(result.meeting_id);
-    } catch (error) {
-      // Only "No recording in progress": nothing is stopping, so the controls go back to idle.
-      setStatus(RecordingStatus.IDLE);
-      toast.error("Failed to stop recording", {
-        description: errorMessage(error),
-      });
-    } finally {
-      stopInProgressRef.current = false;
-    }
-  }, [openStoppedMeeting, setStatus]);
+      if (!shouldNavigate) {
+        suppressNextStopNavigationRef.current = true;
+      }
+
+      setStatus(RecordingStatus.STOPPING, STOPPING_MESSAGE);
+
+      try {
+        // Resolves once capture ends and the audio journal is closed; the audio
+        // file is encoded afterwards (`recording-audio`). A failed save still resolves and is
+        // reported once through `recording-error`.
+        const result = await voiceService.stopRecording();
+        setStatus(RecordingStatus.IDLE);
+        await openStoppedMeeting(result.meeting_id, undefined, shouldNavigate);
+
+        return true;
+      } catch (error) {
+        // Only "No recording in progress": nothing is stopping, so the controls go back to idle.
+        setStatus(RecordingStatus.IDLE);
+        toast.error("Failed to stop recording", {
+          description: errorMessage(error),
+        });
+
+        return false;
+      } finally {
+        suppressNextStopNavigationRef.current = false;
+        stopInProgressRef.current = false;
+      }
+    },
+    [openStoppedMeeting, setStatus]
+  );
 
   const discardRecording = useCallback(async () => {
     if (stopInProgressRef.current) {

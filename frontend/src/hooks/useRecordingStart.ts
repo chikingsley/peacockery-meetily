@@ -17,6 +17,10 @@ function generateMeetingTitle(now = new Date()): string {
   return `Meeting ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
 }
 
+export interface StartRecordingOptions {
+  afterStop?: boolean;
+}
+
 /**
  * Starts a recording after the user has chosen the capture mode on the recording screen.
  * Live transcription needs a Peacockery Voice key; without one `onVoiceNotConfigured` runs.
@@ -37,9 +41,13 @@ export function useRecordingStart(onVoiceNotConfigured: () => void) {
       calendarEvent: CalendarEvent | null,
       publishToCica: boolean,
       briefKey?: string,
-      contact?: CallContact
+      contact?: CallContact,
+      options: StartRecordingOptions = {}
     ) => {
-      if (isStartingRef.current || isRecording || isStopping) {
+      if (
+        isStartingRef.current ||
+        (!options.afterStop && (isRecording || isStopping))
+      ) {
         return;
       }
 

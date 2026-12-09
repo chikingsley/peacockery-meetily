@@ -4,6 +4,8 @@ import type { AudioDevice, CalendarEvent } from "@/types/voice";
 
 import { systemDevices } from "./audio-devices";
 import {
+  callAttemptStatusLabel,
+  callContactButtonLabel,
   callContacts,
   callRecordingTitle,
   calendarPhase,
@@ -185,6 +187,58 @@ test("call outcomes map to consistent human labels", () => {
   expect(formatCallOutcome("undetermined")).toBe("Outcome unclear");
   expect(formatCallOutcome("unknown")).toBe("Outcome unclear");
   expect(formatCallOutcome(null)).toBe("Outcome unclear");
+});
+
+test("callAttemptStatusLabel distinguishes live recording from awaiting review", () => {
+  const baseRow = {
+    meeting_id: "meeting-live",
+    manual_outcome: null,
+    reviewed: false,
+    outcomes: [],
+  };
+
+  expect(callAttemptStatusLabel(baseRow, "meeting-live")).toEqual({
+    isLiveRecording: true,
+    label: "Recording now",
+  });
+
+  expect(
+    callAttemptStatusLabel(
+      { ...baseRow, manual_outcome: "no_answer" },
+      "meeting-live"
+    )
+  ).toEqual({
+    isLiveRecording: true,
+    label: "Recording now · No answer",
+  });
+
+  expect(callAttemptStatusLabel(baseRow, "meeting-other")).toEqual({
+    isLiveRecording: false,
+    label: "Awaiting transcript review",
+  });
+
+  expect(callAttemptStatusLabel({ ...baseRow, reviewed: true }, null)).toEqual({
+    isLiveRecording: false,
+    label: "Outcome unclear",
+  });
+
+  expect(
+    callAttemptStatusLabel(
+      { ...baseRow, outcomes: [{ kind: "voicemail_left" }] },
+      null
+    )
+  ).toEqual({
+    isLiveRecording: false,
+    label: "Voicemail left",
+  });
+});
+
+test("callContactButtonLabel switches to End & call while a recording is active", () => {
+  expect(callContactButtonLabel("Alice Alpha")).toBe("Call Alice Alpha");
+  expect(callContactButtonLabel("Alice Alpha", false)).toBe("Call Alice Alpha");
+  expect(callContactButtonLabel("Alice Alpha", true)).toBe(
+    "End & call Alice Alpha"
+  );
 });
 
 test("Phoenix date and time helpers format in America/Phoenix without DST", () => {

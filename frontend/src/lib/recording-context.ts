@@ -25,6 +25,56 @@ export function formatCallOutcome(kind: string | null | undefined): string {
   );
 }
 
+export interface CallAttemptStatusRow {
+  meeting_id: string;
+  manual_outcome: string | null;
+  reviewed: boolean;
+  outcomes: { kind: string }[];
+}
+
+export interface CallAttemptStatus {
+  isLiveRecording: boolean;
+  label: string;
+}
+
+export function callAttemptStatusLabel(
+  row: CallAttemptStatusRow,
+  activeRecordingMeetingId?: string | null
+): CallAttemptStatus {
+  const outcome = row.manual_outcome ?? row.outcomes.at(-1)?.kind;
+
+  const isLiveRecording = Boolean(
+    activeRecordingMeetingId && row.meeting_id === activeRecordingMeetingId
+  );
+
+  if (isLiveRecording) {
+    return {
+      isLiveRecording: true,
+      label: outcome
+        ? `Recording now · ${formatCallOutcome(outcome)}`
+        : "Recording now",
+    };
+  }
+
+  return {
+    isLiveRecording: false,
+    label: outcome
+      ? formatCallOutcome(outcome)
+      : row.reviewed
+        ? "Outcome unclear"
+        : "Awaiting transcript review",
+  };
+}
+
+export function callContactButtonLabel(
+  contactName: string,
+  isRecordingActive = false
+): string {
+  return isRecordingActive
+    ? `End & call ${contactName}`
+    : `Call ${contactName}`;
+}
+
 export function formatAgendaTime(value: string) {
   return new Date(value).toLocaleTimeString("en-US", {
     timeZone: PHOENIX_TIME_ZONE,
