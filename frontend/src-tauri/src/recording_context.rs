@@ -48,6 +48,8 @@ pub struct CalendarEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalendarSnapshot {
+    #[serde(default)]
+    pub account: Option<String>,
     pub observed: String,
     pub events: Vec<CalendarEvent>,
     #[serde(default)]

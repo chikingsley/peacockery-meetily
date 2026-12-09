@@ -19,6 +19,7 @@ import type {
   AudioFileInfo,
   AudioLevels,
   ConnectionTestResult,
+  DiscardRecordingResult,
   FinalTranscriptStatus,
   FinalTranscriptStatusResult,
   ImportCompleteEvent,
@@ -37,6 +38,7 @@ import type {
   ProcessTranscriptResult,
   PublicationStatus,
   RecordingAudioEvent,
+  RecordingDiscardedEvent,
   RecordingErrorEvent,
   RecordingPreferences,
   RecordingStartedEvent,
@@ -120,6 +122,7 @@ export const voiceService = {
       "Recording start timed out after 120s"
     ),
   stopRecording: () => invoke<StopRecordingResult>("stop_recording"),
+  discardRecording: () => invoke<DiscardRecordingResult>("discard_recording"),
   pauseRecording: () => invoke<void>("pause_recording"),
   resumeRecording: () => invoke<void>("resume_recording"),
   getRecordingState: () => invoke<RecordingState>("get_recording_state"),
@@ -315,6 +318,8 @@ export const voiceService = {
     on("recording-stopping", cb),
   onRecordingStopped: (cb: (p: RecordingStoppedEvent) => void) =>
     on("recording-stopped", cb),
+  onRecordingDiscarded: (cb: (p: RecordingDiscardedEvent) => void) =>
+    on("recording-discarded", cb),
   onRecordingAudio: (cb: (p: RecordingAudioEvent) => void) =>
     on("recording-audio", cb),
   onRecordingError: (cb: (p: RecordingErrorEvent) => void) =>

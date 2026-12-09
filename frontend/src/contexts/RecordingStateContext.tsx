@@ -58,6 +58,10 @@ interface RecordingState {
   activeDuration: number | null;
   /** Meeting being recorded (from `recording-started` / `get_recording_state` sync). */
   meetingId: string | null;
+  /** Resolved active OS microphone name while recording; null if unavailable or unknown. */
+  activeMicName: string | null;
+  /** True when capture has no working microphone and is waiting for one to reconnect. */
+  micUnavailable: boolean;
   status: RecordingStatus;
   statusMessage?: string;
 }
@@ -90,6 +94,9 @@ const POLL_MS = 500;
 /** Shown from the stop request until `recording-stopped`. */
 export const STOPPING_MESSAGE = "Stopping recording…";
 
+/** Shown from the discard request until `recording-discarded`. */
+export const DISCARDING_MESSAGE = "Discarding recording…";
+
 export function RecordingStateProvider({
   children,
 }: {
@@ -97,10 +104,12 @@ export function RecordingStateProvider({
 }) {
   const [state, setState] = useState<RecordingState>({
     activeDuration: null,
+    activeMicName: null,
     isActive: false,
     isPaused: false,
     isRecording: false,
     meetingId: null,
+    micUnavailable: false,
     recordingDuration: null,
     status: RecordingStatus.IDLE,
     statusMessage: undefined,
@@ -139,21 +148,33 @@ export function RecordingStateProvider({
 
         if (backend.is_stopping) {
           status = RecordingStatus.STOPPING;
-          statusMessage = STOPPING_MESSAGE;
+          statusMessage = prev.statusMessage ?? STOPPING_MESSAGE;
         } else if (backend.is_recording && status === RecordingStatus.IDLE) {
           status = RecordingStatus.RECORDING;
           statusMessage = undefined;
         }
 
         const nextMeetingId = backend.meeting_id ?? prev.meetingId;
+        const hasBackendMic = backend.active_mic_name !== undefined;
+
+        const nextActiveMicName = hasBackendMic
+          ? (backend.active_mic_name ?? null)
+          : prev.activeMicName;
+
+        const nextMicUnavailable =
+          backend.is_recording && hasBackendMic
+            ? backend.active_mic_name === null
+            : prev.micUnavailable;
 
         if (
           prev.activeDuration === backend.active_duration &&
+          prev.activeMicName === nextActiveMicName &&
           prev.recordingDuration === backend.recording_duration &&
           prev.isActive === backend.is_active &&
           prev.isPaused === backend.is_paused &&
           prev.isRecording === backend.is_recording &&
           prev.meetingId === nextMeetingId &&
+          prev.micUnavailable === nextMicUnavailable &&
           prev.status === status &&
           prev.statusMessage === statusMessage &&
           sameProgress(prev.progress, backend.local_progress)
@@ -165,10 +186,12 @@ export function RecordingStateProvider({
           ...prev,
           progress: backend.local_progress,
           activeDuration: backend.active_duration,
+          activeMicName: nextActiveMicName,
           isActive: backend.is_active,
           isPaused: backend.is_paused,
           isRecording: backend.is_recording,
           meetingId: nextMeetingId,
+          micUnavailable: nextMicUnavailable,
           recordingDuration: backend.recording_duration,
           status,
           statusMessage,
@@ -227,6 +250,8 @@ export function RecordingStateProvider({
               ? prev
               : {
                   ...prev,
+                  activeMicName: null,
+                  micUnavailable: false,
                   status: RecordingStatus.STARTING,
                   statusMessage: "Starting recording...",
                 }
@@ -248,9 +273,9 @@ export function RecordingStateProvider({
           startPolling();
         })
       );
-      // Stop requested from the button, the tray or app quit: Rust is draining the live transcript.
+      // Stop or discard requested: Rust is tearing down capture and live sessions.
       keep(
-        await voiceService.onRecordingStopping(() => {
+        await voiceService.onRecordingStopping(({ discarding }) => {
           lifecycleEpochRef.current += 1;
           setState((prev) => ({
             ...prev,
@@ -258,28 +283,32 @@ export function RecordingStateProvider({
             isPaused: false,
             isRecording: false,
             status: RecordingStatus.STOPPING,
-            statusMessage: STOPPING_MESSAGE,
+            statusMessage: discarding ? DISCARDING_MESSAGE : STOPPING_MESSAGE,
           }));
         })
       );
-      keep(
-        await voiceService.onRecordingStopped(() => {
-          lifecycleEpochRef.current += 1;
-          setState((prev) => ({
-            ...prev,
-            progress: undefined,
-            activeDuration: null,
-            isActive: false,
-            isPaused: false,
-            isRecording: false,
-            meetingId: null,
-            recordingDuration: null,
-            status: RecordingStatus.IDLE,
-            statusMessage: undefined,
-          }));
-          stopPolling();
-        })
-      );
+
+      const resetIdle = () => {
+        lifecycleEpochRef.current += 1;
+        setState((prev) => ({
+          ...prev,
+          progress: undefined,
+          activeDuration: null,
+          activeMicName: null,
+          isActive: false,
+          isPaused: false,
+          isRecording: false,
+          meetingId: null,
+          micUnavailable: false,
+          recordingDuration: null,
+          status: RecordingStatus.IDLE,
+          statusMessage: undefined,
+        }));
+        stopPolling();
+      };
+
+      keep(await voiceService.onRecordingStopped(resetIdle));
+      keep(await voiceService.onRecordingDiscarded(resetIdle));
       keep(
         await voiceService.onRecordingPaused(() => {
           setState((prev) => ({ ...prev, isActive: false, isPaused: true }));
@@ -302,6 +331,11 @@ export function RecordingStateProvider({
       // Jabra / Bluetooth mic hot-swap feedback, shown on every page.
       keep(
         await voiceService.onMicDeviceSwitched(({ device_name }) => {
+          setState((prev) => ({
+            ...prev,
+            activeMicName: device_name,
+            micUnavailable: false,
+          }));
           toast.info(
             `Microphone switched to ${device_name} for this meeting.`,
             { duration: 6000 }
@@ -322,6 +356,11 @@ export function RecordingStateProvider({
       );
       keep(
         await voiceService.onMicUnavailable(() => {
+          setState((prev) => ({
+            ...prev,
+            activeMicName: null,
+            micUnavailable: true,
+          }));
           toast.warning(
             "No microphone connected. Recording computer audio only; your mic will reconnect automatically when available.",
             { duration: 8000 }
@@ -331,6 +370,11 @@ export function RecordingStateProvider({
       keep(
         await voiceService.onMicRecoveryExhausted(({ device_name }) => {
           if (isRecordingRef.current) {
+            setState((prev) => ({
+              ...prev,
+              activeMicName: null,
+              micUnavailable: true,
+            }));
             toast.warning(
               `Microphone '${device_name}' could not be recovered. Recording continues without a microphone.`,
               { duration: 10_000 }

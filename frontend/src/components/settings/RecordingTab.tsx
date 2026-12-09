@@ -6,11 +6,10 @@ import { toast } from "sonner";
 
 import { DeviceSelection } from "@/components/DeviceSelection";
 import { Button } from "@/components/ui/button";
-import { useConfig } from "@/contexts/ConfigContext";
 import type { SelectedDevices } from "@/contexts/ConfigContext";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
 import { useDesktopRuntime } from "@/hooks/useDesktopRuntime";
-import { selectionLabel } from "@/lib/audio-devices";
+import { useSwitchAudioDevices } from "@/hooks/useSwitchAudioDevices";
 import { voiceService, errorMessage } from "@/services/voiceService";
 import type { AudioDevice, RecordingPreferences } from "@/types/voice";
 
@@ -19,9 +18,8 @@ import { SettingsSection, ToggleRow } from "./SettingsParts";
 /** Settings → Recording: the default mic and call / system audio source, with a live level test. */
 export function RecordingTab() {
   const { preferences, setPreferences } = useRecordingPreferences();
-  const [saving, setSaving] = useState(false);
   const { isRecording, isStopping } = useRecordingState();
-  const { setSelectedDevices } = useConfig();
+  const { switchAudioDevices, switching } = useSwitchAudioDevices();
 
   const handleDeviceChange = async (
     devices: SelectedDevices,
@@ -31,44 +29,16 @@ export function RecordingTab() {
       return;
     }
 
-    const next: RecordingPreferences = {
+    setPreferences({
       ...preferences,
       preferred_mic_device: devices.micDevice,
       preferred_system_device: devices.systemDevice,
-    };
+    });
 
-    setPreferences(next);
-    // The start path reads the in-memory selection, so update it alongside the store.
-    setSelectedDevices(devices);
-    setSaving(true);
+    const saved = await switchAudioDevices(devices, available, preferences);
 
-    try {
-      await voiceService.setRecordingPreferences(next);
-
-      if (isRecording && !isStopping) {
-        await voiceService.switchRecordingDevices(
-          devices.micDevice,
-          devices.systemDevice
-        );
-        toast.success("Switched live recording devices", {
-          description: `Microphone: ${selectionLabel(devices.micDevice, available)} · System: ${selectionLabel(devices.systemDevice, available)}`,
-        });
-      } else {
-        toast.success("Devices saved", {
-          description: `Microphone: ${selectionLabel(devices.micDevice, available)} · System: ${selectionLabel(devices.systemDevice, available)}`,
-        });
-      }
-    } catch (error) {
-      toast.error(
-        isRecording && !isStopping
-          ? "Failed to switch live recording devices"
-          : "Failed to save devices",
-        {
-          description: errorMessage(error),
-        }
-      );
-    } finally {
-      setSaving(false);
+    if (saved) {
+      setPreferences(saved);
     }
   };
 
@@ -91,7 +61,7 @@ export function RecordingTab() {
               systemDevice: preferences.preferred_system_device,
             }}
             onDeviceChange={handleDeviceChange}
-            disabled={saving || isStopping}
+            disabled={switching || isStopping}
             disableTest={isRecording}
           />
         ) : (

@@ -537,6 +537,9 @@ pub async fn snapshot(app: &tauri::AppHandle) -> Result<Option<CalendarSnapshot>
     let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
     if let Ok(bytes) = std::fs::read(base.join("managed-agenda.json")) {
         if let Some(mut snapshot) = managed_snapshot(&bytes, &s.calendar, chrono::Utc::now()) {
+            if snapshot.account.is_none() {
+                snapshot.account = read_auth(app).ok().flatten().map(|a| a.account);
+            }
             apply_pending_call_changes(
                 &base.join("call-changes"),
                 &s.calendar,
@@ -612,6 +615,7 @@ pub async fn snapshot(app: &tauri::AppHandle) -> Result<Option<CalendarSnapshot>
             None => {
                 events.sort_by(|a, b| a.start.cmp(&b.start));
                 return Ok(Some(CalendarSnapshot {
+                    account: Some(auth.account),
                     calls: Vec::new(),
                     calls_stale: false,
                     observed: chrono::Utc::now().to_rfc3339(),

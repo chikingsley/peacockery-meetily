@@ -109,6 +109,7 @@ export function TranscriptPanel({
       currentSpeaker: renaming,
       existingSpeakers: speakersOf(transcripts),
       meLabel: voiceSettings?.me_label,
+      selfEmail: snapshot?.account,
       themLabel: voiceSettings?.them_label,
     });
   }, [
@@ -118,6 +119,7 @@ export function TranscriptPanel({
     review.brief_key,
     review.calendar_event,
     review.contact_name,
+    snapshot?.account,
     snapshot?.events,
     renaming,
     transcripts,

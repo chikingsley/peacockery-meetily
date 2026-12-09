@@ -62,7 +62,7 @@ export default function Home() {
           <div className="flex min-h-0 flex-1 overflow-hidden">
             <TranscriptPanel />
           </div>
-          <div className="flex shrink-0 justify-center border-t p-4">
+          <div className="shrink-0 border-t px-4 py-3">
             <RecordingControls />
           </div>
         </>

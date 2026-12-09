@@ -2,7 +2,7 @@
 //! of the current session in memory (`get_transcript_history`; the database has the rows).
 
 use anyhow::{anyhow, Result};
-use log::{error, info};
+use log::{error, info, warn};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -119,6 +119,17 @@ impl RecordingSaver {
         info!("Audio journal closed: {}", self.target.folder.display());
         Ok(())
     }
+
+    /// Wait until the pipeline closes the audio channel and drop the open journal handle
+    /// without syncing, so the meeting folder can be deleted cleanly (including on Windows).
+    pub async fn discard_journal(&mut self) {
+        if let Some(journal_writer) = self.journal_writer.take() {
+            match journal_writer.await {
+                Ok(journal) => drop(journal),
+                Err(e) => warn!("The audio journal writer failed during discard: {}", e),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -152,5 +163,22 @@ mod tests {
             saver.progress(),
             serde_json::json!({ "received": 2.5, "saved": 2.0, "write_failed": false })
         );
+    }
+
+    #[tokio::test]
+    async fn discard_journal_releases_handle_even_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Discarded_Meeting");
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let target = MeetingTarget {
+            meeting_id: "m-discard".into(),
+            meeting_name: "Discarded".into(),
+            folder: folder.clone(),
+        };
+        let mut saver = RecordingSaver::start(target, receiver).unwrap();
+        drop(sender);
+        saver.discard_journal().await;
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(!folder.exists());
     }
 }

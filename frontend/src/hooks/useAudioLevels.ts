@@ -77,6 +77,18 @@ function useSubscribedAudioLevels(
   }, [active, onInactive, onLevels]);
 }
 
+/**
+ * Subscribe to `audio-levels` while `active` and the document is visible without forcing React
+ * state updates (ideal for ref-driven LED meters and canvas visualizers).
+ */
+export function useAudioLevelsCallback(
+  active: boolean,
+  onLevels: (levels: AudioLevels) => void,
+  onInactive: () => void
+) {
+  useSubscribedAudioLevels(active, onLevels, onInactive);
+}
+
 /** Latest `audio-levels` payload while `active` and visible; zeros otherwise. */
 export function useAudioLevels(active: boolean): AudioLevels {
   const [levels, setLevels] = useState<AudioLevels>(SILENT);

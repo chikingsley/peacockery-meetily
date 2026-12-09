@@ -160,7 +160,7 @@ export default function RootLayout({
             </TranscriptProvider>
           </RecordingStateProvider>
         </ThemeProvider>
-        <Toaster position="bottom-center" richColors closeButton />
+        <Toaster position="bottom-right" richColors closeButton />
       </body>
     </html>
   );

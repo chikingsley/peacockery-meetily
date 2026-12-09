@@ -187,6 +187,26 @@ impl RecordingManager {
             stats,
         }
     }
+
+    /// Stop capture, close the open journal handle without saving, and abort live sessions
+    /// immediately so the meeting row and folder can be deleted cleanly.
+    pub async fn stop_and_discard(&mut self) {
+        self.state.clear_error_callback();
+        if let Some(live) = self.live.as_ref() {
+            live.detach_display();
+        }
+        self.device_monitor.stop_monitoring().await;
+        self.state.stop_recording();
+        if let Err(e) = self.stream_manager.stop_streams() {
+            error!("Error stopping audio streams during discard: {}", e);
+        }
+        let _ = self.pipeline_manager.wait_for_drain().await;
+        self.recording_saver.discard_journal().await;
+        if let Some(live) = self.live.take() {
+            live.abort().await;
+        }
+        self.state.cleanup();
+    }
     pub fn recording_progress(&self) -> serde_json::Value {
         let mut progress = self.recording_saver.progress();
         progress["system_audio_idle"] = self.state.system_audio_idle().into();

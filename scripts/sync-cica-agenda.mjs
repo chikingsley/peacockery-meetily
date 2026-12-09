@@ -114,7 +114,13 @@ if (!process.argv[2] || !cached || Date.now() - cached.observed > 300000) {
 }
 const packet = {
   calendar: calendar.outlook_calendar_id,
-  snapshot: { observed: source.observed, events, calls: calls ?? [], calls_stale: callsStale },
+  snapshot: {
+    account: calendar.owner,
+    observed: source.observed,
+    events,
+    calls: calls ?? [],
+    calls_stale: callsStale,
+  },
 };
 // Run on the authenticated SSH user's PC. A disabled or different calendar gets no file.
 if (process.argv[2] === "--list") {

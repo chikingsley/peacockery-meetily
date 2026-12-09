@@ -215,6 +215,10 @@ impl RecordingState {
         *lock(&self.error_callback) = Some(Box::new(callback));
     }
 
+    pub fn clear_error_callback(&self) {
+        *lock(&self.error_callback) = None;
+    }
+
     /// Count an error, stop capture when errors pile up, and notify the callback.
     pub fn report_error(&self, error: AudioError) {
         let count = self.error_count.fetch_add(1, Ordering::SeqCst) + 1;

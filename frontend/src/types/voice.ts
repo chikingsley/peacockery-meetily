@@ -87,6 +87,11 @@ export interface StopRecordingResult {
   folder_path: string;
 }
 
+export interface DiscardRecordingResult {
+  meeting_id: string;
+  brief_key: string | null;
+}
+
 /** Seconds of audio received from capture and written to the journal. */
 export interface LocalProgress {
   mic_gap_seconds?: number;
@@ -103,6 +108,8 @@ export interface RecordingState {
   /** True from the stop request until `recording-stopped`. */
   is_stopping: boolean;
   meeting_id: string | null;
+  /** Currently active OS microphone device name while recording; null when unavailable. */
+  active_mic_name?: string | null;
   recording_duration: number | null;
   /** Present while a recording is running; absent once its stop has begun. */
   local_progress?: LocalProgress;
@@ -258,12 +265,18 @@ export interface RecordingStartedEvent {
 
 export interface RecordingStoppingEvent {
   meeting_id: string;
+  discarding?: boolean;
 }
 
 export interface RecordingStoppedEvent {
   meeting_id: string;
   folder_path: string;
   meeting_name: string;
+}
+
+export interface RecordingDiscardedEvent {
+  meeting_id: string;
+  brief_key: string | null;
 }
 
 /** `recording-audio`: the background encode of a stopped recording finished. */
@@ -402,6 +415,7 @@ export interface CallTask {
 }
 
 export interface CalendarSnapshot {
+  account?: string | null;
   calls?: CallTask[];
   calls_stale?: boolean;
   observed: string;

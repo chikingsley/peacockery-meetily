@@ -170,4 +170,68 @@ describe("buildSpeakerSuggestions", () => {
     expect(groups.people).toEqual([{ isMe: true, name: "Chi" }]);
     expect(groups.transcript).toEqual([{ name: "speaker 1" }]);
   });
+
+  test("deduplicates the user's formal calendar name against meLabel via selfEmail or email token", () => {
+    const event = makeEvent({
+      invitees: [
+        {
+          email: "chi.ejimofor.00018@cicahuntek.us",
+          name: "Chibuzor Ejimofor (Cicahuntek)",
+        },
+        { email: "chip.jones@vendor.com", name: "Chip Jones" },
+        { email: "howard@cicahuntek.us", name: "Howard Hsu (Cicahuntek)" },
+      ],
+    });
+
+    // Works via connected Outlook account email even for arbitrary nicknames.
+    const withSelfEmail = buildSpeakerSuggestions({
+      calendarEvents: [event],
+      currentSpeaker: "Local speaker 1",
+      meLabel: "Chi",
+      selfEmail: "chi.ejimofor.00018@cicahuntek.us",
+    });
+
+    expect(withSelfEmail.people).toEqual([
+      { isMe: true, name: "Chi" },
+      { name: "Chip Jones" },
+      { name: "Howard Hsu" },
+    ]);
+
+    // Also works without selfEmail via nickname prefix + exact email local-part token,
+    // without falsely dropping "Chip Jones".
+    const withoutSelfEmail = buildSpeakerSuggestions({
+      calendarEvents: [event],
+      currentSpeaker: "Local speaker 1",
+      meLabel: "Chi",
+    });
+
+    expect(withoutSelfEmail.people).toEqual([
+      { isMe: true, name: "Chi" },
+      { name: "Chip Jones" },
+      { name: "Howard Hsu" },
+    ]);
+  });
+
+  test("keeps calendar full name when meLabel is still the generic Me", () => {
+    const groups = buildSpeakerSuggestions({
+      calendarEvents: [
+        makeEvent({
+          invitees: [
+            {
+              email: "chi.ejimofor.00018@cicahuntek.us",
+              name: "Chibuzor Ejimofor (Cicahuntek)",
+            },
+          ],
+        }),
+      ],
+      currentSpeaker: "Speaker 1",
+      meLabel: "Me",
+      selfEmail: "chi.ejimofor.00018@cicahuntek.us",
+    });
+
+    expect(groups.people).toEqual([
+      { isMe: true, name: "Me" },
+      { name: "Chibuzor Ejimofor" },
+    ]);
+  });
 });

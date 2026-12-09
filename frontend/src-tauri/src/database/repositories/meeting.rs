@@ -343,6 +343,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_cascades_to_active_recording_tables() {
+        let pool = test_pool().await;
+        seed(&pool, "m-discard", meeting_status::RECORDING).await;
+        sqlx::query(
+            "INSERT INTO transcripts (id, meeting_id, source, transcript) VALUES ('t1', 'm-discard', 'live', 'hello')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO meeting_publications (meeting_id) VALUES ('m-discard')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO meeting_reviews (meeting_id, brief_key) VALUES ('m-discard', 'event:e1')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO call_destinations (meeting_id, task_key, name, number) VALUES ('m-discard', 'task:t1', 'Alice', '555-1234')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO speaker_names (meeting_id, source, label, name, evidence) VALUES ('m-discard', 'live', 'Speaker 1', 'Alice', 'Hi')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(MeetingsRepository::delete(&pool, "m-discard")
+            .await
+            .unwrap());
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM transcripts)
+                  + (SELECT COUNT(*) FROM meeting_publications)
+                  + (SELECT COUNT(*) FROM meeting_reviews)
+                  + (SELECT COUNT(*) FROM call_destinations)
+                  + (SELECT COUNT(*) FROM speaker_names)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
     async fn final_state_round_trips() {
         let pool = test_pool().await;
         seed(&pool, "m1", meeting_status::STOPPED).await;

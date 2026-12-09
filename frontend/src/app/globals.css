@@ -217,3 +217,38 @@
   line-height: inherit;
   margin-block: 0;
 }
+
+.audio-led {
+  border-radius: 1.5px;
+  background-color: color-mix(
+    in oklch,
+    var(--color-foreground) 12%,
+    transparent
+  );
+  transition:
+    background-color 180ms ease-out,
+    opacity 180ms ease-out;
+}
+.audio-led[data-led="lit"] {
+  transition-duration: 35ms;
+}
+.audio-led[data-zone="ok"][data-led="lit"],
+.audio-led[data-zone="ok"][data-led="peak"] {
+  background-color: var(--color-success);
+}
+.audio-led[data-zone="warm"][data-led="lit"],
+.audio-led[data-zone="warm"][data-led="peak"] {
+  background-color: var(--color-warning);
+}
+.audio-led[data-zone="hot"][data-led="lit"],
+.audio-led[data-zone="hot"][data-led="peak"] {
+  background-color: var(--color-destructive);
+}
+.audio-led[data-led="peak"] {
+  opacity: 0.58;
+}
+@media (prefers-reduced-motion: reduce) {
+  .audio-led {
+    transition: none;
+  }
+}

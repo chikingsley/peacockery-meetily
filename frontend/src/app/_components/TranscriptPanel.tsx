@@ -11,7 +11,10 @@ import { useRecordingState } from "@/contexts/RecordingStateContext";
 import { useTranscripts } from "@/contexts/TranscriptContext";
 import { useAudioDeviceCheck } from "@/hooks/useAudioDeviceCheck";
 import { useSystemSilenceSeconds } from "@/hooks/useAudioLevels";
+import { useSwitchAudioDevices } from "@/hooks/useSwitchAudioDevices";
+import { CHROME_APP_SELECTION } from "@/lib/audio-devices";
 import { byChannel } from "@/lib/live-transcript";
+import { voiceService } from "@/services/voiceService";
 
 import { LiveQuickSettings } from "./LiveQuickSettings";
 import { LiveTranscriptView } from "./LiveTranscriptView";
@@ -19,25 +22,53 @@ import { LiveTranscriptView } from "./LiveTranscriptView";
 /** Isolated alert so 10 Hz audio-level ticks never re-render TranscriptPanel or LiveTranscriptView. */
 function SystemSilenceAlert({ active }: { active: boolean }) {
   const silentSeconds = useSystemSilenceSeconds(active);
+  const { selectedDevices } = useConfig();
+  const { switchAudioDevices, switching } = useSwitchAudioDevices();
 
   if (silentSeconds <= 0) {
     return null;
   }
 
+  const onChrome = selectedDevices.systemDevice === CHROME_APP_SELECTION;
+
+  const switchToChrome = async () => {
+    const devices = await voiceService.getAudioDevices().catch(() => []);
+    await switchAudioDevices(
+      { ...selectedDevices, systemDevice: CHROME_APP_SELECTION },
+      devices
+    );
+  };
+
   return (
     <div
       role="alert"
-      className="mx-auto mt-3 flex max-w-[750px] items-start gap-2 rounded-md border border-warning/30 bg-warning/10 p-2.5 text-sm text-warning"
+      className="mx-auto mt-3 flex max-w-[750px] flex-wrap items-center justify-between gap-2 rounded-md border border-warning/30 bg-warning/10 p-2.5 text-sm text-warning"
     >
-      <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
-      <span>
-        No call/system audio detected for {silentSeconds} s. Check the system
-        audio source in{" "}
-        <Link href="/settings?tab=recording" className="font-medium underline">
-          Settings
-        </Link>
-        ; for Google Voice choose &quot;Google Chrome app audio&quot;.
-      </span>
+      <div className="flex min-w-0 items-start gap-2">
+        <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
+        <span>
+          No call/system audio detected for {silentSeconds} s. Switch the source
+          in the audio strip below or{" "}
+          <Link
+            href="/settings?tab=recording"
+            className="font-medium underline"
+          >
+            Settings
+          </Link>
+          .
+        </span>
+      </div>
+      {!onChrome && (
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          disabled={switching}
+          onClick={() => void switchToChrome()}
+        >
+          Switch to Chrome audio
+        </Button>
+      )}
     </div>
   );
 }

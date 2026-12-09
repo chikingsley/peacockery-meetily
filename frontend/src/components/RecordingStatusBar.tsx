@@ -65,7 +65,7 @@ export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({
         className={`h-2 w-2 rounded-full ${warning ? "bg-warning" : "animate-pulse bg-destructive"}`}
       />
       <span
-        className={`text-sm ${warning ? "text-warning" : "text-foreground"}`}
+        className={`text-sm tabular-nums ${warning ? "text-warning" : "text-foreground"}`}
       >
         {health} · {formatDuration(displaySeconds)}
         {progress && (

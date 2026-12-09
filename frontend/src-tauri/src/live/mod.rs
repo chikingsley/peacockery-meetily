@@ -412,6 +412,24 @@ impl LiveManager {
             .take();
     }
 
+    /// Abandon live sessions and unsaved rows immediately (used when discarding a recording).
+    /// Detaches display first so no further UI events are emitted, aborts session tasks and
+    /// the DB writer, and awaits their cancellation before the meeting row is deleted.
+    pub async fn abort(mut self) {
+        self.detach_display();
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+        self.shared
+            .db
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
+            let _ = writer.await;
+        }
+    }
+
     /// Wait for every session to finish (the taps must be closed first), at most
     /// `STOP_TIMEOUT` in total, then for the last rows to be written.
     pub async fn finish(mut self) -> LiveSummary {
@@ -546,6 +564,58 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn abort_detaches_display_and_stops_sessions_immediately() {
+        use crate::database::manager::DatabaseManager;
+        use crate::database::repositories::meeting::{MeetingsRepository, NewMeeting};
+        use peacockery_voice::ClientConfig;
+
+        struct Display(AtomicU64);
+        impl LiveSink for Display {
+            fn line(&self, _: &LiveLine) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn interim(&self, _: &LiveInterim) {}
+            fn status(&self, _: &LiveStatus) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DatabaseManager::open(&dir.path().join("meetings.sqlite"))
+            .await
+            .unwrap();
+        MeetingsRepository::create(
+            db.pool(),
+            &NewMeeting {
+                id: "discarded",
+                title: "discarded",
+                folder_path: "discarded",
+                status: "recording",
+            },
+        )
+        .await
+        .unwrap();
+        let display = Arc::new(Display(AtomicU64::new(0)));
+        let config =
+            LiveConfig::from_settings("discarded", &VoiceSettings::default(), LiveMode::Mixed);
+        let client = VoiceClient::new(ClientConfig::new("http://127.0.0.1:1", "test")).unwrap();
+        let (live, _taps) = LiveManager::start(
+            config,
+            client,
+            display.clone(),
+            LiveLineStore::default(),
+            Some(db.pool().clone()),
+            &[Channel::Mixed],
+        );
+        let shared = live.shared.clone();
+        live.abort().await;
+        let count_after_abort = display.0.load(Ordering::SeqCst);
+        shared.final_line(Channel::Mixed, None, "ignored".into(), 0., 1.);
+        assert_eq!(display.0.load(Ordering::SeqCst), count_after_abort);
+        assert!(MeetingsRepository::delete(db.pool(), "discarded")
+            .await
+            .unwrap());
     }
 
     #[test]

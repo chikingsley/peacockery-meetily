@@ -108,6 +108,7 @@ pub fn run() {
             audio::recording_commands::get_audio_devices,
             audio::recording_commands::start_recording_with_devices_and_meeting,
             audio::recording_commands::stop_recording,
+            audio::recording_commands::discard_recording,
             audio::recording_commands::pause_recording,
             audio::recording_commands::resume_recording,
             audio::recording_commands::get_recording_state,

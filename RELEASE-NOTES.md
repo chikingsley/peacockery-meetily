@@ -1,4 +1,4 @@
-- Fixed missing icon-to-title spacing in the Activate Meetily, Import Audio, and Reprocess Audio dialogs.
-- Logged Windows Credential Manager key-read failures in `peacockery-meetily.log` instead of failing silently.
-- Removed the local 15-second summary text cooldown in favor of the Voice API Superwhisper gate.
-- Isolated 10 Hz audio-level renders, gated hidden emissions, and tuned SQLite for smoother UI responsiveness.
+- Added a Discard recording button with confirmation dialog so accidental or unwanted recordings can be deleted immediately without saving, encoding, or publishing.
+- Replaced the bottom native audio meters with a unified dual-channel Mic & System Audio LED strip (12-segment peak-hold meters at 0 Hz React renders) and an upward live device switcher popover with 1-click Switch to Chrome recovery.
+- Deduplicated the user's own Outlook calendar entry (e.g. Chibuzor Ejimofor vs Chi) in speaker rename quick-pick suggestions.
+- Fixed dark-mode contrast on destructive buttons, stabilized the live recording timer with tabular numerals, and moved toast notifications to bottom-right so they stay clear of the recording controls.

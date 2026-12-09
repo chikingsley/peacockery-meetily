@@ -1,6 +1,10 @@
 import { ALL_SYSTEM_DEVICE, CHROME_APP_DEVICE } from "@/types/voice";
 import type { AudioDevice } from "@/types/voice";
 
+/** Pseudo device selection values (`<name> (output)`). */
+export const ALL_SYSTEM_SELECTION = `${ALL_SYSTEM_DEVICE} (output)`;
+export const CHROME_APP_SELECTION = `${CHROME_APP_DEVICE} (output)`;
+
 /** Selection value sent to Rust: the device name plus its direction, e.g. "Headset (Jabra) (input)". */
 export function deviceValue(device: AudioDevice): string {
   return `${device.name} (${device.device_type.toLowerCase()})`;
@@ -25,6 +29,52 @@ export function selectionLabel(
   return device
     ? deviceLabel(device)
     : value.replace(/ \((input|output)\)$/, "");
+}
+
+const WINDOWS_ENDPOINT_PREFIX =
+  /^(?:Headset Microphone|Headset Earphone|Microphone Array|Microphone|Headphones|Headset|Speakers|Line In|Line Out|Digital Output|Output)\s*\((.+)\)$/i;
+
+/** Compact a verbose Windows WASAPI endpoint name for fixed-width footer tiles. */
+export function shortHardwareName(raw: string): string {
+  const stripped = raw.trim().replace(/ \((input|output)\)$/, "");
+  const wrapped = stripped.match(WINDOWS_ENDPOINT_PREFIX);
+
+  const core = (wrapped?.[1] ?? stripped)
+    .replaceAll(/\((?:R|TM|C)\)|[®™]/gi, "")
+    .replaceAll(/\s+/g, " ")
+    .trim();
+
+  return core || stripped;
+}
+
+/** Compact label for the live bottom audio strip (full name stays in tooltip and popover). */
+export function compactDeviceLabel(
+  value: string | null,
+  devices: AudioDevice[],
+  kind: "mic" | "system",
+  activeMicName?: string | null
+): string {
+  if (kind === "system") {
+    if (!value || value === ALL_SYSTEM_SELECTION) {
+      return "All audio";
+    }
+
+    if (value === CHROME_APP_SELECTION) {
+      return "Chrome audio";
+    }
+
+    return shortHardwareName(selectionLabel(value, devices));
+  }
+
+  if (activeMicName?.trim()) {
+    return shortHardwareName(activeMicName);
+  }
+
+  if (!value) {
+    return "Default mic";
+  }
+
+  return shortHardwareName(selectionLabel(value, devices));
 }
 
 /** The device Start records from: the selection while it is connected, else null (the

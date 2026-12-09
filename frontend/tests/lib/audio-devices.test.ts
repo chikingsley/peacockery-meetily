@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  ALL_SYSTEM_SELECTION,
+  CHROME_APP_SELECTION,
+  compactDeviceLabel,
   connectedSelection,
   deviceLabel,
   deviceValue,
   inputDevices,
   selectionLabel,
+  shortHardwareName,
   systemDevices,
 } from "../../src/lib/audio-devices";
 import type { AudioDevice } from "../../src/types/voice";
@@ -59,5 +63,30 @@ describe("audio devices", () => {
     );
     // A device that is no longer listed keeps its stored name.
     expect(selectionLabel("Old USB Mic (input)", devices)).toBe("Old USB Mic");
+  });
+
+  test("shortens Windows WASAPI hardware names and formats compact strip labels", () => {
+    expect(
+      shortHardwareName("Headset Microphone (Jabra Evolve2 65 Link 380)")
+    ).toBe("Jabra Evolve2 65 Link 380");
+    expect(shortHardwareName("Speakers (Realtek(R) Audio)")).toBe(
+      "Realtek Audio"
+    );
+    expect(compactDeviceLabel(null, devices, "system")).toBe("All audio");
+    expect(compactDeviceLabel(ALL_SYSTEM_SELECTION, devices, "system")).toBe(
+      "All audio"
+    );
+    expect(compactDeviceLabel(CHROME_APP_SELECTION, devices, "system")).toBe(
+      "Chrome audio"
+    );
+    expect(
+      compactDeviceLabel(
+        null,
+        devices,
+        "mic",
+        "Headset Microphone (Jabra Evolve2 65)"
+      )
+    ).toBe("Jabra Evolve2 65");
+    expect(compactDeviceLabel(null, devices, "mic")).toBe("Default mic");
   });
 });

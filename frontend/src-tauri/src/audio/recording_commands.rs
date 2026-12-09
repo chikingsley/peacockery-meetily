@@ -98,6 +98,12 @@ pub struct RecordingStopped {
     pub folder_path: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordingDiscarded {
+    pub meeting_id: String,
+    pub brief_key: Option<String>,
+}
+
 // ============================================================================
 // DEVICE RESOLUTION
 // ============================================================================
@@ -495,6 +501,32 @@ fn remove_folder(folder: &Path) {
     }
 }
 
+/// Remove a discarded meeting folder, retrying briefly in case Windows Defender or an
+/// indexer still holds a freshly closed journal handle.
+fn remove_folder_with_retry(folder: &Path) {
+    if !folder.exists() {
+        return;
+    }
+    for attempt in 1..=3 {
+        match std::fs::remove_dir_all(folder) {
+            Ok(()) => return,
+            Err(e) if attempt < 3 => {
+                warn!(
+                    "Failed to remove discarded folder {} (retrying): {}",
+                    folder.display(),
+                    e
+                );
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(e) => warn!(
+                "Failed to remove discarded folder {}: {}",
+                folder.display(),
+                e
+            ),
+        }
+    }
+}
+
 /// Close local capture and persist the stop before releasing the recorder. The registered
 /// save covers live-session shutdown, automatic work registration and encoding, including
 /// when quit or an update follows Stop immediately.
@@ -602,6 +634,55 @@ pub async fn stop_recording(app: AppHandle) -> Result<RecordingStopped, String> 
     })
 }
 
+/// Stop the active recording without saving it: tears down capture and live sessions,
+/// deletes the meeting row (cascading transcripts, publications, reviews and call attempt)
+/// and removes its folder on disk. No audio encode, final transcript or upload is queued.
+#[tauri::command]
+pub async fn discard_recording(app: AppHandle) -> Result<RecordingDiscarded, String> {
+    let _lifecycle = LIFECYCLE_LOCK.lock().await;
+    let Some(mut manager) = lock_manager().take() else {
+        return Err("No recording in progress".to_string());
+    };
+    let stopping = StoppingGuard::new();
+    let target = manager.target().clone();
+    let brief_key = RecordingContext::load(&target.folder).and_then(|c| c.brief_key);
+    info!("Discarding recording for meeting {}", target.meeting_id);
+    let _ = app.emit(
+        "recording-stopping",
+        serde_json::json!({
+            "meeting_id": target.meeting_id,
+            "discarding": true,
+        }),
+    );
+    crate::tray::set_tray_state(&app, crate::tray::RecordingState::Stopping);
+
+    manager.stop_and_discard().await;
+    drop(manager);
+    IS_RECORDING.store(false, Ordering::SeqCst);
+
+    let pool = app.state::<AppState>().db_manager.pool().clone();
+    if let Err(e) = MeetingsRepository::delete(&pool, &target.meeting_id).await {
+        error!(
+            "Failed to delete discarded meeting {}: {}",
+            target.meeting_id, e
+        );
+    }
+
+    let folder = target.folder.clone();
+    let _ = tokio::task::spawn_blocking(move || remove_folder_with_retry(&folder)).await;
+
+    drop(stopping);
+    crate::meeting_focus::changed(&app);
+    let discarded = RecordingDiscarded {
+        meeting_id: target.meeting_id,
+        brief_key,
+    };
+    let _ = app.emit("recording-discarded", &discarded);
+    crate::tray::update_tray_menu(&app);
+    info!("Discarded recording {}", discarded.meeting_id);
+    Ok(discarded)
+}
+
 /// The stop tail is running (capture ended, live transcript and audio journal being finished).
 pub fn is_recording_stopping() -> bool {
     IS_RECORDING_STOPPING.load(Ordering::SeqCst)
@@ -662,6 +743,7 @@ pub async fn get_recording_state() -> serde_json::Value {
             "is_paused": manager.is_paused(),
             "is_active": manager.is_active(),
             "meeting_id": manager.target().meeting_id,
+            "active_mic_name": manager.active_mic_name(),
             "recording_duration": manager.get_recording_duration(),
             "active_duration": manager.get_active_recording_duration(),
             "total_pause_duration": manager.get_total_pause_duration(),
@@ -675,6 +757,7 @@ pub async fn get_recording_state() -> serde_json::Value {
             "is_paused": false,
             "is_active": false,
             "meeting_id": null,
+            "active_mic_name": null,
             "recording_duration": null,
             "active_duration": null,
             "total_pause_duration": 0.0,

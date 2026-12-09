@@ -12,22 +12,25 @@ import { toast } from "sonner";
 
 import { navigateWorkspace } from "@/components/WorkspaceLink";
 import { useMeetings } from "@/contexts/MeetingContext";
+import { useTranscripts } from "@/contexts/TranscriptContext";
 import { voiceService, errorMessage } from "@/services/voiceService";
 
 import {
   useRecordingState,
   RecordingStatus,
+  DISCARDING_MESSAGE,
   STOPPING_MESSAGE,
 } from "./RecordingStateContext";
 
 /**
- * The one owner of "recording stopped": the Stop button calls `stopRecording()`, and stops from
- * the tray or a shortcut arrive as `recording-stopped`. Either way the stopped meeting opens
- * once in /meeting-details, where its final transcript status shows as background processing progresses.
+ * The one owner of "recording ended": Stop calls `stopRecording()` (or tray/shortcut emits
+ * `recording-stopped`) and opens the meeting once; Discard calls `discardRecording()` (or
+ * `recording-discarded`), clears live transcripts, refreshes the sidebar and returns to setup.
  */
 
 interface RecordingStopContextType {
   stopRecording: () => Promise<void>;
+  discardRecording: () => Promise<void>;
 }
 
 const RecordingStopContext = createContext<RecordingStopContextType | null>(
@@ -48,19 +51,22 @@ export function useRecordingStop() {
 
 export function RecordingStopProvider({ children }: { children: ReactNode }) {
   const { setStatus } = useRecordingState();
+  const { clearTranscripts } = useTranscripts();
 
-  const { refetchMeetings, setCurrentMeeting } = useMeetings();
+  const { currentMeeting, refetchMeetings, setCurrentMeeting } = useMeetings();
+  const currentMeetingIdRef = useRef<string | null>(null);
+  currentMeetingIdRef.current = currentMeeting?.id ?? null;
 
-  const openedMeetingIdRef = useRef<string | null>(null);
+  const settledMeetingIdRef = useRef<string | null>(null);
   const stopInProgressRef = useRef(false);
 
   const openStoppedMeeting = useCallback(
     async (meetingId: string, title?: string) => {
-      if (openedMeetingIdRef.current === meetingId) {
+      if (settledMeetingIdRef.current === meetingId) {
         return;
       }
 
-      openedMeetingIdRef.current = meetingId;
+      settledMeetingIdRef.current = meetingId;
       void refetchMeetings().catch((error) =>
         console.error("Meeting list refresh failed", error)
       );
@@ -83,6 +89,35 @@ export function RecordingStopProvider({ children }: { children: ReactNode }) {
       navigateWorkspace(`/meeting-details?id=${encodeURIComponent(meetingId)}`);
     },
     [refetchMeetings, setCurrentMeeting]
+  );
+
+  const finishDiscardedMeeting = useCallback(
+    (meetingId: string, briefKey: string | null) => {
+      if (settledMeetingIdRef.current === meetingId) {
+        return;
+      }
+
+      settledMeetingIdRef.current = meetingId;
+      clearTranscripts();
+      void refetchMeetings().catch((error) =>
+        console.error("Meeting list refresh failed", error)
+      );
+
+      if (currentMeetingIdRef.current === meetingId) {
+        setCurrentMeeting(null);
+      }
+
+      toast.success("Recording discarded");
+
+      if (briefKey?.startsWith("task:")) {
+        navigateWorkspace(`/calls?task=${encodeURIComponent(briefKey)}`);
+
+        return;
+      }
+
+      navigateWorkspace("/");
+    },
+    [clearTranscripts, refetchMeetings, setCurrentMeeting]
   );
 
   const stopRecording = useCallback(async () => {
@@ -111,41 +146,70 @@ export function RecordingStopProvider({ children }: { children: ReactNode }) {
     }
   }, [openStoppedMeeting, setStatus]);
 
+  const discardRecording = useCallback(async () => {
+    if (stopInProgressRef.current) {
+      return;
+    }
+
+    stopInProgressRef.current = true;
+    setStatus(RecordingStatus.STOPPING, DISCARDING_MESSAGE);
+
+    try {
+      const result = await voiceService.discardRecording();
+      setStatus(RecordingStatus.IDLE);
+      finishDiscardedMeeting(result.meeting_id, result.brief_key);
+    } catch (error) {
+      setStatus(RecordingStatus.IDLE);
+      toast.error("Failed to discard recording", {
+        description: errorMessage(error),
+      });
+    } finally {
+      stopInProgressRef.current = false;
+    }
+  }, [finishDiscardedMeeting, setStatus]);
+
   useEffect(() => {
     let cancelled = false;
-    let unlisten: (() => void) | undefined;
-    voiceService
-      .onRecordingStopped(({ meeting_id, meeting_name }) => {
-        void openStoppedMeeting(meeting_id, meeting_name);
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch((error) =>
-        console.error("Native event synchronization failed", error)
-      );
+    const unlisteners: (() => void)[] = [];
 
-    const resetOnStart = voiceService.onRecordingStarted(() => {
-      openedMeetingIdRef.current = null;
-    });
+    const keep = (fn: () => void) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisteners.push(fn);
+      }
+    };
+
+    (async () => {
+      keep(
+        await voiceService.onRecordingStopped(
+          ({ meeting_id, meeting_name }) => {
+            void openStoppedMeeting(meeting_id, meeting_name);
+          }
+        )
+      );
+      keep(
+        await voiceService.onRecordingDiscarded(({ meeting_id, brief_key }) => {
+          finishDiscardedMeeting(meeting_id, brief_key);
+        })
+      );
+      keep(
+        await voiceService.onRecordingStarted(() => {
+          settledMeetingIdRef.current = null;
+        })
+      );
+    })().catch((error) =>
+      console.error("Native event synchronization failed", error)
+    );
 
     return () => {
       cancelled = true;
-      unlisten?.();
-      resetOnStart
-        .then((fn) => fn())
-        .catch((error) =>
-          console.error("Native event synchronization failed", error)
-        );
+      unlisteners.forEach((fn) => fn());
     };
-  }, [openStoppedMeeting]);
+  }, [finishDiscardedMeeting, openStoppedMeeting]);
 
   return (
-    <RecordingStopContext.Provider value={{ stopRecording }}>
+    <RecordingStopContext.Provider value={{ discardRecording, stopRecording }}>
       {children}
     </RecordingStopContext.Provider>
   );

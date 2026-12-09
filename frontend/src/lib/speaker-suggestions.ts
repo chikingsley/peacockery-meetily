@@ -1,4 +1,4 @@
-import type { CalendarEvent } from "@/types/voice";
+import type { CalendarEvent, CalendarPerson } from "@/types/voice";
 
 export interface SpeakerSuggestion {
   name: string;
@@ -16,6 +16,8 @@ export interface SpeakerSuggestionInput {
   currentSpeaker: string | null;
   meLabel?: string | null;
   themLabel?: string | null;
+  /** Connected Outlook account email, used to avoid duplicating the user's own calendar entry. */
+  selfEmail?: string | null;
   calendarEvents?: CalendarEvent[];
   contactName?: string | null;
   existingSpeakers?: string[];
@@ -153,6 +155,82 @@ export function calendarEventsForMeeting(params: {
   });
 }
 
+function emailLocalTokens(email: string): string[] {
+  const atIndex = email.indexOf("@");
+
+  const local = (atIndex === -1 ? email : email.slice(0, atIndex))
+    .trim()
+    .toLowerCase();
+
+  return local ? local.split(/[._+-]+/).filter(Boolean) : [];
+}
+
+/**
+ * True when a calendar participant represents the same person as a custom `meLabel`
+ * (e.g. `meLabel = "Chi"` and Outlook entry `"Chibuzor Ejimofor"` / `chi.ejimofor...@...`),
+ * so the rename picker does not offer the user twice under two different names.
+ */
+function isCalendarSelfDuplicate(
+  person: CalendarPerson,
+  cleanedName: string,
+  meLabel: string | null | undefined,
+  selfEmail: string | null | undefined,
+  firstWordCounts: Map<string, number>
+): boolean {
+  const meNorm = meLabel?.trim().toLowerCase() ?? "";
+
+  if (!meNorm || meNorm === "me") {
+    return false;
+  }
+
+  const personEmail = person.email.trim().toLowerCase();
+  const normalizedSelfEmail = selfEmail?.trim().toLowerCase() ?? "";
+
+  if (
+    normalizedSelfEmail &&
+    personEmail &&
+    personEmail === normalizedSelfEmail
+  ) {
+    return true;
+  }
+
+  if (meNorm.length < 2) {
+    return false;
+  }
+
+  const firstWord =
+    cleanedName
+      .toLowerCase()
+      .split(/\s+/)
+      .find((part) => part.length > 0) ?? "";
+
+  const meFirst = meNorm.split(/\s+/)[0] ?? "";
+
+  if (!firstWord) {
+    return false;
+  }
+
+  // Exact first-name match (e.g. "Chi" vs "Chi Ejimofor") when unambiguous in this meeting.
+  if (firstWord === meFirst && (firstWordCounts.get(firstWord) ?? 0) === 1) {
+    return true;
+  }
+
+  // Nickname/prefix match confirmed by an exact email local-part token
+  // (e.g. "Chi" + "Chibuzor Ejimofor" + "chi.ejimofor.00018@cicahuntek.us").
+  const prefixMatch =
+    firstWord.startsWith(meFirst) || meFirst.startsWith(firstWord);
+
+  if (prefixMatch && personEmail) {
+    const tokens = emailLocalTokens(personEmail);
+
+    if (tokens.includes(meFirst)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function addParticipantSuggestions(
   input: SpeakerSuggestionInput,
   tryAdd: (raw: string | null | undefined) => string | null
@@ -175,6 +253,10 @@ function addParticipantSuggestions(
     }
   }
 
+  const rawParticipants: { person: CalendarPerson; cleaned: string }[] = [];
+  const firstWordCounts = new Map<string, number>();
+  const countedIdentities = new Set<string>();
+
   for (const event of input.calendarEvents ?? []) {
     const candidates = event.organizer
       ? [event.organizer, ...event.invitees]
@@ -182,11 +264,47 @@ function addParticipantSuggestions(
 
     for (const person of candidates) {
       const cleaned = cleanParticipantName(person.name);
-      const added = tryAdd(cleaned);
 
-      if (added) {
-        people.push({ name: added });
+      if (!cleaned) {
+        continue;
       }
+
+      rawParticipants.push({ cleaned, person });
+
+      const identityKey =
+        person.email.trim().toLowerCase() || cleaned.toLowerCase();
+
+      if (!countedIdentities.has(identityKey)) {
+        countedIdentities.add(identityKey);
+        const firstWord = cleaned.toLowerCase().split(/\s+/)[0] ?? "";
+
+        if (firstWord) {
+          firstWordCounts.set(
+            firstWord,
+            (firstWordCounts.get(firstWord) ?? 0) + 1
+          );
+        }
+      }
+    }
+  }
+
+  for (const { person, cleaned } of rawParticipants) {
+    if (
+      isCalendarSelfDuplicate(
+        person,
+        cleaned,
+        input.meLabel,
+        input.selfEmail,
+        firstWordCounts
+      )
+    ) {
+      continue;
+    }
+
+    const added = tryAdd(cleaned);
+
+    if (added) {
+      people.push({ name: added });
     }
   }
 
