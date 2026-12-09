@@ -14,6 +14,7 @@ use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
+use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
 
 /// Output budget for one summary.
@@ -120,14 +121,30 @@ impl SummaryService {
                 {
                     Ok(true) => {
                         if let Some(title) = title {
-                            if let Err(e) = MeetingsRepository::update_generated_title(
+                            match MeetingsRepository::update_generated_title(
                                 &pool,
                                 &job.meeting_id,
                                 &title,
                             )
                             .await
                             {
-                                log::error!("Failed to rename meeting {}: {}", job.meeting_id, e);
+                                Ok(true) => {
+                                    let _ = app.emit(
+                                        "meeting-title-updated",
+                                        serde_json::json!({
+                                            "meeting_id": job.meeting_id,
+                                            "title": title,
+                                        }),
+                                    );
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    log::error!(
+                                        "Failed to rename meeting {}: {}",
+                                        job.meeting_id,
+                                        e
+                                    );
+                                }
                             }
                         }
                         log::info!("Summary saved for {} in {:.1}s", job.meeting_id, duration);

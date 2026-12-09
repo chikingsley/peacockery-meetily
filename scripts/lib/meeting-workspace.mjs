@@ -228,11 +228,15 @@ function editRecording(action, id, expected, patch) {
     if ("title" in patch) {
       if (typeof patch.title !== "string" || !patch.title.trim())
         throw Error("Title required");
-      db.prepare("UPDATE meetings SET title=?,updated_at=? WHERE id=?").run(
-        patch.title.trim(),
-        now,
-        id
-      );
+      const hasAutoTitle = db
+        .prepare("PRAGMA table_info(meetings)")
+        .all()
+        .some((col) => col.name === "auto_title");
+      db.prepare(
+        hasAutoTitle
+          ? "UPDATE meetings SET title=?,updated_at=?,auto_title=0 WHERE id=?"
+          : "UPDATE meetings SET title=?,updated_at=? WHERE id=?"
+      ).run(patch.title.trim(), now, id);
     }
     if ("markdown" in patch) {
       if (

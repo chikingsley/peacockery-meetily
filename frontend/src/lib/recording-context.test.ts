@@ -5,6 +5,7 @@ import type { AudioDevice, CalendarEvent } from "@/types/voice";
 import { systemDevices } from "./audio-devices";
 import {
   callContacts,
+  callRecordingTitle,
   calendarPhase,
   calendarTimeLeft,
   formatAgendaDay,
@@ -102,6 +103,79 @@ test("an ordered call keeps alternate people and numbers on the same task", () =
     { name: "Jake Zemer", number: "+12025550101" },
     { name: "office", number: "+12025550102" },
   ]);
+});
+
+test("callRecordingTitle produces clean short starting titles for call tasks", () => {
+  expect(
+    callRecordingTitle(
+      {
+        company: "GEMU | Intro",
+        title:
+          "Call Brad Standridge at 678-429-9399 about budgetary pricing for our GEMU CleanStar C60/C67 and 677 valve BOM.",
+      },
+      { name: "Brad Standridge" }
+    )
+  ).toBe("Call Brad Standridge — GEMU");
+
+  expect(
+    callRecordingTitle(
+      {
+        company: "Asahi | Intro",
+        title: "Call Steve Cardwell ... then the office at 800-343-3618.",
+      },
+      { name: "office" }
+    )
+  ).toBe("Call Asahi (office)");
+
+  expect(
+    callRecordingTitle(
+      {
+        company: "Dircks Logistics | Intro",
+        title: "Call Dircks Logistics at 602-267-9401 for pallet positions.",
+      },
+      { name: "Dircks Logistics" }
+    )
+  ).toBe("Call Dircks Logistics");
+
+  expect(
+    callRecordingTitle(
+      {
+        company: "Quicksilver Express Courier | Intro",
+        title: "Call Quicksilver Phoenix dispatch at 602-272-7200.",
+      },
+      { name: "Quicksilver Phoenix dispatch" }
+    )
+  ).toBe("Call Quicksilver Phoenix dispatch");
+
+  expect(
+    callRecordingTitle(
+      {
+        company: "Supplier outreach | November 30 follow-up batch",
+        title: "Call Luis Ledezma at Crescent Electric.",
+      },
+      { name: "Luis Ledezma" }
+    )
+  ).toBe("Call Luis Ledezma");
+
+  expect(
+    callRecordingTitle(
+      {
+        company: "GEMU | Intro",
+        title: "Call Brad Standridge at 678-429-9399.",
+      },
+      undefined
+    )
+  ).toBe("Call GEMU");
+
+  expect(
+    callRecordingTitle(
+      {
+        company: "",
+        title: "Call Andrew at Piedmont Plastics for product line card.",
+      },
+      { name: "Andrew at Piedmont Plastics" }
+    )
+  ).toBe("Call Andrew at Piedmont Plastics");
 });
 
 test("call outcomes map to consistent human labels", () => {

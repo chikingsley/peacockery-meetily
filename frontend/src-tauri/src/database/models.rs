@@ -36,6 +36,9 @@ pub struct Meeting {
     pub final_updated_at: Option<String>,
     /// Every live channel transcribed all its audio on `live_model`; `None` = unknown.
     pub live_complete: Option<bool>,
+    /// Whether post-call review may replace an auto-generated starting title.
+    #[serde(skip_serializing, default)]
+    pub auto_title: bool,
 }
 
 /// One row of `transcripts`.

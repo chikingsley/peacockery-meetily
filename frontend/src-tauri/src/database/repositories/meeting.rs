@@ -20,14 +20,21 @@ pub struct FinalState<'a> {
     pub error: Option<&'a str>,
 }
 
+pub fn is_placeholder_title(title: &str) -> bool {
+    title
+        .strip_prefix("Meeting ")
+        .is_some_and(|date| chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M").is_ok())
+}
+
 pub struct MeetingsRepository;
 
 impl MeetingsRepository {
     pub async fn create(pool: &SqlitePool, meeting: &NewMeeting<'_>) -> Result<(), sqlx::Error> {
         let now = now_rfc3339();
+        let auto_title = i64::from(is_placeholder_title(meeting.title));
         sqlx::query(
-            "INSERT INTO meetings (id, title, created_at, updated_at, folder_path, status)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO meetings (id, title, created_at, updated_at, folder_path, status, auto_title)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(meeting.id)
         .bind(meeting.title)
@@ -35,9 +42,23 @@ impl MeetingsRepository {
         .bind(&now)
         .bind(meeting.folder_path)
         .bind(meeting.status)
+        .bind(auto_title)
         .execute(pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn set_auto_title(
+        pool: &SqlitePool,
+        meeting_id: &str,
+        auto_title: bool,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query("UPDATE meetings SET auto_title = ? WHERE id = ?")
+            .bind(i64::from(auto_title))
+            .bind(meeting_id)
+            .execute(pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// All meetings, newest first.
@@ -100,20 +121,18 @@ impl MeetingsRepository {
         let Some(meeting) = Self::get(pool, meeting_id).await? else {
             return Ok(false);
         };
-        let placeholder = meeting.title.strip_prefix("Meeting ").is_some_and(|date| {
-            chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M").is_ok()
-        });
-        if !placeholder {
+        if !is_placeholder_title(&meeting.title) {
             return Ok(false);
         }
-        let result =
-            sqlx::query("UPDATE meetings SET title = ?, updated_at = ? WHERE id = ? AND title = ?")
-                .bind(title)
-                .bind(now_rfc3339())
-                .bind(meeting_id)
-                .bind(&meeting.title)
-                .execute(pool)
-                .await?;
+        let result = sqlx::query(
+            "UPDATE meetings SET title = ?, updated_at = ?, auto_title = 0 WHERE id = ? AND title = ?",
+        )
+        .bind(title)
+        .bind(now_rfc3339())
+        .bind(meeting_id)
+        .bind(&meeting.title)
+        .execute(pool)
+        .await?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -122,12 +141,14 @@ impl MeetingsRepository {
         meeting_id: &str,
         title: &str,
     ) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query("UPDATE meetings SET title = ?, updated_at = ? WHERE id = ?")
-            .bind(title)
-            .bind(now_rfc3339())
-            .bind(meeting_id)
-            .execute(pool)
-            .await?;
+        let result = sqlx::query(
+            "UPDATE meetings SET title = ?, updated_at = ?, auto_title = 0 WHERE id = ?",
+        )
+        .bind(title)
+        .bind(now_rfc3339())
+        .bind(meeting_id)
+        .execute(pool)
+        .await?;
         Ok(result.rows_affected() == 1)
     }
 

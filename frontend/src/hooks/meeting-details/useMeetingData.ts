@@ -38,6 +38,10 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
     setAiSummary(summaryData);
   }, [summaryData]); // Only trigger when parent prop changes, not when aiSummary changes
 
+  useEffect(() => {
+    setMeetingTitle(meeting.title);
+  }, [meeting.title]);
+
   const handleSaveSummary = useCallback(
     async (summary: MeetingSummary) => {
       if (!hasVisibleSummaryContent(summary)) {

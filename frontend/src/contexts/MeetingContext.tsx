@@ -110,6 +110,36 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
     };
   }, [fetchMeetings]);
 
+  // Apply automatic post-call / summary title updates live in the sidebar and active header.
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    voiceService
+      .onMeetingTitleUpdated(({ meeting_id, title }) => {
+        setMeetings((prev) =>
+          prev.map((m) => (m.id === meeting_id ? { ...m, title } : m))
+        );
+        setCurrentMeeting((prev) =>
+          prev?.id === meeting_id ? { ...prev, title } : prev
+        );
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch((error) =>
+        console.error("Native event synchronization failed", error)
+      );
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   useEffect(() => {
     if (pathname === "/") {
       setCurrentMeeting(null);

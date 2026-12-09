@@ -245,6 +245,7 @@ describe("Calls page selection and separation", () => {
     await act(async () => {
       dialButton!.props.onClick();
     });
+    expect(startCalls[0]?.[0]).toBe("Call Alice Alpha — Alpha Valves");
     expect(startCalls[0]?.[3]).toBe(false);
 
     await act(async () => {

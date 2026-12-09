@@ -30,6 +30,7 @@ import type {
   LiveTranscriptionStatus,
   MeetingListItem,
   MeetingMetadata,
+  MeetingTitleUpdatedEvent,
   MeetingTranscriptsPage,
   MicDeviceSwitchedEvent,
   MicRecoveryExhaustedEvent,
@@ -387,6 +388,8 @@ export const voiceService = {
   onImportError: (cb: (p: ImportErrorEvent) => void) => on("import-error", cb),
   onVoiceSettingsUpdated: (cb: (p: VoiceSettings) => void) =>
     on("voice-settings-updated", cb),
+  onMeetingTitleUpdated: (cb: (p: MeetingTitleUpdatedEvent) => void) =>
+    on("meeting-title-updated", cb),
 };
 
 /** Error text from a rejected invoke (Rust returns plain strings). */

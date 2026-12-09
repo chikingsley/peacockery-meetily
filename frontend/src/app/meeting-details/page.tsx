@@ -178,6 +178,36 @@ function MeetingDetailsContent({ meetingId }: { meetingId: string | null }) {
     };
   }, [meetingId, reloadMetadata]);
 
+  useEffect(() => {
+    if (!meetingId) {
+      return;
+    }
+
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    voiceService
+      .onMeetingTitleUpdated(({ meeting_id }) => {
+        if (meeting_id === meetingId) {
+          void reloadMetadata();
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch((error_) =>
+        console.error("Native event synchronization failed", error_)
+      );
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [meetingId, reloadMetadata]);
+
   const fetchSummary = useCallback(
     async (id: string, isCancelled: () => boolean = () => false) => {
       try {

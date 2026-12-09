@@ -351,6 +351,9 @@ async fn start_recording(
             remove_folder(&folder);
             return Err(format!("Could not save call destination: {e}"));
         }
+        if let Err(e) = MeetingsRepository::set_auto_title(&pool, &meeting_id, true).await {
+            log::warn!("Could not enable auto_title for {}: {}", meeting_id, e);
+        }
     }
     if publish_to_cica {
         if let Err(error) = crate::publication::enqueue(&pool, &meeting_id).await {

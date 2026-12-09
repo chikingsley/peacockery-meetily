@@ -18,6 +18,7 @@ import { useRecordingStart } from "@/hooks/useRecordingStart";
 import {
   callContacts,
   callPurpose,
+  callRecordingTitle,
   formatAgendaDay,
   formatAgendaTime,
   orderedCalls,
@@ -160,7 +161,7 @@ function CallsContent({ initialTask }: { initialTask: string }) {
     }
 
     const id = await startRecording(
-      item.title,
+      callRecordingTitle(item, contact),
       "phone",
       null,
       enabled,

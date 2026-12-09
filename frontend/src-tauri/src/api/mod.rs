@@ -270,6 +270,7 @@ mod tests {
             final_error: None,
             final_updated_at: None,
             live_complete: Some(true),
+            auto_title: false,
         };
         let value = serde_json::to_value(MeetingMetadata {
             recording_context: None,

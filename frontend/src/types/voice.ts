@@ -286,6 +286,12 @@ export interface RecordingAudioEvent {
   message: string | null;
 }
 
+/** `meeting-title-updated`: post-call review or summary automatically refined a meeting's title. */
+export interface MeetingTitleUpdatedEvent {
+  meeting_id: string;
+  title: string;
+}
+
 /** `transcript-update`: one finalized live line. Also the shape of `get_transcript_history` rows. */
 export interface TranscriptUpdate {
   meeting_id: string;

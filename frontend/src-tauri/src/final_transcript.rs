@@ -899,6 +899,7 @@ mod tests {
             final_error: None,
             final_updated_at: None,
             live_complete: None,
+            auto_title: false,
         }
     }
 

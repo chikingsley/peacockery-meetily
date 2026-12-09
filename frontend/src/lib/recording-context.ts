@@ -1,4 +1,9 @@
-import type { CallTask, CalendarEvent, RecordingMode } from "@/types/voice";
+import type {
+  CallContact,
+  CallTask,
+  CalendarEvent,
+  RecordingMode,
+} from "@/types/voice";
 
 export const PHOENIX_TIME_ZONE = "America/Phoenix";
 
@@ -243,4 +248,96 @@ export function callPurpose(task: CallTask) {
   ).replace(/:\s*[+\d][\d ()-]{6,}$/, "");
 
   return reason.charAt(0).toUpperCase() + reason.slice(1);
+}
+
+const GENERIC_CALL_BUCKETS = new Set(["supplier outreach"]);
+
+const GENERIC_DESK_ROLE =
+  /^(?:the\s+)?(office|dispatch|front desk|reception|main line)$/i;
+
+function normalizedTitleKey(value: string): string {
+  return value
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function firstSignificantWord(value: string): string {
+  const first = normalizedTitleKey(value).split(" ")[0] ?? "";
+
+  return first.length >= 4 ? first : "";
+}
+
+function trimTitleToLength(value: string, maxLength: number): string {
+  const cleaned = value.replaceAll(/\s+/g, " ").trim();
+
+  if (cleaned.length <= maxLength) {
+    return cleaned;
+  }
+
+  const hard = cleaned.slice(0, maxLength);
+  const boundary = hard.lastIndexOf(" ");
+
+  const cut =
+    boundary >= Math.floor(maxLength / 2) ? hard.slice(0, boundary) : hard;
+
+  return cut.replace(/[.,;:\-—\s]+$/, "").trim() || hard.trim();
+}
+
+/**
+ * Clean, concise starting title when launching a recording from a Trello call task
+ * (e.g. `Call Brad Standridge — GEMU`) instead of the full checklist wording.
+ */
+export function callRecordingTitle(
+  task: Pick<CallTask, "company" | "title">,
+  contact?: Pick<CallContact, "name">
+): string {
+  const rawCompany = task.company.split(" | ")[0]?.trim() ?? "";
+  const rawContact = contact?.name?.trim() ?? "";
+  const contactName = /^primary contact$/i.test(rawContact) ? "" : rawContact;
+
+  const company =
+    contactName && GENERIC_CALL_BUCKETS.has(rawCompany.toLowerCase())
+      ? ""
+      : rawCompany;
+
+  const deskMatch = contactName.match(GENERIC_DESK_ROLE);
+
+  if (deskMatch && company) {
+    return trimTitleToLength(
+      `Call ${company} (${deskMatch[1].toLowerCase()})`,
+      80
+    );
+  }
+
+  if (contactName && company) {
+    const contactKey = normalizedTitleKey(contactName);
+    const companyKey = normalizedTitleKey(company);
+    const firstCompanyWord = firstSignificantWord(company);
+
+    const sameOrg =
+      (companyKey && contactKey.includes(companyKey)) ||
+      (firstCompanyWord &&
+        firstCompanyWord === firstSignificantWord(contactName));
+
+    if (sameOrg) {
+      return trimTitleToLength(`Call ${contactName}`, 80);
+    }
+
+    if (contactKey && companyKey.includes(contactKey)) {
+      return trimTitleToLength(`Call ${company}`, 80);
+    }
+
+    return trimTitleToLength(`Call ${contactName} — ${company}`, 80);
+  }
+
+  if (contactName) {
+    return trimTitleToLength(`Call ${contactName}`, 80);
+  }
+
+  if (company) {
+    return trimTitleToLength(`Call ${company}`, 80);
+  }
+
+  return trimTitleToLength(task.title, 60) || "Phone call";
 }

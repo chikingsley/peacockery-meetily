@@ -138,7 +138,8 @@ meetings(id TEXT PK, title TEXT NOT NULL, created_at TEXT, updated_at TEXT, fold
          status TEXT NOT NULL DEFAULT 'recording',      -- recording | stopped | interrupted | imported
          duration_seconds REAL, live_model TEXT, live_mode TEXT, realtime_session_ids TEXT,  -- JSON array
          final_status TEXT, final_model TEXT, final_job_id TEXT, final_error TEXT, final_updated_at TEXT,
-         live_complete INTEGER)                         -- 1/0 set at stop; NULL = unknown (§6)
+         live_complete INTEGER,                         -- 1/0 set at stop; NULL = unknown (§6)
+         auto_title INTEGER NOT NULL DEFAULT 0)         -- 1 = placeholder/call title eligible for post-call review rename; 0 = authoritative
 transcripts(id TEXT PK, meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
             source TEXT NOT NULL,                       -- live | final
             speaker TEXT, transcript TEXT NOT NULL, timestamp TEXT,
@@ -215,6 +216,7 @@ Summaries:
 - `mic-device-switched`, `mic-unavailable`, `mic-swap-failed`, `mic-recovery-exhausted`, `recording-error {message}`
 - `import-progress`, `import-complete {meeting_id}`, `import-error`
 - `voice-settings-updated` – the saved `VoiceSettings`
+- `meeting-title-updated {meeting_id, title}` – post-call review (`end:` revision on `auto_title = 1` meetings) or summary generation automatically updated a meeting's title; sidebar and open meeting header update in place. Manual renames (`api_save_meeting_title`) clear `auto_title` so user and calendar titles stay authoritative.
 - Summaries emit no events: the meeting page polls `api_get_summary` every 5 s.
 
 ## Automatic publication
@@ -241,7 +243,7 @@ Ultracite's core, React, Next.js, anti-slop, and shadcn presets run through Oxli
 
 ### Task call attempts
 
-A task has one Trello checklist item and can have several dial destinations. The CRM supplies the primary number. An alternate can be written as “, call Jake Zemer at 480-989-3538” or “, then the office at 480-967-0080”. Each recording start accepts an optional contact with a name and number. For a task origin, the recorder writes one SQLite `call_destinations` row keyed by meeting ID, including attempts started without a number. A failed start rolls the attempt back with the meeting. The existing recording context preserves the task key for stop navigation from the button, tray or shortcut.
+A task has one Trello checklist item and can have several dial destinations. The CRM supplies the primary number. An alternate can be written as “, call Jake Zemer at 480-989-3538” or “, then the office at 480-967-0080”. Starting a call from `/calls` derives a concise initial recording title (`callRecordingTitle`, e.g. `Call Brad Standridge — GEMU`) instead of passing the full Trello checklist wording, marks `meetings.auto_title = 1`, and lets the post-call `end:` review refine it into a short topic/outcome title once the transcript finishes (unless the user manually renames it). Each recording start accepts an optional contact with a name and number. For a task origin, the recorder writes one SQLite `call_destinations` row keyed by meeting ID, including attempts started without a number. A failed start rolls the attempt back with the meeting. The existing recording context preserves the task key for stop navigation from the button, tray or shortcut.
 
 `call_attempts` returns recent task recordings, their destinations, automatic review results and any manual correction. `set_call_outcome` sets or clears the correction independently of the review worker. Ordinary recordings still open their meeting details. Recording, reviewing and correcting a call leave Trello completion and due dates under the control of the existing task workflow.
 
