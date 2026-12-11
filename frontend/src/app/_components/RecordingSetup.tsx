@@ -174,12 +174,11 @@ export function RecordingSetup({
                 }
               />
               {isSelected && (
-                <div className="rounded-lg border bg-muted/20 p-3">
-                  <MeetingBrief
-                    key={`event:${item.id}`}
-                    itemKey={`event:${item.id}`}
-                  />
-                </div>
+                <MeetingBrief
+                  key={`event:${item.id}`}
+                  itemKey={`event:${item.id}`}
+                  variant="card"
+                />
               )}
             </div>
           );

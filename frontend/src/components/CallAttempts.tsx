@@ -95,7 +95,9 @@ export function CallAttempts({
         key={row.meeting_id}
         className="flex flex-wrap items-center gap-2 text-sm"
       >
-        <time>{row.created_at && formatPhoenixDateTime(row.created_at)}</time>
+        <time className="tabular-nums">
+          {row.created_at && formatPhoenixDateTime(row.created_at)}
+        </time>
         {isLiveRecording ? (
           <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
             <span

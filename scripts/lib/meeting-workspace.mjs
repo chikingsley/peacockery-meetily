@@ -5,6 +5,53 @@ import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
+function cleanCardMarkdown(text) {
+  return String(text ?? "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1")
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .trim();
+}
+
+export function buildDefaultCallBrief({ title, cardDesc = "", cardUrl = "" }) {
+  const cleanTitle = String(title ?? "").trim();
+  const raw = String(cardDesc ?? "").replace(/\r\n/g, "\n").trim();
+  const parts = [];
+  if (cleanTitle) parts.push(`Objective: ${cleanTitle}`);
+  if (raw) {
+    const sections = raw.split(/\n(?=\*\*Contacts\*\*|##\s*Contacts\b)/i);
+    const introRaw = sections[0] ?? "";
+    const introLines = introRaw
+      .split("\n")
+      .map((l) => cleanCardMarkdown(l))
+      .filter((l) => l && !/^Source:\s/i.test(l));
+    if (introLines.length) {
+      parts.push(`Context:\n${introLines.join("\n")}`);
+    }
+    if (sections.length > 1) {
+      const contactsRaw = sections
+        .slice(1)
+        .join("\n")
+        .split(/\n(?=##\s*Documents\b|\*\*Related work\*\*|\*\*NDA documents\*\*)/i)[0]
+        .replace(/^(?:\*\*Contacts\*\*|##\s*Contacts)\s*\n?/i, "")
+        .trim();
+      const cleanedContacts = cleanCardMarkdown(contactsRaw);
+      if (
+        cleanedContacts &&
+        !/^Each supplier's email address and phone number is on its checklist item/i.test(
+          cleanedContacts
+        )
+      ) {
+        parts.push(`Contacts:\n${cleanedContacts}`);
+      }
+    }
+  }
+  const body = parts.join("\n\n").trim();
+  if (!body) return "";
+  return cardUrl ? `${body}\n\n${cardUrl}` : body;
+}
+
 export async function assignedCalls(memberName, includeClosed = false) {
   const key = (
     await readFile(join(homedir(), "github/cica/crm/.agent-api-key"), "utf8")
@@ -34,17 +81,36 @@ export async function assignedCalls(memberName, includeClosed = false) {
   if (members.length !== 1)
     throw Error("Expected a unique assigned workspace member");
   const tasks = await records("tasks");
-  const board = spawnSync(
-    join(homedir(), ".local/bin/trello"),
-    ["api", "GET", "/boards/RIThNnjq/cards", "-q", "fields=labels", "-q", "checklists=all", "-q", "checkItem_fields=name,state,due"],
-    { encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024 }
-  );
-  if (board.status !== 0) throw Error("Trello call list unavailable");
   const items = new Map();
-  for (const card of JSON.parse(board.stdout)) {
-    const highPriority = card.labels.some((label) => label.name === "P1");
-    for (const list of card.checklists) {
-      for (const item of list.checkItems) items.set(item.id, { ...item, highPriority, cardId: card.id });
+  for (const boardId of ["RIThNnjq", "9oHuXxuB"]) {
+    const board = spawnSync(
+      join(homedir(), ".local/bin/trello"),
+      [
+        "api",
+        "GET",
+        `/boards/${boardId}/cards`,
+        "-q",
+        "fields=name,desc,labels,shortUrl",
+        "-q",
+        "checklists=all",
+        "-q",
+        "checkItem_fields=name,state,due",
+      ],
+      { encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024 }
+    );
+    if (board.status !== 0) throw Error("Trello call list unavailable");
+    for (const card of JSON.parse(board.stdout)) {
+      const highPriority = card.labels.some((label) => label.name === "P1");
+      for (const list of card.checklists) {
+        for (const item of list.checkItems)
+          items.set(item.id, {
+            ...item,
+            highPriority,
+            cardId: card.id,
+            cardDesc: card.desc ?? "",
+            cardUrl: card.shortUrl ?? "",
+          });
+      }
     }
   }
   const mapped = tasks
@@ -61,22 +127,33 @@ export async function assignedCalls(memberName, includeClosed = false) {
         : t.status === "DONE";
       const phone = t.phone ?? {};
       const digits = (phone.primaryPhoneNumber ?? "").replace(/\D/g, "");
+      const title = item?.name ?? t.title;
+      const source = t.trelloCard?.primaryLinkUrl ?? item?.cardUrl ?? "";
       return {
         id: t.id,
         editable: Boolean(item),
         completed,
-        ...(includeClosed && item ? { cardId: item.cardId, itemId: item.id, state: item.state } : {}),
-        title: item?.name ?? t.title,
+        ...(includeClosed && item
+          ? { cardId: item.cardId, itemId: item.id, state: item.state }
+          : {}),
+        title,
         company: t.trelloCard?.primaryLinkLabel ?? "",
-        source: t.trelloCard?.primaryLinkUrl ?? "",
+        source,
         number: digits ? (phone.primaryPhoneCallingCode ?? "") + digits : "",
         due: (item ? item.due : t.dueAt) ?? "",
         highPriority: item?.highPriority ?? false,
+        _defaultBrief: !completed
+          ? buildDefaultCallBrief({
+              title,
+              cardDesc: item?.cardDesc ?? "",
+              cardUrl: source,
+            })
+          : "",
         _sortAt: Date.parse(t.updatedAt || t.dueAt || "") || 0,
       };
     });
   if (includeClosed) {
-    return mapped.map(({ _sortAt, ...rest }) => rest);
+    return mapped.map(({ _sortAt, _defaultBrief, ...rest }) => rest);
   }
   const open = mapped.filter((t) => !t.completed);
   const done = mapped

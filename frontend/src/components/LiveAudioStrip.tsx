@@ -786,13 +786,13 @@ export function LiveAudioStrip({
           type="button"
           disabled={!desktop}
           aria-label="Audio sources and live levels"
-          className={`inline-flex divide-x overflow-hidden rounded-lg border bg-muted/30 text-left transition-opacity outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 ${
+          className={`inline-flex h-10 divide-x overflow-hidden rounded-lg border bg-muted/30 text-left transition-opacity outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 ${
             isPaused ? "opacity-50" : ""
           }`}
         >
           <span
             title={micTooltip}
-            className={`flex h-10 w-36 flex-col justify-between px-2.5 py-1.5 transition-colors ${
+            className={`flex h-full w-36 flex-col justify-between px-2.5 py-1.5 transition-colors ${
               micError
                 ? "bg-destructive/10 text-destructive"
                 : "hover:bg-accent/50"
@@ -823,7 +823,7 @@ export function LiveAudioStrip({
           </span>
           <span
             title={systemTooltip}
-            className={`flex h-10 w-36 flex-col justify-between px-2.5 py-1.5 transition-colors ${
+            className={`flex h-full w-36 flex-col justify-between px-2.5 py-1.5 transition-colors ${
               systemWarning
                 ? "bg-warning/10 text-warning"
                 : "hover:bg-accent/50"

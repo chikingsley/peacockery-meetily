@@ -3,7 +3,6 @@
 import { useState, useEffect, useRef } from "react";
 import { toast } from "sonner";
 
-import { MeetingBrief } from "@/components/MeetingBrief";
 import { MeetingDetailsSplitView } from "@/components/MeetingDetails/MeetingDetailsSplitView";
 import type { MeetingDetailsTab } from "@/components/MeetingDetails/MeetingDetailsSplitView";
 import { SummaryPanel } from "@/components/MeetingDetails/SummaryPanel";
@@ -109,19 +108,6 @@ export default function PageContent({
 
   return (
     <div className="flex h-full min-w-0 flex-col bg-muted/40">
-      {meeting.recording_context?.brief_key && (
-        <details className="border-b px-4 py-2">
-          <summary className="cursor-pointer text-sm font-medium">
-            Meeting prep
-          </summary>
-          <div className="mt-3">
-            <MeetingBrief
-              key={meeting.recording_context.brief_key}
-              itemKey={meeting.recording_context.brief_key}
-            />
-          </div>
-        </details>
-      )}
       <div className="flex min-w-0 flex-1 overflow-hidden">
         <MeetingDetailsSplitView
           activeTab={activeTab}
@@ -154,6 +140,7 @@ export default function PageContent({
           }
           summary={
             <SummaryPanel
+              briefKey={meeting.recording_context?.brief_key ?? null}
               summaryRef={meetingData.blockNoteSummaryRef}
               isSaving={meetingData.isSaving}
               isSummaryDirty={meetingData.isSummaryDirty}

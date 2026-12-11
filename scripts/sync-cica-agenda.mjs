@@ -118,13 +118,20 @@ if (!process.argv[2] || !cached || Date.now() - cached.observed > 300000) {
     console.warn(error.message);
   }
 }
+const defaultBriefs = {};
+const cleanCalls = (calls ?? []).map(({ _defaultBrief, ...rest }) => {
+  if (!rest.completed && _defaultBrief) {
+    defaultBriefs[`task:${rest.id}`] = _defaultBrief;
+  }
+  return rest;
+});
 const packet = {
   calendar: calendar.outlook_calendar_id,
   snapshot: {
     account: calendar.owner,
     observed: source.observed,
     events,
-    calls: calls ?? [],
+    calls: cleanCalls,
     calls_stale: callsStale,
   },
 };
@@ -202,7 +209,7 @@ console.log(JSON.stringify(db.prepare("SELECT notes,version FROM meeting_briefs 
 }
 // The PC already uses Node for prep and transcript readback. Send the agenda over
 // stdin as data and replace the file on the same volume after the account check.
-function receiveAgenda(packet, keepCalls) {
+function receiveAgenda(packet, keepCalls, defaultBriefs) {
   const fs = require("node:fs");
   const path = require("node:path");
   const base = path.join(process.env.APPDATA, "studio.peacockery.meetily");
@@ -226,6 +233,22 @@ function receiveAgenda(packet, keepCalls) {
   } finally {
     fs.rmSync(temporary, { force: true });
   }
+  const entries = Object.entries(defaultBriefs ?? {}).filter(([, n]) => Boolean(n));
+  const dbPath = path.join(base, "peacockery-meetily.sqlite");
+  if (entries.length && fs.existsSync(dbPath)) {
+    try {
+      const db = new (require("node:sqlite").DatabaseSync)(dbPath);
+      const insert = db.prepare(
+        "INSERT OR IGNORE INTO meeting_briefs(item_key, notes, version) VALUES (?, ?, 1)"
+      );
+      for (const [key, notes] of entries) {
+        insert.run(key, notes);
+      }
+      db.close();
+    } catch {
+      // Agenda delivery still succeeded; brief seeding retries on the next tick.
+    }
+  }
 }
 const result = spawnSync(
   "ssh",
@@ -238,7 +261,7 @@ const result = spawnSync(
     "node --no-warnings -",
   ],
   {
-    input: `(${receiveAgenda.toString()})(${JSON.stringify(packet)},${calls === null});`,
+    input: `(${receiveAgenda.toString()})(${JSON.stringify(packet)},${calls === null},${JSON.stringify(defaultBriefs)});`,
     timeout: 30000,
   }
 );

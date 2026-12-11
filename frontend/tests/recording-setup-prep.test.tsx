@@ -91,13 +91,14 @@ function textOf(node: ReactTestInstance): string {
 }
 
 describe("RecordingSetup inline Meeting Prep", () => {
-  test("toggles MeetingBrief inline on scheduled meetings and switches cleanly", async () => {
+  test("toggles read-first MeetingBrief inline on scheduled meetings and opens editor on Edit", async () => {
     await act(async () => {
       renderer = create(<RecordingSetup canStart onEventChange={() => {}} />);
     });
 
     const root = renderer!.root;
     expect(root.findAllByType("textarea")).toHaveLength(0);
+    expect(textOf(root)).not.toContain("Notes for event:evt-a");
 
     const prepButtons = root
       .findAllByType("button")
@@ -109,23 +110,37 @@ describe("RecordingSetup inline Meeting Prep", () => {
       prepButtons[0].props.onClick();
     });
 
-    let editors = root.findAllByType("textarea");
-    expect(editors).toHaveLength(1);
-    expect(editors[0].props.value).toBe("Notes for event:evt-a");
+    // Read-first mode shows the saved notes without a raw textarea wall.
+    expect(root.findAllByType("textarea")).toHaveLength(0);
+    expect(textOf(root)).toContain("Notes for event:evt-a");
     expect(briefReads).toContain("event:evt-a");
 
+    const editButton = root
+      .findAllByType("button")
+      .find((b) => textOf(b).includes("Edit"));
+
+    expect(editButton).toBeDefined();
+
     await act(async () => {
-      prepButtons[1].props.onClick();
+      editButton!.props.onClick();
     });
 
-    editors = root.findAllByType("textarea");
+    const editors = root.findAllByType("textarea");
     expect(editors).toHaveLength(1);
-    expect(editors[0].props.value).toBe("Notes for event:evt-b");
+    expect(editors[0].props.value).toBe("Notes for event:evt-a");
 
     await act(async () => {
       prepButtons[1].props.onClick();
     });
 
     expect(root.findAllByType("textarea")).toHaveLength(0);
+    expect(textOf(root)).toContain("Notes for event:evt-b");
+    expect(briefReads).toContain("event:evt-b");
+
+    await act(async () => {
+      prepButtons[1].props.onClick();
+    });
+
+    expect(textOf(root)).not.toContain("Notes for event:evt-b");
   });
 });

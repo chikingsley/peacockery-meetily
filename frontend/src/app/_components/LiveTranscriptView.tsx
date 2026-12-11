@@ -2,13 +2,10 @@ import { memo, useMemo, useState } from "react";
 import { toast } from "sonner";
 
 import { EnglishCaption } from "@/components/EnglishCaption";
-import { MeetingBrief } from "@/components/MeetingBrief";
 import { SpeakerRenameDialog } from "@/components/MeetingDetails/SpeakerRenameDialog";
 import { SpeakerChip } from "@/components/SpeakerChip";
 import { useCalendar } from "@/contexts/CalendarContext";
 import { useConfig } from "@/contexts/ConfigContext";
-import { useMeetingReview } from "@/hooks/useMeetingReview";
-import { calendarTimeLeft } from "@/lib/recording-context";
 import {
   buildSpeakerSuggestions,
   calendarEventsForMeeting,
@@ -17,8 +14,12 @@ import { formatRecordingTime } from "@/lib/transcript-format";
 import { errorMessage, voiceService } from "@/services/voiceService";
 import type { LiveLine, TranscriptInterim } from "@/types/voice";
 
+type MeetingReviewData = Awaited<ReturnType<typeof voiceService.meetingReview>>;
+
 interface LiveTranscriptViewProps {
   meetingId: string | null;
+  review: MeetingReviewData;
+  refreshReview: () => Promise<void>;
   lines: LiveLine[];
   interims: TranscriptInterim[];
   isRecording: boolean;
@@ -37,8 +38,8 @@ const Line = memo(
     speaker: string | null;
     rename: (name: string) => void;
   }) => (
-    <div className="mb-3 flex animate-in items-start gap-2 duration-150 fade-in slide-in-from-bottom-1">
-      <span className="mt-1 min-w-[50px] flex-shrink-0 text-xs text-muted-foreground tabular-nums">
+    <div className="mb-3 flex items-start gap-2 motion-safe:animate-in motion-safe:duration-150 motion-safe:fade-in motion-safe:slide-in-from-bottom-1">
+      <span className="mt-1 min-w-[50px] shrink-0 text-xs text-muted-foreground tabular-nums">
         {formatRecordingTime(line.audio_start_time)}
       </span>
       <div className="flex-1">
@@ -64,6 +65,8 @@ const Line = memo(
 export const LiveTranscriptView = memo(
   ({
     meetingId,
+    review,
+    refreshReview,
     lines,
     interims,
     isRecording,
@@ -71,13 +74,8 @@ export const LiveTranscriptView = memo(
     isStopping,
     liveEnabled,
   }: LiveTranscriptViewProps) => {
-    const { review, refresh } = useMeetingReview(meetingId);
     const { now, snapshot } = useCalendar();
     const { voiceSettings } = useConfig();
-
-    const event =
-      review.calendar_event ??
-      snapshot?.events.find((e) => `event:${e.id}` === review.brief_key);
 
     const [renaming, setRenaming] = useState<string | null>(null);
     const empty = lines.length === 0 && interims.length === 0;
@@ -135,22 +133,7 @@ export const LiveTranscriptView = memo(
     );
 
     return (
-      <div className="px-4 py-2">
-        {event && now > 0 && (
-          <p className="text-sm text-muted-foreground">
-            {calendarTimeLeft(event.end, now)}
-          </p>
-        )}
-        {review.brief_key && (
-          <details className="my-3 rounded-md border p-3">
-            <summary className="cursor-pointer text-sm font-medium">
-              Meeting prep
-            </summary>
-            <div className="mt-3">
-              <MeetingBrief key={review.brief_key} itemKey={review.brief_key} />
-            </div>
-          </details>
-        )}
+      <div>
         <SpeakerRenameDialog
           speaker={renaming}
           suggestions={speakerSuggestions}
@@ -162,7 +145,7 @@ export const LiveTranscriptView = memo(
 
             try {
               await voiceService.renameSpeaker(meetingId, from, to);
-              await refresh();
+              await refreshReview();
               toast.success(`Renamed "${from}" to "${to}"`);
             } catch (error) {
               toast.error("Failed to rename speaker", {
@@ -173,12 +156,12 @@ export const LiveTranscriptView = memo(
           }}
         />
         {empty ? (
-          <div className="mt-8 text-center text-muted-foreground">
+          <div className="mt-10 text-center text-muted-foreground">
             {isRecording ? (
               <>
                 <div className="mb-3 flex items-center justify-center">
                   <div
-                    className={`h-3 w-3 rounded-full ${isPaused ? "bg-warning" : "animate-pulse bg-info"}`}
+                    className={`size-3 rounded-full ${isPaused ? "bg-warning" : "animate-pulse bg-info"}`}
                   />
                 </div>
                 <p className="text-sm text-muted-foreground">
@@ -206,7 +189,7 @@ export const LiveTranscriptView = memo(
             )}
           </div>
         ) : (
-          <div className="pt-2">
+          <div>
             {lines.map((line) => (
               <Line
                 key={`${line.meeting_id}-${line.sequence_id}`}
@@ -224,7 +207,7 @@ export const LiveTranscriptView = memo(
                 key={interim.channel}
                 className="mb-3 flex items-start gap-2 text-muted-foreground italic"
               >
-                <span className="mt-1 min-w-[50px] flex-shrink-0 text-xs text-muted-foreground">
+                <span className="mt-1 min-w-[50px] shrink-0 text-xs text-muted-foreground">
                   [live]
                 </span>
                 <div className="flex-1">
@@ -248,7 +231,7 @@ export const LiveTranscriptView = memo(
               !isPaused &&
               interims.length === 0 && (
                 <div className="mt-4 flex items-center gap-2 text-muted-foreground">
-                  <div className="h-2 w-2 animate-pulse rounded-full bg-info" />
+                  <div className="size-2 animate-pulse rounded-full bg-info" />
                   <span className="text-sm">Listening…</span>
                 </div>
               )}

@@ -11,6 +11,7 @@ import { CallTaskActions } from "@/components/CallTaskActions";
 import { MeetingBrief } from "@/components/MeetingBrief";
 import { PublicationChoice } from "@/components/Publication";
 import { Button } from "@/components/ui/button";
+import { Separator } from "@/components/ui/separator";
 import { navigateWorkspace } from "@/components/WorkspaceLink";
 import { useCalendar } from "@/contexts/CalendarContext";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
@@ -224,13 +225,21 @@ function CallsContent({ initialTask }: { initialTask: string }) {
   }
 
   return (
-    <main className="mx-auto h-full w-full max-w-4xl overflow-y-auto px-6 py-6">
+    <main className="mx-auto flex h-full w-full max-w-5xl flex-col overflow-hidden">
       <div
         className={
-          item ? "grid items-start gap-6 md:grid-cols-2" : "grid items-start"
+          item
+            ? "grid min-h-0 flex-1 md:grid-cols-[22rem_minmax(0,1fr)]"
+            : "flex min-h-0 flex-1 flex-col"
         }
       >
-        <div className={item ? "hidden space-y-5 md:block" : "space-y-5"}>
+        <div
+          className={
+            item
+              ? "hidden min-h-0 space-y-5 overflow-y-auto px-5 py-5 md:block"
+              : "min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-6"
+          }
+        >
           <section className="space-y-2">
             {openCalls.map((row, i, rows) => (
               <Fragment key={row.key}>
@@ -287,7 +296,10 @@ function CallsContent({ initialTask }: { initialTask: string }) {
           )}
         </div>
         {item && (
-          <div key={item.key} className="space-y-4 md:sticky md:top-0">
+          <div
+            key={item.key}
+            className="min-h-0 space-y-4 overflow-y-auto px-6 py-5 md:border-l md:border-border"
+          >
             <Button
               type="button"
               variant="ghost"
@@ -297,13 +309,17 @@ function CallsContent({ initialTask }: { initialTask: string }) {
             >
               Back to calls
             </Button>
-            <h2 className="font-semibold">{item.company || item.title}</h2>
-            <p className="text-sm text-muted-foreground">
-              {item.day} {item.time && `${item.time} Phoenix`}
-            </p>
-            {item.detail !== (item.company || item.title) && (
-              <p className="text-sm">{item.detail}</p>
-            )}
+            <div className="space-y-1">
+              <h2 className="text-lg font-semibold tracking-tight">
+                {item.company || item.title}
+              </h2>
+              <p className="text-xs text-muted-foreground tabular-nums">
+                {item.day} {item.time && `${item.time} Phoenix`}
+              </p>
+              {item.detail !== (item.company || item.title) && (
+                <p className="pt-1 text-sm text-foreground/90">{item.detail}</p>
+              )}
+            </div>
             <CallAttempts
               taskKey={item.key}
               contacts={item.contacts}
@@ -312,32 +328,29 @@ function CallsContent({ initialTask }: { initialTask: string }) {
               disabled={busy}
               onCall={(c) => void start(c)}
             />
-            {item.editable && (
-              <CallTaskActions
-                id={item.key.slice(5)}
-                completed={item.completed}
-                pendingStatus={item.pendingStatus}
-                onChanged={() => void refresh()}
-              />
-            )}
-            <details className="rounded-lg border p-3">
-              <summary className="cursor-pointer text-sm font-medium">
-                Call notes
-              </summary>
-              <div className="mt-3">
-                <MeetingBrief
-                  itemKey={item.key}
-                  showAttempts={false}
-                  showLabel={false}
-                />
-              </div>
-            </details>
-            <PublicationChoice enabled={enabled} onChange={setEnabled} />
             {!item.contacts.length && (
               <Button disabled={busy} onClick={() => void start()}>
                 {isRecording ? "End & start recording" : "Start recording"}
               </Button>
             )}
+            <MeetingBrief
+              itemKey={item.key}
+              label="Call prep"
+              variant="card"
+              showAttempts={false}
+            />
+            <Separator />
+            <div className="space-y-3">
+              {item.editable && (
+                <CallTaskActions
+                  id={item.key.slice(5)}
+                  completed={item.completed}
+                  pendingStatus={item.pendingStatus}
+                  onChanged={() => void refresh()}
+                />
+              )}
+              <PublicationChoice enabled={enabled} onChange={setEnabled} />
+            </div>
           </div>
         )}
       </div>

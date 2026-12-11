@@ -64,7 +64,7 @@ export function RecordingControls() {
     return (
       <div
         role="status"
-        className="flex min-h-9 items-center justify-center gap-3 text-sm"
+        className="flex min-h-10 items-center justify-center gap-3 text-sm"
       >
         <Loader2 className="size-4 animate-spin" />
         {statusMessage ?? STOPPING_MESSAGE}
@@ -82,12 +82,19 @@ export function RecordingControls() {
             <LiveAudioStrip isRecording={isRecording} isPaused={isPaused} />
           </div>
           <div className="flex items-center justify-center gap-2.5">
-            <Button variant="outline" disabled={busy} onClick={togglePause}>
+            <Button
+              variant={isPaused ? "warning-outline" : "outline"}
+              size="lg"
+              disabled={busy}
+              onClick={togglePause}
+              className="min-w-[108px]"
+            >
               {isPaused ? <Play /> : <Pause />}
               {isPaused ? "Resume" : "Pause"}
             </Button>
             <Button
               variant="default"
+              size="lg"
               disabled={busy}
               onClick={() => void stopRecording()}
             >
@@ -98,6 +105,7 @@ export function RecordingControls() {
           <div className="flex items-center justify-center md:justify-end">
             <Button
               variant="destructive-ghost"
+              size="lg"
               disabled={busy}
               onClick={() => setConfirmDiscard(true)}
             >
@@ -108,7 +116,7 @@ export function RecordingControls() {
         </div>
       ) : (
         // Shown only while active: not recording or stopping means starting.
-        <div className="flex flex-wrap items-center justify-center gap-4">
+        <div className="flex min-h-10 flex-wrap items-center justify-center gap-4">
           <div role="status" className="flex items-center gap-2 text-sm">
             <Loader2 className="size-4 animate-spin" />
             Starting…

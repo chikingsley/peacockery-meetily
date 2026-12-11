@@ -30,7 +30,7 @@ function workspaceTitle(path: string, recording: boolean) {
 }
 
 export default function MainContent({ children }: { children: ReactNode }) {
-  const { currentMeeting } = useMeetings();
+  const { currentMeeting, meetings } = useMeetings();
   const path = usePathname();
   const desktop = useDesktopRuntime();
 
@@ -46,6 +46,11 @@ export default function MainContent({ children }: { children: ReactNode }) {
 
   const recordingOnHome =
     path === "/" && isRecording && !isStopping && Boolean(recordingMeetingId);
+
+  const activeRecordingTitle =
+    path === "/" && recordingMeetingId
+      ? (meetings.find((m) => m.id === recordingMeetingId)?.title ?? null)
+      : null;
 
   const publicationMeetingId =
     path === "/meeting-details"
@@ -63,7 +68,7 @@ export default function MainContent({ children }: { children: ReactNode }) {
           <MeetingTitle />
         ) : (
           <span className="truncate text-sm font-medium">
-            {workspaceTitle(path, isRecording)}
+            {activeRecordingTitle ?? workspaceTitle(path, isRecording)}
           </span>
         )}
         {publicationMeetingId && (
