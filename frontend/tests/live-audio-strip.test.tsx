@@ -12,10 +12,18 @@ import type { ReactNode } from "react";
 import { act, create } from "react-test-renderer";
 import type { ReactTestInstance, ReactTestRenderer } from "react-test-renderer";
 
-import type { AudioDevice, AudioLevels } from "@/types/voice";
+import type {
+  AudioDevice,
+  AudioLevels,
+  MicIsolationPreference,
+} from "@/types/voice";
 
 const originalPopover = {
   ...(await import("../src/components/ui/popover")),
+};
+
+const originalSwitch = {
+  ...(await import("../src/components/ui/switch")),
 };
 
 const originalConfig = {
@@ -44,6 +52,7 @@ const originalTauriCore = {
 
 afterAll(() => {
   mock.module("../src/components/ui/popover", () => originalPopover);
+  mock.module("../src/components/ui/switch", () => originalSwitch);
   mock.module("../src/contexts/ConfigContext", () => originalConfig);
   mock.module(
     "../src/contexts/RecordingStateContext",
@@ -77,8 +86,21 @@ let popoverOnOpenChange: ((open: boolean) => void) | undefined;
 
 const switchAudioDevicesMock = mock(async () => null);
 
+const saveMicIsolationPrefMock = mock(
+  async (_pref: MicIsolationPreference) => {}
+);
+
+const setRecordingMicIsolationMock = mock(async (enabled: boolean | null) => ({
+  active: enabled ?? true,
+  override: enabled,
+}));
+
+let micIsolationPref: MicIsolationPreference = "auto";
+
 const recordingState = {
   activeMicName: "Headset Microphone (Jabra Evolve2 65)" as string | null,
+  micIsolationActive: true,
+  micIsolationOverride: null as boolean | null,
   micUnavailable: false,
 };
 
@@ -117,9 +139,37 @@ mock.module("../src/components/ui/popover", () => ({
     ) : null,
 }));
 
+mock.module("../src/components/ui/switch", () => ({
+  ...originalSwitch,
+  Switch: ({
+    checked,
+    disabled,
+    onCheckedChange,
+    "aria-label": ariaLabel,
+  }: {
+    checked?: boolean;
+    disabled?: boolean;
+    onCheckedChange?: (checked: boolean) => void;
+    "aria-label"?: string;
+  }) => (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={Boolean(checked)}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      onClick={() => onCheckedChange?.(!checked)}
+    />
+  ),
+}));
+
 mock.module("../src/contexts/ConfigContext", () => ({
   ...originalConfig,
-  useConfig: () => ({ selectedDevices }),
+  useConfig: () => ({
+    micIsolationPref,
+    saveMicIsolationPref: saveMicIsolationPrefMock,
+    selectedDevices,
+  }),
 }));
 
 mock.module("../src/contexts/RecordingStateContext", () => ({
@@ -150,6 +200,7 @@ mock.module("../src/services/voiceService", () => ({
 
       return () => {};
     },
+    setRecordingMicIsolation: setRecordingMicIsolationMock,
   },
 }));
 
@@ -168,10 +219,15 @@ beforeEach(() => {
   popoverOpenProp = false;
   popoverOnOpenChange = undefined;
   recordingState.activeMicName = "Headset Microphone (Jabra Evolve2 65)";
+  recordingState.micIsolationActive = true;
+  recordingState.micIsolationOverride = null;
   recordingState.micUnavailable = false;
+  micIsolationPref = "auto";
   selectedDevices.micDevice = null;
   selectedDevices.systemDevice = null;
   switchAudioDevicesMock.mockClear();
+  saveMicIsolationPrefMock.mockClear();
+  setRecordingMicIsolationMock.mockClear();
 });
 
 afterEach(async () => {
@@ -257,5 +313,81 @@ describe("LiveAudioStrip (Concept B)", () => {
     });
 
     expect(textOf(renderer!.root)).toContain("No mic");
+  });
+
+  test("toggles voice isolation live during a recording and resets override to auto", async () => {
+    await act(async () => {
+      renderer = create(<LiveAudioStrip isRecording isPaused={false} />);
+    });
+
+    await act(async () => {
+      popoverOnOpenChange?.(true);
+    });
+
+    const content = renderer!.root.findByProps({
+      "data-testid": "popover-content",
+    });
+
+    expect(textOf(content)).toContain("Auto · Isolated for headset");
+
+    const toggle = content.findByProps({
+      "aria-label": "Voice isolation",
+      role: "switch",
+    });
+
+    await act(async () => {
+      toggle.props.onClick();
+    });
+
+    expect(setRecordingMicIsolationMock).toHaveBeenCalledWith(false);
+
+    recordingState.micIsolationActive = false;
+    recordingState.micIsolationOverride = false;
+
+    await act(async () => {
+      renderer!.update(<LiveAudioStrip isRecording isPaused={false} />);
+    });
+
+    const resetBtn = content
+      .findAllByType("button")
+      .find((b) => textOf(b) === "Reset");
+
+    expect(resetBtn).toBeDefined();
+
+    await act(async () => {
+      resetBtn!.props.onClick();
+    });
+
+    expect(setRecordingMicIsolationMock).toHaveBeenCalledWith(null);
+  });
+
+  test("saves Auto / On / Off voice isolation preference while idle", async () => {
+    recordingState.activeMicName = null;
+
+    await act(async () => {
+      renderer = create(
+        <LiveAudioStrip isRecording={false} isPaused={false} />
+      );
+    });
+
+    await act(async () => {
+      popoverOnOpenChange?.(true);
+    });
+
+    const content = renderer!.root.findByProps({
+      "data-testid": "popover-content",
+    });
+
+    const offBtn = content
+      .findAllByType("button")
+      .find((b) => textOf(b) === "Off");
+
+    expect(offBtn).toBeDefined();
+
+    await act(async () => {
+      offBtn!.props.onClick();
+    });
+
+    expect(saveMicIsolationPrefMock).toHaveBeenCalledWith("off");
   });
 });

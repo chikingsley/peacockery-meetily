@@ -10,7 +10,7 @@ mod meeting_focus;
 mod outlook_calendar;
 mod outlook_secret;
 pub mod publication;
-mod recording_context;
+pub mod recording_context;
 pub mod state;
 pub mod summary;
 pub mod tray;
@@ -118,6 +118,7 @@ pub fn run() {
             audio::recording_commands::start_audio_level_monitoring,
             audio::recording_commands::stop_audio_level_monitoring,
             audio::recording_commands::switch_recording_devices,
+            audio::recording_commands::set_recording_mic_isolation,
             audio::recording_preferences::get_recording_preferences,
             audio::recording_preferences::set_recording_preferences,
             audio::recording_preferences::get_default_recordings_folder_path,

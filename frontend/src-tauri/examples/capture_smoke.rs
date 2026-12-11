@@ -2,7 +2,7 @@
 //! read, device list, capture → pipeline → audio journal, split live sessions (as an online
 //! or phone recording), the stop's background encode into `audio.mp4`, final transcript.
 //!
-//! `capture_smoke <report.json> [seconds=25] [default|app:chrome]`
+//! `capture_smoke <report.json> [seconds=25] [default|app:chrome] [auto|on|off|toggle] [default|<mic-filter>] [--skip-final]`
 //!
 //! Must run in the logged-on desktop session (Credential Manager, audio devices) with
 //! `ffmpeg` next to the exe or on `PATH`. The meeting folder and database go to
@@ -13,14 +13,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use app_lib::audio::audio_processing::create_meeting_folder;
-use app_lib::audio::devices::default_input_device;
+use app_lib::audio::devices::{default_input_device, list_audio_devices, AudioDevice, DeviceType};
 use app_lib::audio::import::validate_audio_file;
 use app_lib::audio::journal::encode_journal;
 use app_lib::audio::levels::AudioLevels;
+use app_lib::audio::mic_processing::MicIsolationPreference;
 use app_lib::audio::pipeline::PIPELINE_SAMPLE_RATE;
 use app_lib::audio::recording_commands::{get_audio_devices, resolve_system_or_default};
 use app_lib::audio::recording_manager::{LiveSetup, RecordingManager};
 use app_lib::audio::recording_saver::MeetingTarget;
+use app_lib::audio::recording_state::DeviceType as StreamDeviceType;
+use app_lib::audio::stream::AudioStream;
 use app_lib::database::manager::DatabaseManager;
 use app_lib::database::models::{meeting_status, transcript_source};
 use app_lib::database::repositories::meeting::{MeetingsRepository, NewMeeting};
@@ -132,6 +135,9 @@ async fn run(
     work: &Path,
     seconds: u64,
     system: &str,
+    isolation_arg: &str,
+    mic_filter: &str,
+    skip_final: bool,
 ) -> Result<(), String> {
     let key = credential::read_key()?;
     let status = KeyStatus::of(key.as_deref());
@@ -151,7 +157,28 @@ async fn run(
 
     let settings = VoiceSettings::default();
     let service = VoiceService::new(settings.clone(), None);
-    let microphone = default_input_device().map_err(|e| format!("No default microphone: {e}"))?;
+    let microphone: AudioDevice = if mic_filter == "default" {
+        default_input_device().map_err(|e| format!("No default microphone: {e}"))?
+    } else {
+        let needle = mic_filter.to_lowercase();
+        list_audio_devices()
+            .await
+            .map_err(|e| format!("List audio devices: {e}"))?
+            .into_iter()
+            .find(|d| d.device_type == DeviceType::Input && d.name.to_lowercase().contains(&needle))
+            .ok_or_else(|| format!("No input device matching '{mic_filter}'"))?
+    };
+    let (isolation_pref, live_toggle) = match isolation_arg {
+        "auto" => (MicIsolationPreference::Auto, false),
+        "on" => (MicIsolationPreference::On, false),
+        "off" => (MicIsolationPreference::Off, false),
+        "toggle" => (MicIsolationPreference::On, true),
+        other => {
+            return Err(format!(
+                "Invalid isolation mode '{other}' (expected auto|on|off|toggle)"
+            ))
+        }
+    };
     let requested = (system != "default").then(|| format!("{system} (output)"));
     let system_source = resolve_system_or_default(requested.as_deref())?;
     report.insert(
@@ -196,6 +223,8 @@ async fn run(
         target,
         Some(Arc::new(microphone)),
         false,
+        app_lib::recording_context::RecordingMode::Online,
+        isolation_pref,
         system_source,
         Some(live),
         Box::new(move |frame: AudioLevels| {
@@ -208,12 +237,67 @@ async fn run(
     )
     .await
     .map_err(|e| format!("Failed to start recording: {e:#}"))?;
+    let isolation_initial = manager.mic_isolation_active();
     manager
         .set_error_callback(|error| problem(format!("recording-error: {}", error.user_message())));
     let recording_started = Instant::now();
     *collector.recording_started.lock().unwrap() = Some(recording_started);
 
-    tokio::time::sleep(Duration::from_secs(seconds)).await;
+    if live_toggle {
+        let half = (seconds / 2).max(1);
+        tokio::time::sleep(Duration::from_secs(half)).await;
+        let after = manager.set_mic_isolation_override(Some(false), isolation_pref);
+        log::info!(
+            "[capture_smoke] Toggled mic isolation live at {}s -> active={}",
+            half,
+            after
+        );
+        // Mirror `set_recording_mic_isolation` on Windows: hot-swap WASAPI mic stream so
+        // Windows switches StreamCategory::Communications -> StreamCategory::Other mid-call.
+        if let Some(mic_name) = manager.active_mic_name() {
+            if let Some(old_stream) = manager.take_mic_stream_for_swap() {
+                if let Err(e) = old_stream.stop() {
+                    problem(format!("toggle stop old mic stream: {e}"));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let device_arc = Arc::new(AudioDevice::new(mic_name.clone(), DeviceType::Input));
+            let session = manager.get_state().clone();
+            let err_tx = manager.mic_error_sender();
+            match AudioStream::create_with_error(
+                device_arc.clone(),
+                session,
+                StreamDeviceType::Microphone,
+                Some(err_tx),
+            )
+            .await
+            {
+                Ok(new_stream) => {
+                    manager.set_mic_stream_after_swap(new_stream, device_arc, None);
+                    log::info!(
+                        "[capture_smoke] Hot-swapped WASAPI mic stream '{}' after live toggle",
+                        mic_name
+                    );
+                }
+                Err(e) => problem(format!("toggle recreate mic stream: {e:#}")),
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(seconds.saturating_sub(half))).await;
+    } else {
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+    }
+
+    let isolation_final = manager.mic_isolation_active();
+    let isolation_override_final = manager.mic_isolation_override();
+    report.insert(
+        "mic_isolation".into(),
+        json!({
+            "requested": isolation_arg,
+            "active_initial": isolation_initial,
+            "active_final": isolation_final,
+            "override_final": isolation_override_final,
+        }),
+    );
 
     let wall_seconds = recording_started.elapsed().as_secs_f64();
     let stopped = manager.stop_and_save().await;
@@ -301,6 +385,11 @@ async fn run(
     let Some(audio) = audio else {
         return Err("No audio file, final transcript skipped".to_string());
     };
+    if skip_final {
+        report.insert("final".into(), json!({ "skipped": true }));
+        database.cleanup().await;
+        return Ok(());
+    }
     let meeting = MeetingsRepository::get(&pool, &meeting_id)
         .await
         .map_err(|e| format!("Read meeting: {e}"))?
@@ -362,13 +451,22 @@ async fn run(
 
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let skip_final = raw_args.iter().any(|a| a == "--skip-final");
+    let args: Vec<String> = raw_args
+        .into_iter()
+        .filter(|a| a != "--skip-final")
+        .collect();
     let Some(report_path) = args.first().map(PathBuf::from) else {
-        eprintln!("usage: capture_smoke <report.json> [seconds=25] [default|app:chrome]");
+        eprintln!(
+            "usage: capture_smoke <report.json> [seconds=25] [default|app:chrome] [auto|on|off|toggle] [default|<mic-filter>] [--skip-final]"
+        );
         std::process::exit(2);
     };
     let seconds = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(25);
     let system = args.get(2).map(String::as_str).unwrap_or("default");
+    let isolation_arg = args.get(3).map(String::as_str).unwrap_or("auto");
+    let mic_filter = args.get(4).map(String::as_str).unwrap_or("default");
     elapsed();
     log::set_logger(&Logger).expect("logger");
     log::set_max_level(log::LevelFilter::Info);
@@ -376,10 +474,26 @@ async fn main() {
     let mut report = Map::new();
     report.insert(
         "args".into(),
-        json!({ "seconds": seconds, "system": system }),
+        json!({
+            "seconds": seconds,
+            "system": system,
+            "isolation": isolation_arg,
+            "mic_filter": mic_filter,
+            "skip_final": skip_final,
+        }),
     );
     let work = report_path.with_extension("work");
-    if let Err(message) = run(&mut report, &work, seconds, system).await {
+    if let Err(message) = run(
+        &mut report,
+        &work,
+        seconds,
+        system,
+        isolation_arg,
+        mic_filter,
+        skip_final,
+    )
+    .await
+    {
         problem(format!("FATAL {message}"));
     }
     report.insert("total_seconds".into(), json!(elapsed()));

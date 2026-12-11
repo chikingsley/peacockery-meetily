@@ -250,6 +250,17 @@ export function RecordingStateProvider({
         })
       );
       keep(
+        await voiceService.onMicIsolationChanged(
+          ({ active, override_enabled }) => {
+            setState((prev) => ({
+              ...prev,
+              micIsolationActive: active,
+              micIsolationOverride: override_enabled,
+            }));
+          }
+        )
+      );
+      keep(
         await voiceService.onMicSwapFailed(({ error, device_name }) => {
           if (isRecordingRef.current) {
             toast.error(

@@ -11,18 +11,25 @@ use super::devices::{
 };
 use super::recording_state::{DeviceType, RecordingState};
 
-/// One cpal input stream (a capture device, or a render device opened as WASAPI loopback).
-pub struct AudioStream {
-    device: Arc<AudioDevice>,
-    stream: Stream,
+/// One audio input stream: Windows native WASAPI microphone (with Communications/Other stream
+/// category), or a cpal stream (Linux mic / render endpoint fallback).
+enum StreamHandle {
+    Cpal(Stream),
+    #[cfg(windows)]
+    WasapiMic(app_loopback::WasapiMicCapture),
 }
 
-// SAFETY: cpal's WASAPI/ALSA streams are only paused and dropped through this wrapper;
-// the stream is never shared between threads concurrently.
+pub struct AudioStream {
+    device: Arc<AudioDevice>,
+    stream: StreamHandle,
+}
+
+// SAFETY: cpal's WASAPI/ALSA streams and WasapiMicCapture are only paused and dropped through
+// this wrapper; the stream is never shared between threads concurrently.
 unsafe impl Send for AudioStream {}
 
 impl AudioStream {
-    /// Open and start a cpal stream for `device`.
+    /// Open and start a capture stream for `device`.
     pub async fn create(
         device: Arc<AudioDevice>,
         state: Arc<RecordingState>,
@@ -31,7 +38,7 @@ impl AudioStream {
         Self::create_with_error(device, state, device_type, None).await
     }
 
-    /// Open and start a cpal stream with an optional recovery channel for stream errors.
+    /// Open and start a capture stream with an optional recovery channel for stream errors.
     pub async fn create_with_error(
         device: Arc<AudioDevice>,
         state: Arc<RecordingState>,
@@ -42,6 +49,73 @@ impl AudioStream {
             "Creating {:?} stream for device: {}",
             device_type, device.name
         );
+
+        #[cfg(windows)]
+        if device_type == DeviceType::Microphone {
+            let communications_mode = state.is_mic_isolation_active();
+            let device_for_open = device.clone();
+            let state_for_open = state.clone();
+            let error_tx_for_open = error_tx.clone();
+            let started = tokio::task::spawn_blocking(move || {
+                let (sample_tx, sample_rx) = std::sync::mpsc::sync_channel::<AudioCapture>(1);
+                let mut capture_slot: Option<AudioCapture> = None;
+                let error_device_name = device_for_open.name.clone();
+                let error_state = state_for_open.clone();
+                let error_sender = error_tx_for_open.clone();
+                let mic = app_loopback::WasapiMicCapture::start(
+                    Some(device_for_open.name.clone()),
+                    communications_mode,
+                    move |samples| {
+                        if capture_slot.is_none() {
+                            capture_slot = sample_rx.recv().ok();
+                        }
+                        if let Some(capture) = capture_slot.as_mut() {
+                            capture.process_mono_mic_packet(samples);
+                        }
+                    },
+                    move |message| {
+                        error!(
+                            "WASAPI microphone '{}' ended: {}",
+                            error_device_name, message
+                        );
+                        if let Some(tx) = &error_sender {
+                            let _ = tx.send(message);
+                        } else {
+                            error_state
+                                .report_error(super::recording_state::AudioError::StreamFailed);
+                        }
+                    },
+                )?;
+                let mut capture = AudioCapture::new(
+                    device_for_open,
+                    state_for_open,
+                    mic.info.sample_rate,
+                    1,
+                    DeviceType::Microphone,
+                );
+                if let Some(tx) = error_tx_for_open {
+                    capture.set_error_sender(tx);
+                }
+                let _ = sample_tx.send(capture);
+                Ok::<_, app_loopback::AppLoopbackError>(mic)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("WASAPI microphone open task failed: {}", e))?
+            .map_err(|e| anyhow::anyhow!("Failed to open WASAPI microphone: {}", e))?;
+
+            info!(
+                "WASAPI microphone stream started for '{}' ({} Hz, {} ch, communications_mode={})",
+                started.info.device_name,
+                started.info.sample_rate,
+                started.info.channels,
+                started.info.communications_mode
+            );
+            return Ok(Self {
+                device,
+                stream: StreamHandle::WasapiMic(started),
+            });
+        }
+
         let (cpal_device, config) = get_device_and_config(&device).await?;
         info!(
             "Audio config - Sample rate: {}, Channels: {}, Format: {:?}",
@@ -63,7 +137,10 @@ impl AudioStream {
         let stream = Self::build_stream(&cpal_device, &config, capture)?;
         stream.play()?;
         info!("Stream started for device: {}", device.name);
-        Ok(Self { device, stream })
+        Ok(Self {
+            device,
+            stream: StreamHandle::Cpal(stream),
+        })
     }
 
     /// Build stream based on sample format
@@ -154,14 +231,22 @@ impl AudioStream {
     pub fn stop(self) -> Result<()> {
         info!("Stopping audio stream for device: {}", self.device.name);
 
-        // CRITICAL: Pause the stream first to stop callbacks immediately
-        // This ensures closures stop executing before we drop the stream,
-        // allowing Arc references captured in callbacks to be released
-        if let Err(e) = self.stream.pause() {
-            warn!("Failed to pause stream before drop: {}", e);
+        match self.stream {
+            StreamHandle::Cpal(stream) => {
+                // CRITICAL: Pause the stream first to stop callbacks immediately
+                // This ensures closures stop executing before we drop the stream,
+                // allowing Arc references captured in callbacks to be released
+                if let Err(e) = stream.pause() {
+                    warn!("Failed to pause stream before drop: {}", e);
+                }
+                info!("Stream paused, now dropping to release callbacks");
+                drop(stream);
+            }
+            #[cfg(windows)]
+            StreamHandle::WasapiMic(capture) => {
+                capture.stop();
+            }
         }
-        info!("Stream paused, now dropping to release callbacks");
-        drop(self.stream);
 
         // Explicitly drop self.device Arc reference
         drop(self.device);

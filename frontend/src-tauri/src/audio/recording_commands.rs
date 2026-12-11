@@ -17,6 +17,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use super::device_monitor::MicEvent;
 use super::devices::list_input_devices;
+use super::mic_processing::MicIsolationPreference;
 use super::recording_manager::{LiveSetup, RecordingManager};
 use super::recording_saver::MeetingTarget;
 use super::stream::{
@@ -102,6 +103,12 @@ pub struct RecordingStopped {
 pub struct RecordingDiscarded {
     pub meeting_id: String,
     pub brief_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MicIsolationState {
+    pub active: bool,
+    pub override_enabled: Option<bool>,
 }
 
 // ============================================================================
@@ -380,10 +387,14 @@ async fn start_recording(
             let _ = app_for_levels.emit("audio-levels", levels);
         }
     });
+    let mic_isolation_pref =
+        super::recording_preferences::load_recording_preferences(app).mic_isolation;
     let mut manager = match RecordingManager::start(
         target,
         microphone_device,
         follow_default_mic,
+        mode,
+        mic_isolation_pref,
         system_source.clone(),
         live,
         levels,
@@ -426,8 +437,13 @@ async fn start_recording(
     let system_error_receiver = manager.take_system_error_receiver();
     let system_error_sender = manager.system_error_sender();
     let session = manager.get_state().clone();
+    let initial_isolation = MicIsolationState {
+        active: manager.mic_isolation_active(),
+        override_enabled: manager.mic_isolation_override(),
+    };
     *lock_manager() = Some(manager);
     IS_RECORDING.store(true, Ordering::SeqCst);
+    let _ = app.emit("mic-isolation-changed", &initial_isolation);
     crate::meeting_focus::changed(app);
     session.expect_system_audio(mode.expects_system_audio());
     if let Some(end) = context
@@ -747,6 +763,8 @@ pub async fn get_recording_state() -> serde_json::Value {
             "is_active": manager.is_active(),
             "meeting_id": manager.target().meeting_id,
             "active_mic_name": manager.active_mic_name(),
+            "mic_isolation_active": manager.mic_isolation_active(),
+            "mic_isolation_override": manager.mic_isolation_override(),
             "recording_duration": manager.get_recording_duration(),
             "active_duration": manager.get_active_recording_duration(),
             "total_pause_duration": manager.get_total_pause_duration(),
@@ -761,6 +779,8 @@ pub async fn get_recording_state() -> serde_json::Value {
             "is_active": false,
             "meeting_id": null,
             "active_mic_name": null,
+            "mic_isolation_active": false,
+            "mic_isolation_override": null,
             "recording_duration": null,
             "active_duration": null,
             "total_pause_duration": 0.0,
@@ -783,13 +803,15 @@ pub async fn get_transcript_history() -> Vec<LiveLine> {
 // ============================================================================
 
 /// Phased mic swap: lock is never held during stream teardown or async creation.
-async fn do_mic_swap(
+async fn do_mic_swap<R: Runtime>(
+    app: &AppHandle<R>,
     device_name: &str,
     session: &Arc<super::RecordingState>,
     mic_error_sender: &tokio::sync::mpsc::UnboundedSender<String>,
     follow_default_override: Option<bool>,
 ) -> Result<(), String> {
-    let old_mic = {
+    let pref = super::recording_preferences::load_recording_preferences(app).mic_isolation;
+    let (old_mic, isolation_state) = {
         let mut guard = lock_manager();
         let manager = guard
             .as_mut()
@@ -800,8 +822,14 @@ async fn do_mic_swap(
         if !Arc::ptr_eq(manager.get_state(), session) {
             return Err("Session changed before hot-swap - aborting".to_string());
         }
-        manager.take_mic_stream_for_swap()
+        let active = manager.refresh_mic_isolation(pref, Some(device_name));
+        let state = MicIsolationState {
+            active,
+            override_enabled: manager.mic_isolation_override(),
+        };
+        (manager.take_mic_stream_for_swap(), state)
     };
+    let _ = app.emit("mic-isolation-changed", &isolation_state);
 
     if let Some(s) = old_mic {
         if let Err(e) = s.stop() {
@@ -896,7 +924,7 @@ async fn recover_mic_automatically<R: Runtime>(
             if !session_live(session) {
                 return;
             }
-            match do_mic_swap(&candidate, session, mic_error_sender, None).await {
+            match do_mic_swap(app, &candidate, session, mic_error_sender, None).await {
                 Ok(()) => {
                     info!(
                         "[HOT_SWAP] Microphone automatically recovered on attempt {} using '{}'",
@@ -1185,15 +1213,23 @@ pub async fn switch_recording_devices(
 
     let follow_default_mic = mic_device_name.is_none();
     let mic_target = resolve_mic_or_default(&app, mic_device_name.as_deref())?;
-    let old_mic = {
+    let pref = super::recording_preferences::load_recording_preferences(&app).mic_isolation;
+    let (old_mic, isolation_state) = {
         let mut guard = lock_manager();
         match guard.as_mut() {
             Some(manager) if Arc::ptr_eq(manager.get_state(), &session) => {
-                manager.take_mic_stream_for_swap()
+                let active = manager
+                    .refresh_mic_isolation(pref, mic_target.as_deref().map(|d| d.name.as_str()));
+                let state = MicIsolationState {
+                    active,
+                    override_enabled: manager.mic_isolation_override(),
+                };
+                (manager.take_mic_stream_for_swap(), state)
             }
             _ => return Ok(()),
         }
     };
+    let _ = app.emit("mic-isolation-changed", &isolation_state);
     if let Some(stream) = old_mic {
         if let Err(e) = stream.stop() {
             warn!("[LIVE_SWAP] Failed to stop previous mic stream: {}", e);
@@ -1271,4 +1307,110 @@ pub async fn switch_recording_devices(
         mic_device_name, system_device_name
     );
     Ok(())
+}
+
+/// Toggle or reset voice isolation live for the active recording session.
+///
+/// Updates the lock-free DSP processor immediately (<10 ms) and, on Windows, re-opens the
+/// WASAPI mic stream with the matching `AudioCategory_Communications` / `AudioCategory_Other`
+/// category so Windows 11 Voice Clarity tracks the toggle as well.
+#[tauri::command]
+pub async fn set_recording_mic_isolation(
+    app: AppHandle,
+    override_enabled: Option<bool>,
+) -> Result<MicIsolationState, String> {
+    let _lifecycle = LIFECYCLE_LOCK.lock().await;
+    let pref = super::recording_preferences::load_recording_preferences(&app).mic_isolation;
+    let update = {
+        let mut guard = lock_manager();
+        let Some(manager) = guard.as_mut().filter(|m| m.is_recording()) else {
+            return Ok(MicIsolationState {
+                active: false,
+                override_enabled: None,
+            });
+        };
+        let prev = manager.mic_isolation_active();
+        let active = manager.set_mic_isolation_override(override_enabled, pref);
+        let state = MicIsolationState {
+            active,
+            override_enabled: manager.mic_isolation_override(),
+        };
+        (
+            state,
+            prev != active,
+            manager.active_mic_name(),
+            manager.get_state().clone(),
+            manager.mic_error_sender(),
+        )
+    };
+    let (state, changed, active_mic, session, mic_error_sender) = update;
+    let _ = app.emit("mic-isolation-changed", &state);
+    info!(
+        "Live microphone voice isolation updated: active={} override={:?}",
+        state.active, state.override_enabled
+    );
+
+    #[cfg(windows)]
+    if changed {
+        if let Some(mic_name) = active_mic {
+            if let Err(err) = do_mic_swap(&app, &mic_name, &session, &mic_error_sender, None).await
+            {
+                warn!(
+                    "[MIC_ISOLATION] Could not refresh WASAPI stream category on '{}' ({}); DSP gate stays active={}",
+                    mic_name, err, state.active
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (changed, active_mic, session, mic_error_sender);
+
+    Ok(state)
+}
+
+/// Applies an updated saved `mic_isolation` preference immediately to any active recording
+/// that does not have a per-recording manual override.
+pub(crate) async fn apply_saved_mic_isolation_preference<R: Runtime>(
+    app: &AppHandle<R>,
+    preference: MicIsolationPreference,
+) {
+    let _lifecycle = LIFECYCLE_LOCK.lock().await;
+    let update = {
+        let guard = lock_manager();
+        let Some(manager) = guard.as_ref().filter(|m| m.is_recording()) else {
+            return;
+        };
+        if manager.mic_isolation_override().is_some() {
+            return;
+        }
+        let prev = manager.mic_isolation_active();
+        let mic_name = manager.active_mic_name();
+        let active = manager.refresh_mic_isolation(preference, mic_name.as_deref());
+        (
+            MicIsolationState {
+                active,
+                override_enabled: None,
+            },
+            prev != active,
+            mic_name,
+            manager.get_state().clone(),
+            manager.mic_error_sender(),
+        )
+    };
+    let (state, changed, active_mic, session, mic_error_sender) = update;
+    let _ = app.emit("mic-isolation-changed", &state);
+
+    #[cfg(windows)]
+    if changed {
+        if let Some(mic_name) = active_mic {
+            if let Err(err) = do_mic_swap(app, &mic_name, &session, &mic_error_sender, None).await {
+                warn!(
+                    "[MIC_ISOLATION] Could not refresh WASAPI stream category after preference change ({}); DSP stays active={}",
+                    err, state.active
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (changed, active_mic, session, mic_error_sender);
 }

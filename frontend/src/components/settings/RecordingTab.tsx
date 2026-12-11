@@ -1,19 +1,49 @@
 "use client";
 
-import { Mic } from "lucide-react";
+import { Mic, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import { DeviceSelection } from "@/components/DeviceSelection";
 import { Button } from "@/components/ui/button";
+import { useConfig } from "@/contexts/ConfigContext";
 import type { SelectedDevices } from "@/contexts/ConfigContext";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
 import { useDesktopRuntime } from "@/hooks/useDesktopRuntime";
 import { useSwitchAudioDevices } from "@/hooks/useSwitchAudioDevices";
 import { voiceService, errorMessage } from "@/services/voiceService";
-import type { AudioDevice, RecordingPreferences } from "@/types/voice";
+import type {
+  AudioDevice,
+  MicIsolationPreference,
+  RecordingPreferences,
+} from "@/types/voice";
 
 import { SettingsSection, ToggleRow } from "./SettingsParts";
+
+const VOICE_ISOLATION_OPTIONS: {
+  value: MicIsolationPreference;
+  label: string;
+  detail: string;
+}[] = [
+  {
+    detail:
+      "Isolates your voice on headsets and Bluetooth mics during calls; stays open-room on laptop/webcam mics and in-person meetings.",
+    label: "Auto (Recommended)",
+    value: "auto",
+  },
+  {
+    detail:
+      "Always applies WebRTC noise suppression, Windows Voice Clarity, and close-mic gating to block background office voices.",
+    label: "Always on",
+    value: "on",
+  },
+  {
+    detail:
+      "Open room capture with no noise gate or suppression, so coworkers and conference table voices are picked up freely.",
+    label: "Off (Open room)",
+    value: "off",
+  },
+];
 
 /** Settings → Recording: the default mic and call / system audio source, with a live level test. */
 export function RecordingTab() {
@@ -68,8 +98,91 @@ export function RecordingTab() {
           <div className="h-32 animate-pulse rounded-lg bg-muted/40" />
         )}
       </SettingsSection>
+      <VoiceIsolationSetting
+        isRecording={isRecording && !isStopping}
+        disabled={isStopping}
+        onSaved={(pref) =>
+          setPreferences((prev) =>
+            prev ? { ...prev, mic_isolation: pref } : prev
+          )
+        }
+      />
       <MeetingFocusSetting locked={isRecording || isStopping} />
     </div>
+  );
+}
+
+function VoiceIsolationSetting({
+  isRecording,
+  disabled,
+  onSaved,
+}: {
+  isRecording: boolean;
+  disabled: boolean;
+  onSaved: (pref: MicIsolationPreference) => void;
+}) {
+  const { micIsolationPref, saveMicIsolationPref } = useConfig();
+  const [saving, setSaving] = useState(false);
+
+  async function select(next: MicIsolationPreference) {
+    if (next === micIsolationPref) {
+      return;
+    }
+
+    setSaving(true);
+
+    try {
+      await saveMicIsolationPref(next);
+      onSaved(next);
+    } catch (error) {
+      toast.error("Couldn’t save voice isolation", {
+        description: errorMessage(error),
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <SettingsSection
+      title="Voice Isolation"
+      icon={<ShieldCheck className="h-5 w-5" />}
+      description="Filters out background office voices on your microphone. You can also toggle it live from the bottom audio bar during any recording."
+    >
+      <div className="space-y-2">
+        {VOICE_ISOLATION_OPTIONS.map((option) => {
+          const selected = micIsolationPref === option.value;
+
+          return (
+            <button
+              key={option.value}
+              type="button"
+              aria-pressed={selected}
+              disabled={disabled || saving}
+              onClick={() => void select(option.value)}
+              className={`block w-full rounded-md border px-3 py-2.5 text-left transition-colors disabled:pointer-events-none disabled:opacity-50 ${
+                selected
+                  ? "border-foreground/30 bg-secondary/70"
+                  : "border-border hover:bg-muted/40"
+              }`}
+            >
+              <p className="text-sm font-medium text-foreground">
+                {option.label}
+              </p>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {option.detail}
+              </p>
+            </button>
+          );
+        })}
+      </div>
+      {isRecording && (
+        <p role="status" className="text-xs text-muted-foreground">
+          Applies immediately to the active recording unless overridden from the
+          bottom audio bar.
+        </p>
+      )}
+    </SettingsSection>
   );
 }
 

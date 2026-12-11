@@ -33,6 +33,7 @@ import type {
   MeetingTitleUpdatedEvent,
   MeetingTranscriptsPage,
   MicDeviceSwitchedEvent,
+  MicIsolationState,
   MicRecoveryExhaustedEvent,
   MicSwapFailedEvent,
   OutlookConnection,
@@ -149,6 +150,10 @@ export const voiceService = {
     invoke<void>("switch_recording_devices", {
       micDeviceName,
       systemDeviceName,
+    }),
+  setRecordingMicIsolation: (overrideEnabled: boolean | null) =>
+    invoke<MicIsolationState>("set_recording_mic_isolation", {
+      overrideEnabled,
     }),
 
   // --- Voice settings ----------------------------------------------------
@@ -376,6 +381,8 @@ export const voiceService = {
     on("final-transcript-status", cb),
   onMicDeviceSwitched: (cb: (p: MicDeviceSwitchedEvent) => void) =>
     on("mic-device-switched", cb),
+  onMicIsolationChanged: (cb: (p: MicIsolationState) => void) =>
+    on("mic-isolation-changed", cb),
   onMicUnavailable: (cb: () => void) => on<null>("mic-unavailable", () => cb()),
   onMicSwapFailed: (cb: (p: MicSwapFailedEvent) => void) =>
     on("mic-swap-failed", cb),

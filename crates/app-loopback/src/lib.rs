@@ -87,6 +87,48 @@ impl AppLoopbackCapture {
     pub fn stop(self) {}
 }
 
+/// Negotiated format of a live Windows WASAPI microphone stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicStreamInfo {
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub communications_mode: bool,
+}
+
+/// A running Windows WASAPI microphone capture with selectable stream category
+/// (`AudioCategory_Communications` for Windows 11 Voice Clarity / headset isolation, or
+/// `AudioCategory_Other` for open-room capture). Delivers mono `f32` packets at the device's
+/// negotiated `sample_rate`.
+pub struct WasapiMicCapture {
+    pub info: MicStreamInfo,
+    // Held only for its Drop, which stops and joins the capture thread.
+    _inner: imp::Capture,
+}
+
+impl WasapiMicCapture {
+    /// Opens a Windows WASAPI capture endpoint matching `device_name` (or the default input
+    /// when `None`). When `communications_mode` is true, requests `AudioCategory_Communications`
+    /// via `IAudioClient2::SetClientProperties` before initialization so Windows 11 Voice Clarity
+    /// and hardware communications APOs engage natively.
+    pub fn start(
+        device_name: Option<String>,
+        communications_mode: bool,
+        on_samples: impl FnMut(&[f32]) + Send + 'static,
+        on_error: impl FnMut(String) + Send + 'static,
+    ) -> Result<WasapiMicCapture, AppLoopbackError> {
+        imp::Capture::start_microphone(device_name, communications_mode, on_samples, on_error).map(
+            |(inner, info)| WasapiMicCapture {
+                info,
+                _inner: inner,
+            },
+        )
+    }
+
+    /// Stops the stream and joins the capture thread (consuming `self` drops it).
+    pub fn stop(self) {}
+}
+
 /// One Toolhelp32 process entry.
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone)]
@@ -150,22 +192,32 @@ fn downmix_stereo_f32le(bytes: &[u8], out: &mut Vec<f32>) {
 }
 
 /// Decodes interleaved little-endian PCM frames across `channels` into mono `f32` samples.
+/// When `max_channels` is set (e.g. `Some(2)` for microphone arrays), only the first
+/// `min(channels, max_channels)` channels are averaged so beamforming reference channels
+/// cannot cancel speech.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn decode_to_mono_f32(bytes: &[u8], channels: usize, format: PcmFormat, out: &mut Vec<f32>) {
+fn decode_to_mono_f32_limited(
+    bytes: &[u8],
+    channels: usize,
+    max_channels: Option<usize>,
+    format: PcmFormat,
+    out: &mut Vec<f32>,
+) {
     out.clear();
     if channels == 0 {
         return;
     }
+    let effective = max_channels.map_or(channels, |cap| channels.min(cap).max(1));
     let sample_bytes = match format {
         PcmFormat::F32 | PcmFormat::I32 => 4,
         PcmFormat::I24 => 3,
         PcmFormat::I16 => 2,
     };
     let frame_bytes = channels * sample_bytes;
-    let inv_channels = 1.0 / channels as f32;
+    let inv_channels = 1.0 / effective as f32;
     for frame in bytes.chunks_exact(frame_bytes) {
         let mut sum = 0.0f32;
-        for ch in frame.chunks_exact(sample_bytes) {
+        for ch in frame.chunks_exact(sample_bytes).take(effective) {
             let sample = match format {
                 PcmFormat::F32 => f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]),
                 PcmFormat::I16 => f32::from(i16::from_le_bytes([ch[0], ch[1]])) / 32_768.0,
@@ -182,6 +234,12 @@ fn decode_to_mono_f32(bytes: &[u8], channels: usize, format: PcmFormat, out: &mu
         }
         out.push(sum * inv_channels);
     }
+}
+
+/// Decodes interleaved little-endian PCM frames across all `channels` into mono `f32` samples.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_to_mono_f32(bytes: &[u8], channels: usize, format: PcmFormat, out: &mut Vec<f32>) {
+    decode_to_mono_f32_limited(bytes, channels, None, format, out);
 }
 
 /// Linearly resamples mono `input` from `src_rate` to `dst_rate`.

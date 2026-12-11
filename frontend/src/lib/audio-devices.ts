@@ -86,6 +86,39 @@ export function connectedSelection(
   return value && devices.some((d) => deviceValue(d) === value) ? value : null;
 }
 
+const HEADSET_KEYWORDS = [
+  "headset",
+  "jabra",
+  "airpods",
+  "earpods",
+  "bluetooth",
+  "wireless",
+  "hands-free",
+  "bose",
+  "sony",
+  "beats",
+  "buds",
+  "galaxy",
+  "poly",
+  "plantronics",
+  "sennheiser",
+  "epos",
+  "logi zone",
+  "shokz",
+  "aftershokz",
+];
+
+/** Mirrors Rust `mic_processing::is_headset_mic` for live UI status hints. */
+export function isHeadsetMic(name: string | null | undefined): boolean {
+  if (!name) {
+    return false;
+  }
+
+  const lower = name.toLowerCase();
+
+  return HEADSET_KEYWORDS.some((needle) => lower.includes(needle));
+}
+
 export function inputDevices(devices: AudioDevice[]): AudioDevice[] {
   return devices.filter((d) => d.device_type === "Input");
 }

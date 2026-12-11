@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_store::StoreExt;
 
+use super::mic_processing::MicIsolationPreference;
+
 const STORE_FILE: &str = "recording_preferences.json";
 const STORE_KEY: &str = "preferences";
 const RECORDINGS_FOLDER_NAME: &str = "Peacockery Meetily";
@@ -18,6 +20,8 @@ pub struct RecordingPreferences {
     pub preferred_mic_device: Option<String>,
     #[serde(default)]
     pub preferred_system_device: Option<String>,
+    #[serde(default)]
+    pub mic_isolation: MicIsolationPreference,
 }
 
 /// `<Music>\Peacockery Meetily`, or `<app data>\recordings` when the Music known folder
@@ -43,6 +47,7 @@ fn default_preferences<R: Runtime>(app: &AppHandle<R>) -> RecordingPreferences {
         save_folder: default_recordings_folder(app),
         preferred_mic_device: None,
         preferred_system_device: None,
+        mic_isolation: MicIsolationPreference::Auto,
     }
 }
 
@@ -119,11 +124,17 @@ pub async fn set_recording_preferences<R: Runtime>(
         .save()
         .map_err(|e| format!("Failed to save recording preferences: {}", e))?;
     allow_recordings_folder(&app);
+    super::recording_commands::apply_saved_mic_isolation_preference(
+        &app,
+        preferences.mic_isolation,
+    )
+    .await;
     info!(
-        "Saved recording preferences: save_folder={:?}, mic={:?}, system={:?}",
+        "Saved recording preferences: save_folder={:?}, mic={:?}, system={:?}, mic_isolation={:?}",
         preferences.save_folder,
         preferences.preferred_mic_device,
-        preferences.preferred_system_device
+        preferences.preferred_system_device,
+        preferences.mic_isolation
     );
     Ok(())
 }

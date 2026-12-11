@@ -50,6 +50,14 @@ pub async fn start_monitoring<R: Runtime>(
     }
 
     let state = RecordingState::new();
+    let pref = super::recording_preferences::load_recording_preferences(&app).mic_isolation;
+    let isolated = super::mic_processing::resolve_mic_isolation(
+        pref,
+        mic_device.as_deref().map(|d| d.name.as_str()),
+        crate::recording_context::RecordingMode::Online,
+        None,
+    );
+    state.set_mic_isolation(isolated);
     let (sender, receiver) = mpsc::unbounded_channel::<AudioChunk>();
     state.set_audio_sender(sender);
     state.start_recording()?;

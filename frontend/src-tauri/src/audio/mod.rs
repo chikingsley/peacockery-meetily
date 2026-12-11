@@ -11,6 +11,7 @@ pub mod import;
 pub mod journal;
 pub mod level_monitor;
 pub mod levels;
+pub mod mic_processing;
 pub mod pipeline;
 pub mod recording_commands;
 pub mod recording_manager;

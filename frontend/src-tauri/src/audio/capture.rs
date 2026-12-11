@@ -1,6 +1,6 @@
-//! `AudioCapture` runs on the capture callback thread (cpal or the Chrome process loopback):
-//! mono, resample to 48 kHz, mic-only high-pass + EBU R128, then hands an `AudioChunk` to
-//! the pipeline channel.
+//! `AudioCapture` runs on the capture callback thread (Windows WASAPI mic, cpal, or loopback):
+//! mono, resample to 48 kHz, mic-only WebRTC conditioning + live-toggleable voice isolation,
+//! then hands an `AudioChunk` to the pipeline channel.
 
 use log::{debug, error, info, warn};
 use rubato::{
@@ -8,10 +8,11 @@ use rubato::{
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::audio_processing::{audio_to_mono, HighPassFilter, LoudnessNormalizer};
+use super::audio_processing::audio_to_mono;
 use super::devices::AudioDevice;
+use super::mic_processing::MicProcessor;
 use super::pipeline::PIPELINE_SAMPLE_RATE;
 use super::recording_state::{AudioChunk, AudioError, DeviceType, RecordingState};
 
@@ -72,11 +73,12 @@ impl PacketClock {
     }
 }
 
-/// Per-device capture processor, called from the cpal callback.
+/// Per-device capture processor, called from the WASAPI / cpal callback.
 #[derive(Clone)]
 pub struct AudioCapture {
     clock: PacketClock,
     clock_origin: Option<cpal::StreamInstant>,
+    monotonic_origin: Option<Instant>,
     device: Arc<AudioDevice>,
     state: Arc<RecordingState>,
     sample_rate: u32,
@@ -87,10 +89,8 @@ pub struct AudioCapture {
     /// Persistent resampler (one per stream) so energy is preserved across chunks.
     resampler: Arc<Mutex<Option<SincFixedIn<f32>>>>,
     resampler_input_buffer: Arc<Mutex<Vec<f32>>>,
-    /// Microphone only.
-    high_pass_filter: Arc<Mutex<Option<HighPassFilter>>>,
-    /// Microphone only: EBU R128 to -23 LUFS.
-    normalizer: Arc<Mutex<Option<LoudnessNormalizer>>>,
+    /// Microphone only: WebRTC HPF/NS + live-toggleable adaptive close-mic gate + peak limiter.
+    mic_processor: Arc<Mutex<Option<MicProcessor>>>,
     /// Optional recovery channel for runtime capture failures (mic and system).
     stream_error_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
@@ -117,16 +117,10 @@ impl AudioCapture {
             }
         );
 
-        let (high_pass_filter, normalizer) = if device_type == DeviceType::Microphone {
-            let normalizer = LoudnessNormalizer::new(1, PIPELINE_SAMPLE_RATE)
-                .map_err(|e| warn!("Mic loudness normalizer disabled: {}", e))
-                .ok();
-            (
-                Some(HighPassFilter::new(PIPELINE_SAMPLE_RATE, 80.0)),
-                normalizer,
-            )
+        let mic_processor = if device_type == DeviceType::Microphone {
+            Some(MicProcessor::new(state.mic_isolation_flag()))
         } else {
-            (None, None)
+            None
         };
 
         let resampler = if needs_resampling {
@@ -138,6 +132,7 @@ impl AudioCapture {
         Self {
             clock: PacketClock::default(),
             clock_origin: None,
+            monotonic_origin: None,
             device,
             state,
             sample_rate,
@@ -149,8 +144,7 @@ impl AudioCapture {
             resampler_input_buffer: Arc::new(Mutex::new(Vec::with_capacity(
                 RESAMPLER_CHUNK_SIZE * 2,
             ))),
-            high_pass_filter: Arc::new(Mutex::new(high_pass_filter)),
-            normalizer: Arc::new(Mutex::new(normalizer)),
+            mic_processor: Arc::new(Mutex::new(mic_processor)),
             stream_error_tx: None,
         }
     }
@@ -210,6 +204,38 @@ impl AudioCapture {
         self.process_audio_data(data);
     }
 
+    /// Mono microphone packet from the Windows WASAPI capture thread (already downmixed to mono).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn process_mono_mic_packet(&mut self, samples: &[f32]) {
+        if self.device_type == DeviceType::Microphone && !samples.is_empty() {
+            let now = Instant::now();
+            let origin = *self.monotonic_origin.get_or_insert(now);
+            let start = now.saturating_duration_since(origin);
+            let length =
+                Duration::from_secs_f64(samples.len() as f64 / f64::from(self.sample_rate));
+            if let Some(gap) = self
+                .clock
+                .observe(self.state.capture_epoch(), start, length)
+            {
+                let end = self
+                    .state
+                    .get_active_recording_duration()
+                    .unwrap_or_default();
+                if gap.as_secs_f64() <= end + length.as_secs_f64() {
+                    self.state.record_mic_gap(gap);
+                    warn!(
+                        "Microphone capture gap: device={} duration={:.3}s estimated recording interval={:.3}..{:.3}s",
+                        self.device.name,
+                        gap.as_secs_f64(),
+                        (end - gap.as_secs_f64()).max(0.0),
+                        end
+                    );
+                }
+            }
+        }
+        self.process_audio_data(samples);
+    }
+
     fn observe_mic_packet(&mut self, frames: usize, timestamp: cpal::InputStreamTimestamp) {
         let origin = self.clock_origin.get_or_insert(timestamp.capture);
         let Some(start) = timestamp.capture.duration_since(origin) else {
@@ -263,14 +289,12 @@ impl AudioCapture {
         };
 
         if self.device_type == DeviceType::Microphone {
-            if let Ok(mut hpf) = self.high_pass_filter.lock() {
-                if let Some(filter) = hpf.as_mut() {
-                    mono = filter.process(&mono);
-                }
-            }
-            if let Ok(mut normalizer) = self.normalizer.lock() {
-                if let Some(normalizer) = normalizer.as_mut() {
-                    mono = normalizer.normalize_loudness(&mono);
+            if let Ok(mut processor) = self.mic_processor.lock() {
+                if let Some(processor) = processor.as_mut() {
+                    mono = processor.process(&mono);
+                    if mono.is_empty() {
+                        return;
+                    }
                 }
             }
         }

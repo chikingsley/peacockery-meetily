@@ -1,6 +1,6 @@
 //! Non-Windows build: process loopback does not exist.
 
-use crate::{AppLoopbackError, ProcessEntry};
+use crate::{AppLoopbackError, MicStreamInfo, ProcessEntry};
 
 pub(crate) fn windows_build() -> Option<u32> {
     None
@@ -27,6 +27,15 @@ impl Capture {
         _on_samples: impl FnMut(&[f32]) + Send + 'static,
         _on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
+        Err(AppLoopbackError::Unsupported)
+    }
+
+    pub(crate) fn start_microphone(
+        _device_name: Option<String>,
+        _communications_mode: bool,
+        _on_samples: impl FnMut(&[f32]) + Send + 'static,
+        _on_error: impl FnMut(String) + Send + 'static,
+    ) -> Result<(Capture, MicStreamInfo), AppLoopbackError> {
         Err(AppLoopbackError::Unsupported)
     }
 }

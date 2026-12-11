@@ -7,10 +7,12 @@ import {
   Mic,
   MicOff,
   RefreshCw,
+  ShieldCheck,
   TriangleAlert,
   Volume2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -19,6 +21,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
 import { useConfig } from "@/contexts/ConfigContext";
 import type { SelectedDevices } from "@/contexts/ConfigContext";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
@@ -35,13 +38,18 @@ import {
   deviceLabel,
   deviceValue,
   inputDevices as inputsOf,
+  isHeadsetMic,
   selectionLabel,
   shortHardwareName,
   systemDevices as systemsOf,
 } from "@/lib/audio-devices";
-import { voiceService } from "@/services/voiceService";
+import { errorMessage, voiceService } from "@/services/voiceService";
 import { ALL_SYSTEM_DEVICE, CHROME_APP_DEVICE } from "@/types/voice";
-import type { AudioDevice, AudioLevels } from "@/types/voice";
+import type {
+  AudioDevice,
+  AudioLevels,
+  MicIsolationPreference,
+} from "@/types/voice";
 
 const LED_SEGMENTS = [
   { id: "led-0", zone: "ok" },
@@ -155,12 +163,150 @@ function DeviceOptionRow({
   );
 }
 
+const ISOLATION_MODES: { value: MicIsolationPreference; label: string }[] = [
+  { label: "Auto", value: "auto" },
+  { label: "On", value: "on" },
+  { label: "Off", value: "off" },
+];
+
+function VoiceIsolationPopoverRow({
+  activeMicName,
+  devices,
+  isRecording,
+  isolationBusy,
+  micIsolationActive,
+  micIsolationOverride,
+  micIsolationPref,
+  selectedMicDevice,
+  onResetAuto,
+  onSelectPref,
+  onToggleLive,
+}: {
+  activeMicName: string | null;
+  devices: AudioDevice[];
+  isRecording: boolean;
+  isolationBusy: boolean;
+  micIsolationActive: boolean;
+  micIsolationOverride: boolean | null;
+  micIsolationPref: MicIsolationPreference;
+  selectedMicDevice: string | null;
+  onResetAuto: () => void;
+  onSelectPref: (pref: MicIsolationPreference) => void;
+  onToggleLive: (enabled: boolean) => void;
+}) {
+  const effectiveMicName =
+    activeMicName ??
+    (selectedMicDevice ? selectionLabel(selectedMicDevice, devices) : null);
+
+  const autoForHeadset = isHeadsetMic(effectiveMicName);
+
+  const idleSubtitle =
+    micIsolationPref === "on"
+      ? "Always blocks background office voices"
+      : micIsolationPref === "off"
+        ? "Open room · captures everyone nearby"
+        : effectiveMicName
+          ? autoForHeadset
+            ? `Auto · On for ${shortHardwareName(effectiveMicName)}`
+            : `Auto · Open room on ${shortHardwareName(effectiveMicName)}`
+          : "Auto · On for headsets, off for room mics";
+
+  const liveSubtitle =
+    micIsolationOverride === null
+      ? micIsolationPref === "auto"
+        ? micIsolationActive
+          ? "Auto · Isolated for headset"
+          : "Auto · Open room"
+        : micIsolationActive
+          ? "Always on"
+          : "Off (open room)"
+      : micIsolationActive
+        ? "On for this recording"
+        : "Off for this recording (open room)";
+
+  if (isRecording) {
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/30 px-2.5 py-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <ShieldCheck
+              className={`size-3.5 shrink-0 ${
+                micIsolationActive ? "text-success" : "text-muted-foreground"
+              }`}
+            />
+            <span className="text-xs font-medium text-foreground">
+              Voice isolation
+            </span>
+            {micIsolationOverride !== null && (
+              <button
+                type="button"
+                disabled={isolationBusy}
+                onClick={onResetAuto}
+                className="text-xs font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline disabled:opacity-50"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+          <p className="truncate text-xs text-muted-foreground">
+            {liveSubtitle}
+          </p>
+        </div>
+        <Switch
+          checked={micIsolationActive}
+          disabled={isolationBusy}
+          onCheckedChange={onToggleLive}
+          aria-label="Voice isolation"
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/30 px-2.5 py-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+          <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" />
+          Voice isolation
+        </span>
+        <div className="inline-flex rounded-md border bg-background p-0.5">
+          {ISOLATION_MODES.map((option) => {
+            const active = micIsolationPref === option.value;
+
+            return (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={active}
+                disabled={isolationBusy}
+                onClick={() => onSelectPref(option.value)}
+                className={`rounded px-2 py-0.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                  active
+                    ? "bg-secondary text-foreground shadow-2xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <p className="truncate text-xs text-muted-foreground">{idleSubtitle}</p>
+    </div>
+  );
+}
+
 function AudioSourcesPopoverBody({
   activeMicName,
   devices,
   isRecording,
+  isolationBusy,
   loadError,
   micError,
+  micIsolationActive,
+  micIsolationOverride,
+  micIsolationPref,
   popoverMicRef,
   popoverSysRef,
   refreshing,
@@ -169,14 +315,21 @@ function AudioSourcesPopoverBody({
   systemSilentSeconds,
   systemWarning,
   onRefresh,
+  onResetAutoIsolation,
+  onSelectIsolationPref,
   onSelectMic,
   onSelectSystem,
+  onToggleLiveIsolation,
 }: {
   activeMicName: string | null;
   devices: AudioDevice[];
   isRecording: boolean;
+  isolationBusy: boolean;
   loadError: string | null;
   micError: boolean;
+  micIsolationActive: boolean;
+  micIsolationOverride: boolean | null;
+  micIsolationPref: MicIsolationPreference;
   popoverMicRef: React.RefObject<HTMLDivElement | null>;
   popoverSysRef: React.RefObject<HTMLDivElement | null>;
   refreshing: boolean;
@@ -185,8 +338,11 @@ function AudioSourcesPopoverBody({
   systemSilentSeconds: number;
   systemWarning: boolean;
   onRefresh: () => void;
+  onResetAutoIsolation: () => void;
+  onSelectIsolationPref: (pref: MicIsolationPreference) => void;
   onSelectMic: (device: string | null) => void;
   onSelectSystem: (device: string | null) => void;
+  onToggleLiveIsolation: (enabled: boolean) => void;
 }) {
   const inputDevices = useMemo(() => inputsOf(devices), [devices]);
   const outputDevices = useMemo(() => systemsOf(devices), [devices]);
@@ -342,6 +498,19 @@ function AudioSourcesPopoverBody({
             );
           })}
         </div>
+        <VoiceIsolationPopoverRow
+          activeMicName={activeMicName}
+          devices={devices}
+          isRecording={isRecording}
+          isolationBusy={isolationBusy}
+          micIsolationActive={micIsolationActive}
+          micIsolationOverride={micIsolationOverride}
+          micIsolationPref={micIsolationPref}
+          selectedMicDevice={selectedDevices.micDevice}
+          onResetAuto={onResetAutoIsolation}
+          onSelectPref={onSelectIsolationPref}
+          onToggleLive={onToggleLiveIsolation}
+        />
       </div>
 
       <Separator />
@@ -423,13 +592,23 @@ export function LiveAudioStrip({
   isPaused: boolean;
 }) {
   const desktop = useDesktopRuntime();
-  const { selectedDevices } = useConfig();
-  const { activeMicName, micUnavailable } = useRecordingState();
+
+  const { micIsolationPref, saveMicIsolationPref, selectedDevices } =
+    useConfig();
+
+  const {
+    activeMicName,
+    micIsolationActive,
+    micIsolationOverride,
+    micUnavailable,
+  } = useRecordingState();
+
   const { switchAudioDevices, switching } = useSwitchAudioDevices();
 
   const [open, setOpen] = useState(false);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+  const [isolationBusy, setIsolationBusy] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [systemSilentSeconds, setSystemSilentSeconds] = useState(0);
 
@@ -541,9 +720,60 @@ export function LiveAudioStrip({
     "system"
   );
 
+  const handleToggleLiveIsolation = useCallback(async (enabled: boolean) => {
+    setIsolationBusy(true);
+
+    try {
+      await voiceService.setRecordingMicIsolation(enabled);
+    } catch (error) {
+      toast.error("Couldn't change voice isolation", {
+        description: errorMessage(error),
+      });
+    } finally {
+      setIsolationBusy(false);
+    }
+  }, []);
+
+  const handleResetAutoIsolation = useCallback(async () => {
+    setIsolationBusy(true);
+
+    try {
+      await voiceService.setRecordingMicIsolation(null);
+    } catch (error) {
+      toast.error("Couldn't reset voice isolation", {
+        description: errorMessage(error),
+      });
+    } finally {
+      setIsolationBusy(false);
+    }
+  }, []);
+
+  const handleSelectIsolationPref = useCallback(
+    async (pref: MicIsolationPreference) => {
+      setIsolationBusy(true);
+
+      try {
+        await saveMicIsolationPref(pref);
+      } catch (error) {
+        toast.error("Couldn't save voice isolation setting", {
+          description: errorMessage(error),
+        });
+      } finally {
+        setIsolationBusy(false);
+      }
+    },
+    [saveMicIsolationPref]
+  );
+
   const micTooltip = micError
     ? "No microphone connected — click to choose a mic"
-    : `Microphone: ${activeMicName ?? selectionLabel(selectedDevices.micDevice, devices)} — click to switch`;
+    : `Microphone: ${activeMicName ?? selectionLabel(selectedDevices.micDevice, devices)}${
+        isRecording
+          ? micIsolationActive
+            ? " · Voice isolation on"
+            : " · Open room"
+          : ""
+      } — click to switch`;
 
   const systemTooltip = systemWarning
     ? `No system audio for ${systemSilentSeconds}s (${selectionLabel(selectedDevices.systemDevice, devices)}) — click to switch`
@@ -577,6 +807,12 @@ export function LiveAudioStrip({
               <span className="min-w-0 flex-1 truncate text-xs font-medium">
                 {micLabel}
               </span>
+              {isRecording && !micError && micIsolationActive && (
+                <ShieldCheck
+                  aria-label="Voice isolation active"
+                  className="size-3 shrink-0 text-success"
+                />
+              )}
               <ChevronUp
                 className={`size-3 shrink-0 opacity-50 transition-transform duration-150 ${
                   open ? "rotate-180" : ""
@@ -618,8 +854,12 @@ export function LiveAudioStrip({
           activeMicName={activeMicName}
           devices={devices}
           isRecording={isRecording}
+          isolationBusy={isolationBusy}
           loadError={loadError}
           micError={micError}
+          micIsolationActive={micIsolationActive}
+          micIsolationOverride={micIsolationOverride}
+          micIsolationPref={micIsolationPref}
           popoverMicRef={popoverMicRef}
           popoverSysRef={popoverSysRef}
           refreshing={refreshing}
@@ -628,6 +868,8 @@ export function LiveAudioStrip({
           systemSilentSeconds={systemSilentSeconds}
           systemWarning={systemWarning}
           onRefresh={() => void fetchDevices()}
+          onResetAutoIsolation={() => void handleResetAutoIsolation()}
+          onSelectIsolationPref={(pref) => void handleSelectIsolationPref(pref)}
           onSelectMic={(micDevice) => {
             void switchAudioDevices({ ...selectedDevices, micDevice }, devices);
           }}
@@ -637,6 +879,9 @@ export function LiveAudioStrip({
               devices
             );
           }}
+          onToggleLiveIsolation={(enabled) =>
+            void handleToggleLiveIsolation(enabled)
+          }
         />
       </PopoverContent>
     </Popover>

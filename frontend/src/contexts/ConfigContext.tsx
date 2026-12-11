@@ -11,7 +11,12 @@ import React, {
 } from "react";
 
 import { voiceService } from "@/services/voiceService";
-import type { KeyStatus, VoiceModels, VoiceSettings } from "@/types/voice";
+import type {
+  KeyStatus,
+  MicIsolationPreference,
+  VoiceModels,
+  VoiceSettings,
+} from "@/types/voice";
 
 export interface SelectedDevices {
   micDevice: string | null;
@@ -33,6 +38,8 @@ interface ConfigContextType {
   /** The saved device preferences have been read (or failed to load). */
   devicesReady: boolean;
   setSelectedDevices: (devices: SelectedDevices) => void;
+  micIsolationPref: MicIsolationPreference;
+  saveMicIsolationPref: (pref: MicIsolationPreference) => Promise<void>;
 }
 
 const ConfigContext = createContext<ConfigContextType | undefined>(undefined);
@@ -50,7 +57,20 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     systemDevice: null,
   });
 
+  const [micIsolationPref, setMicIsolationPref] =
+    useState<MicIsolationPreference>("auto");
+
   const [devicesReady, setDevicesReady] = useState(false);
+
+  const saveMicIsolationPref = useCallback(
+    async (pref: MicIsolationPreference) => {
+      const base = await voiceService.getRecordingPreferences();
+      const next = { ...base, mic_isolation: pref };
+      await voiceService.setRecordingPreferences(next);
+      setMicIsolationPref(pref);
+    },
+    []
+  );
 
   const refreshVoiceModels = useCallback(async () => {
     try {
@@ -98,6 +118,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
           micDevice: prefs.preferred_mic_device,
           systemDevice: prefs.preferred_system_device,
         });
+        setMicIsolationPref(prefs.mic_isolation ?? "auto");
         setDevicesReady(true);
       })
       .catch((error) => {
@@ -132,9 +153,11 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const value = useMemo<ConfigContextType>(
     () => ({
       keyStatus,
+      micIsolationPref,
       refreshKeyStatus,
       refreshVoiceModels,
       reloadVoiceSettings,
+      saveMicIsolationPref,
       saveVoiceSettings,
       selectedDevices,
       devicesReady,
@@ -152,6 +175,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
       refreshKeyStatus,
       selectedDevices,
       devicesReady,
+      micIsolationPref,
+      saveMicIsolationPref,
     ]
   );
 

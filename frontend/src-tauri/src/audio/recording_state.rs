@@ -83,11 +83,25 @@ pub struct RecordingState {
     recording_start: Mutex<Option<Instant>>,
     pause_start: Mutex<Option<Instant>>,
     total_pause_duration: Mutex<Duration>,
+    /// Live lock-free toggle for close-mic voice isolation on the active microphone processor.
+    mic_isolation: Arc<AtomicBool>,
 }
 
 impl RecordingState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn mic_isolation_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.mic_isolation)
+    }
+
+    pub fn is_mic_isolation_active(&self) -> bool {
+        self.mic_isolation.load(Ordering::Relaxed)
+    }
+
+    pub fn set_mic_isolation(&self, isolated: bool) {
+        self.mic_isolation.store(isolated, Ordering::Relaxed);
     }
 
     pub fn start_recording(&self) -> Result<()> {

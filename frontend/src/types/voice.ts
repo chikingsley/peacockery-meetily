@@ -110,10 +110,21 @@ export interface RecordingState {
   meeting_id: string | null;
   /** Currently active OS microphone device name while recording; null when unavailable. */
   active_mic_name?: string | null;
+  /** Whether close-mic voice isolation (WebRTC NS + lookahead gate + Windows Comms) is active. */
+  mic_isolation_active?: boolean;
+  /** Per-recording manual override; null means following the saved preference (Auto/On/Off). */
+  mic_isolation_override?: boolean | null;
   recording_duration: number | null;
   /** Present while a recording is running; absent once its stop has begun. */
   local_progress?: LocalProgress;
   active_duration: number | null;
+}
+
+export type MicIsolationPreference = "auto" | "on" | "off";
+
+export interface MicIsolationState {
+  active: boolean;
+  override_enabled: boolean | null;
 }
 
 export interface RecordingPreferences {
@@ -121,6 +132,7 @@ export interface RecordingPreferences {
 
   preferred_mic_device: string | null;
   preferred_system_device: string | null;
+  mic_isolation?: MicIsolationPreference;
 }
 
 // ---------------------------------------------------------------------------

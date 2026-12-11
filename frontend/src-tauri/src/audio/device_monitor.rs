@@ -34,22 +34,7 @@ struct MonitoredMic {
 impl MonitoredMic {
     fn new(name: String) -> Self {
         // Heuristic: Bluetooth and wireless headsets drop out briefly, so they get more grace.
-        let lower = name.to_lowercase();
-        let is_bluetooth = [
-            "airpods",
-            "bluetooth",
-            "wireless",
-            "jabra",
-            "headset",
-            "hands-free",
-            "bose",
-            "sony",
-            "beats",
-            "buds",
-            "galaxy",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle));
+        let is_bluetooth = super::mic_processing::is_headset_mic(&name);
         Self {
             name,
             consecutive_missing: 0,

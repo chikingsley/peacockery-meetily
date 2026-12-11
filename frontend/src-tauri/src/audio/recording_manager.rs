@@ -10,11 +10,13 @@ use tokio::sync::mpsc;
 use super::device_monitor::{AudioDeviceMonitor, MicEvent};
 use super::devices::AudioDevice;
 use super::levels::LevelsCallback;
+use super::mic_processing::{resolve_mic_isolation, MicIsolationPreference};
 use super::pipeline::{AudioPipelineManager, PipelineOutputs, PipelineStats};
 use super::recording_saver::{MeetingTarget, RecordingSaver};
 use super::recording_state::{AudioChunk, RecordingState};
 use super::stream::{AudioStream, AudioStreamManager, SystemSource, SystemStream};
 use crate::live::{channels_for, report_unavailable, LiveConfig, LiveManager, LiveSink};
+use crate::recording_context::RecordingMode;
 
 /// Live transcription for a recording; `client` is `Err(message)` when it cannot run
 /// (no API key …), which is reported on every session's status.
@@ -49,6 +51,8 @@ pub struct RecordingManager {
     system_error_sender: mpsc::UnboundedSender<String>,
     system_error_receiver: Option<mpsc::UnboundedReceiver<String>>,
     active_mic_name: Option<String>,
+    recording_mode: RecordingMode,
+    mic_isolation_override: Option<bool>,
 }
 
 // SAFETY: the cpal streams inside `AudioStreamManager` are only touched through the
@@ -58,15 +62,25 @@ unsafe impl Send for RecordingManager {}
 impl RecordingManager {
     /// Start capture for `target`. On error everything started so far is torn down.
     /// Live sessions connect in the background; start never waits for them.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         target: MeetingTarget,
         microphone_device: Option<Arc<AudioDevice>>,
         follow_default_mic: bool,
+        recording_mode: RecordingMode,
+        mic_isolation_pref: MicIsolationPreference,
         system_source: Option<SystemSource>,
         live: Option<LiveSetup>,
         levels: LevelsCallback,
     ) -> Result<Self> {
         let state = RecordingState::new();
+        let initial_isolated = resolve_mic_isolation(
+            mic_isolation_pref,
+            microphone_device.as_deref().map(|d| d.name.as_str()),
+            recording_mode,
+            None,
+        );
+        state.set_mic_isolation(initial_isolated);
         let (recording_sender, recording_receiver) = mpsc::unbounded_channel::<AudioChunk>();
         let recording_saver = RecordingSaver::start(target.clone(), recording_receiver)?;
         state.start_recording()?;
@@ -94,6 +108,20 @@ impl RecordingManager {
                 return Err(e);
             }
         };
+
+        // Re-resolve in case opening fell back from the preferred headset to a room mic.
+        let active_mic_name = active_mic.as_ref().map(|m| m.name.clone());
+        let resolved_isolated = resolve_mic_isolation(
+            mic_isolation_pref,
+            active_mic_name.as_deref(),
+            recording_mode,
+            None,
+        );
+        state.set_mic_isolation(resolved_isolated);
+        info!(
+            "Microphone voice isolation: active={} (pref={:?}, mode={:?}, mic={:?})",
+            resolved_isolated, mic_isolation_pref, recording_mode, active_mic_name
+        );
 
         let (live_manager, taps) = match live {
             Some(mut setup) => {
@@ -136,7 +164,6 @@ impl RecordingManager {
             },
         );
 
-        let active_mic_name = active_mic.as_ref().map(|m| m.name.clone());
         let (mut device_monitor, device_event_receiver) = AudioDeviceMonitor::new();
         device_monitor.start_monitoring(active_mic, follow_default_mic);
 
@@ -154,6 +181,8 @@ impl RecordingManager {
             system_error_sender,
             system_error_receiver: Some(system_error_receiver),
             active_mic_name,
+            recording_mode,
+            mic_isolation_override: None,
         })
     }
 
@@ -282,6 +311,49 @@ impl RecordingManager {
 
     pub fn active_mic_name(&self) -> Option<String> {
         self.active_mic_name.clone()
+    }
+
+    pub fn recording_mode(&self) -> RecordingMode {
+        self.recording_mode
+    }
+
+    pub fn mic_isolation_active(&self) -> bool {
+        self.state.is_mic_isolation_active()
+    }
+
+    pub fn mic_isolation_override(&self) -> Option<bool> {
+        self.mic_isolation_override
+    }
+
+    pub fn set_mic_isolation_override(
+        &mut self,
+        override_enabled: Option<bool>,
+        preference: MicIsolationPreference,
+    ) -> bool {
+        self.mic_isolation_override = override_enabled;
+        let active = resolve_mic_isolation(
+            preference,
+            self.active_mic_name.as_deref(),
+            self.recording_mode,
+            self.mic_isolation_override,
+        );
+        self.state.set_mic_isolation(active);
+        active
+    }
+
+    pub fn refresh_mic_isolation(
+        &self,
+        preference: MicIsolationPreference,
+        mic_name: Option<&str>,
+    ) -> bool {
+        let active = resolve_mic_isolation(
+            preference,
+            mic_name,
+            self.recording_mode,
+            self.mic_isolation_override,
+        );
+        self.state.set_mic_isolation(active);
+        active
     }
 
     pub fn has_microphone(&self) -> bool {

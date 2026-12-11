@@ -23,6 +23,10 @@ export interface RecordingStateSnapshot {
   meetingId: string | null;
   /** Resolved active OS microphone name while recording; null if unavailable or unknown. */
   activeMicName: string | null;
+  /** True when close-mic voice isolation is currently active on the live mic stream. */
+  micIsolationActive: boolean;
+  /** Per-recording manual override; null means following the saved preference (Auto/On/Off). */
+  micIsolationOverride: boolean | null;
   /** True when capture has no working microphone and is waiting for one to reconnect. */
   micUnavailable: boolean;
   status: RecordingStatus;
@@ -42,6 +46,8 @@ export const INITIAL_RECORDING_STATE: RecordingStateSnapshot = {
   isPaused: false,
   isRecording: false,
   meetingId: null,
+  micIsolationActive: false,
+  micIsolationOverride: null,
   micUnavailable: false,
   recordingDuration: null,
   status: RecordingStatus.IDLE,
@@ -66,6 +72,27 @@ function sameProgress(
     a.write_failed === b.write_failed &&
     a.mic_gap_seconds === b.mic_gap_seconds &&
     a.system_audio_idle === b.system_audio_idle
+  );
+}
+
+function isSameSnapshot(
+  prev: RecordingStateSnapshot,
+  next: RecordingStateSnapshot
+): boolean {
+  return (
+    prev.activeDuration === next.activeDuration &&
+    prev.activeMicName === next.activeMicName &&
+    prev.recordingDuration === next.recordingDuration &&
+    prev.isActive === next.isActive &&
+    prev.isPaused === next.isPaused &&
+    prev.isRecording === next.isRecording &&
+    prev.meetingId === next.meetingId &&
+    prev.micIsolationActive === next.micIsolationActive &&
+    prev.micIsolationOverride === next.micIsolationOverride &&
+    prev.micUnavailable === next.micUnavailable &&
+    prev.status === next.status &&
+    prev.statusMessage === next.statusMessage &&
+    sameProgress(prev.progress, next.progress)
   );
 }
 
@@ -113,23 +140,17 @@ export function reconcileRecordingStateFromBackend(
         ? prev.micUnavailable
         : false;
 
-  if (
-    prev.activeDuration === backend.active_duration &&
-    prev.activeMicName === nextActiveMicName &&
-    prev.recordingDuration === backend.recording_duration &&
-    prev.isActive === backend.is_active &&
-    prev.isPaused === backend.is_paused &&
-    prev.isRecording === backend.is_recording &&
-    prev.meetingId === nextMeetingId &&
-    prev.micUnavailable === nextMicUnavailable &&
-    prev.status === status &&
-    prev.statusMessage === statusMessage &&
-    sameProgress(prev.progress, backend.local_progress)
-  ) {
-    return prev;
-  }
+  const nextMicIsolationActive = backend.is_recording
+    ? (backend.mic_isolation_active ?? prev.micIsolationActive)
+    : false;
 
-  return {
+  const nextMicIsolationOverride = backend.is_recording
+    ? backend.mic_isolation_override === undefined
+      ? prev.micIsolationOverride
+      : backend.mic_isolation_override
+    : null;
+
+  const next: RecordingStateSnapshot = {
     ...prev,
     progress: backend.local_progress,
     activeDuration: backend.active_duration,
@@ -138,11 +159,15 @@ export function reconcileRecordingStateFromBackend(
     isPaused: backend.is_paused,
     isRecording: backend.is_recording,
     meetingId: nextMeetingId,
+    micIsolationActive: nextMicIsolationActive,
+    micIsolationOverride: nextMicIsolationOverride,
     micUnavailable: nextMicUnavailable,
     recordingDuration: backend.recording_duration,
     status,
     statusMessage,
   };
+
+  return isSameSnapshot(prev, next) ? prev : next;
 }
 
 /**
@@ -174,6 +199,8 @@ export function applyRecordingStoppedEvent(
     isPaused: false,
     isRecording: false,
     meetingId: null,
+    micIsolationActive: false,
+    micIsolationOverride: null,
     micUnavailable: false,
     recordingDuration: null,
     status: RecordingStatus.IDLE,

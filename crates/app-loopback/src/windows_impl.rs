@@ -10,8 +10,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use wasapi::{
-    AudioCaptureClient, AudioClient, Device, DeviceEnumerator, Direction, SampleType, StreamMode,
-    WaveFormat,
+    AudioCaptureClient, AudioClient, AudioClientProperties, Device, DeviceEnumerator, Direction,
+    SampleType, StreamCategory, StreamMode, WaveFormat,
 };
 use windows::core::PCWSTR;
 use windows::Wdk::System::SystemServices::RtlGetVersion;
@@ -28,8 +28,8 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::{
-    decode_to_mono_f32, downmix_stereo_f32le, mix_endpoint_queues, resample_linear,
-    AppLoopbackError, PcmFormat, ProcessEntry, SAMPLE_RATE,
+    decode_to_mono_f32, decode_to_mono_f32_limited, downmix_stereo_f32le, mix_endpoint_queues,
+    resample_linear, AppLoopbackError, MicStreamInfo, PcmFormat, ProcessEntry, SAMPLE_RATE,
 };
 
 /// Stereo f32 frame size of the requested stream format.
@@ -115,6 +115,55 @@ impl Capture {
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
         Self::start_all_endpoints(on_samples, on_error)
+    }
+
+    pub(crate) fn start_microphone(
+        device_name: Option<String>,
+        communications_mode: bool,
+        on_samples: impl FnMut(&[f32]) + Send + 'static,
+        on_error: impl FnMut(String) + Send + 'static,
+    ) -> Result<(Capture, MicStreamInfo), AppLoopbackError> {
+        // SAFETY: CreateEventW returns an owned handle or an error.
+        let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .map(|handle| Arc::new(OwnedHandle(handle)))
+            .map_err(|e| AppLoopbackError::Thread(format!("CreateEventW: {e}")))?;
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<MicStreamInfo, AppLoopbackError>>(1);
+        let thread_stop = Arc::clone(&stop_event);
+        let thread = thread::Builder::new()
+            .name("wasapi-mic".to_string())
+            .spawn(move || {
+                microphone_thread(
+                    device_name,
+                    communications_mode,
+                    thread_stop,
+                    ready_tx,
+                    on_samples,
+                    on_error,
+                )
+            })
+            .map_err(|e| AppLoopbackError::Thread(e.to_string()))?;
+
+        let capture = Capture {
+            stop_event,
+            thread: Some(thread),
+        };
+        match ready_rx.recv_timeout(ACTIVATION_TIMEOUT) {
+            Ok(Ok(info)) => Ok((capture, info)),
+            Ok(Err(e)) => Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut capture = capture;
+                capture.signal_stop();
+                drop(capture.thread.take());
+                Err(AppLoopbackError::Activation(format!(
+                    "microphone did not start within {} s",
+                    ACTIVATION_TIMEOUT.as_secs()
+                )))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(AppLoopbackError::Thread(
+                "microphone capture thread exited during setup".into(),
+            )),
+        }
     }
 
     fn start_process(
@@ -619,6 +668,229 @@ fn drain(
         }
         mono.clear();
         downmix_stereo_f32le(&bytes[..read as usize * BLOCK_ALIGN], mono);
+        on_samples(mono);
+    }
+}
+
+struct MicStream {
+    client: AudioClient,
+    capture: AudioCaptureClient,
+    event: wasapi::Handle,
+    info: MicStreamInfo,
+    format: PcmFormat,
+    block_align: usize,
+}
+
+fn find_capture_device(
+    enumerator: &DeviceEnumerator,
+    requested_name: Option<&str>,
+) -> Result<(Device, String), AppLoopbackError> {
+    let activation = |e: wasapi::WasapiError| AppLoopbackError::Activation(e.to_string());
+    if let Some(raw) = requested_name {
+        let base = raw.trim().trim_end_matches(" (input)").trim();
+        let collection = enumerator
+            .get_device_collection(Direction::Capture)
+            .map_err(activation)?;
+        let count = collection.get_nbr_devices().map_err(activation)?;
+        for idx in 0..count {
+            let Ok(device) = collection.get_device_at_index(idx) else {
+                continue;
+            };
+            let Ok(name) = device.get_friendlyname() else {
+                continue;
+            };
+            if name == base {
+                return Ok((device, name));
+            }
+        }
+        return Err(AppLoopbackError::Activation(format!(
+            "Microphone '{}' not found",
+            base
+        )));
+    }
+    let device = enumerator
+        .get_default_device(Direction::Capture)
+        .map_err(activation)?;
+    let name = device
+        .get_friendlyname()
+        .unwrap_or_else(|_| "Default Microphone".into());
+    Ok((device, name))
+}
+
+fn open_microphone_stream(
+    device_name: Option<&str>,
+    communications_mode: bool,
+) -> Result<MicStream, AppLoopbackError> {
+    let activation = |e: wasapi::WasapiError| AppLoopbackError::Activation(e.to_string());
+    let enumerator = DeviceEnumerator::new().map_err(activation)?;
+    let (device, friendly_name) = find_capture_device(&enumerator, device_name)?;
+    let mut client = device.get_iaudioclient().map_err(activation)?;
+
+    let category = if communications_mode {
+        StreamCategory::Communications
+    } else {
+        StreamCategory::Other
+    };
+    let props = AudioClientProperties::new().set_category(category);
+    let effective_comms = match client.set_properties(props) {
+        Ok(()) => {
+            log::info!(
+                "[WasapiMic] Set stream category {:?} on '{}'",
+                category,
+                friendly_name
+            );
+            communications_mode
+        }
+        Err(e) => {
+            log::warn!(
+                "[WasapiMic] SetClientProperties({:?}) failed on '{}' ({}); continuing with default stream category",
+                category,
+                friendly_name,
+                e
+            );
+            false
+        }
+    };
+
+    let mix = client.get_mixformat().map_err(activation)?;
+    let format = pcm_format_of(&mix).map_err(AppLoopbackError::Activation)?;
+    let sample_rate = mix.get_samplespersec();
+    let channels = mix.get_nchannels();
+    let block_align = mix.get_blockalign() as usize;
+
+    let mode = StreamMode::EventsShared {
+        autoconvert: false,
+        buffer_duration_hns: BUFFER_DURATION_HNS,
+    };
+    client
+        .initialize_client(&mix, Direction::Capture, mode, None)
+        .map_err(activation)?;
+    let event = client.set_get_eventhandle().map_err(activation)?;
+    let capture = client.get_audiocaptureclient().map_err(activation)?;
+    client.start_stream().map_err(activation)?;
+
+    Ok(MicStream {
+        client,
+        capture,
+        event,
+        info: MicStreamInfo {
+            device_name: friendly_name,
+            sample_rate,
+            channels,
+            communications_mode: effective_comms,
+        },
+        format,
+        block_align,
+    })
+}
+
+fn microphone_thread(
+    device_name: Option<String>,
+    communications_mode: bool,
+    stop_event: Arc<OwnedHandle>,
+    ready_tx: mpsc::SyncSender<Result<MicStreamInfo, AppLoopbackError>>,
+    mut on_samples: impl FnMut(&[f32]),
+    mut on_error: impl FnMut(String),
+) {
+    if let Err(e) = wasapi::initialize_mta().ok() {
+        let _ = ready_tx.send(Err(AppLoopbackError::Activation(format!(
+            "CoInitializeEx(MTA): {e}"
+        ))));
+        return;
+    }
+    match open_microphone_stream(device_name.as_deref(), communications_mode) {
+        Err(e) => {
+            let _ = ready_tx.send(Err(e));
+        }
+        Ok(stream) => {
+            let info = stream.info.clone();
+            if ready_tx.send(Ok(info)).is_ok() {
+                if let Err(message) = run_microphone_loop(&stream, &stop_event, &mut on_samples) {
+                    on_error(message);
+                }
+            }
+            let _ = stream.client.stop_stream();
+            drop(stream);
+        }
+    }
+    wasapi::deinitialize();
+}
+
+fn run_microphone_loop(
+    stream: &MicStream,
+    stop_event: &OwnedHandle,
+    on_samples: &mut impl FnMut(&[f32]),
+) -> Result<(), String> {
+    const STOP: WAIT_EVENT = WAIT_OBJECT_0;
+    const PACKET_READY: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
+
+    let handles = [stop_event.0, stream.event.as_handle()];
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut mono: Vec<f32> = Vec::new();
+    loop {
+        // SAFETY: both handles stay open for the duration of the wait.
+        let woke = unsafe { WaitForMultipleObjects(&handles, false, IDLE_WAIT_MS) };
+        match woke {
+            STOP => return Ok(()),
+            w if w == PACKET_READY || w == WAIT_TIMEOUT => {
+                drain_mic(stream, &mut bytes, &mut mono, on_samples)?
+            }
+            other => {
+                // SAFETY: reads the calling thread's last-error value.
+                let error = unsafe { GetLastError() };
+                return Err(format!(
+                    "WaitForMultipleObjects returned {:#x}: {error:?}",
+                    other.0
+                ));
+            }
+        }
+    }
+}
+
+fn drain_mic(
+    stream: &MicStream,
+    bytes: &mut Vec<u8>,
+    mono: &mut Vec<f32>,
+    on_samples: &mut impl FnMut(&[f32]),
+) -> Result<(), String> {
+    if stream.block_align == 0 {
+        return Ok(());
+    }
+    loop {
+        let frames = stream
+            .capture
+            .get_next_packet_size()
+            .map_err(|e| format!("GetNextPacketSize: {e}"))?
+            .unwrap_or(0) as usize;
+        if frames == 0 {
+            return Ok(());
+        }
+        let needed = frames * stream.block_align;
+        if bytes.len() < needed {
+            bytes.resize(needed, 0);
+        }
+        let (read, info) = stream
+            .capture
+            .read_from_device(&mut bytes[..needed])
+            .map_err(|e| format!("microphone read: {e}"))?;
+        if read == 0 {
+            return Ok(());
+        }
+        if info.flags.silent {
+            // Keep the mic master clock advancing with explicit digital silence.
+            mono.clear();
+            mono.resize(read as usize, 0.0);
+        } else {
+            let byte_len = read as usize * stream.block_align;
+            // Limit multi-channel arrays to first 2 channels to avoid anti-phase reference cancel.
+            decode_to_mono_f32_limited(
+                &bytes[..byte_len],
+                usize::from(stream.info.channels),
+                Some(2),
+                stream.format,
+                mono,
+            );
+        }
         on_samples(mono);
     }
 }
