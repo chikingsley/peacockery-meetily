@@ -124,11 +124,6 @@ pub async fn set_recording_preferences<R: Runtime>(
         .save()
         .map_err(|e| format!("Failed to save recording preferences: {}", e))?;
     allow_recordings_folder(&app);
-    super::recording_commands::apply_saved_mic_isolation_preference(
-        &app,
-        preferences.mic_isolation,
-    )
-    .await;
     info!(
         "Saved recording preferences: save_folder={:?}, mic={:?}, system={:?}, mic_isolation={:?}",
         preferences.save_folder,
@@ -136,6 +131,11 @@ pub async fn set_recording_preferences<R: Runtime>(
         preferences.preferred_system_device,
         preferences.mic_isolation
     );
+    super::recording_commands::apply_saved_mic_isolation_preference(
+        &app,
+        preferences.mic_isolation,
+    )
+    .await?;
     Ok(())
 }
 

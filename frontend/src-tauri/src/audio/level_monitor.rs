@@ -65,9 +65,9 @@ pub async fn start_monitoring<R: Runtime>(
     state.start_recording()?;
 
     let mic = match mic_device {
-        Some(device) => {
-            Some(AudioStream::create(device, state.clone(), DeviceType::Microphone).await?)
-        }
+        Some(device) => Some(
+            AudioStream::create(device, state.clone(), DeviceType::Microphone, isolated).await?,
+        ),
         None => None,
     };
     let system = match &system_source {

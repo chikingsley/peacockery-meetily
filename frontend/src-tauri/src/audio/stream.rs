@@ -2,6 +2,7 @@ use anyhow::Result;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{Device, Stream, SupportedStreamConfig};
 use log::{error, info, warn};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,10 @@ enum StreamHandle {
 pub struct AudioStream {
     device: Arc<AudioDevice>,
     stream: StreamHandle,
+    /// Per-stream isolation policy flag shared solely with this microphone stream's `AudioCapture`.
+    /// Strictly immutable on Windows (where isolation toggles reopen the stream); updated in place
+    /// on non-Windows only for the currently installed active stream.
+    mic_isolated: Option<Arc<AtomicBool>>,
 }
 
 // SAFETY: cpal's WASAPI/ALSA streams and WasapiMicCapture are only paused and dropped through
@@ -34,28 +39,38 @@ impl AudioStream {
         device: Arc<AudioDevice>,
         state: Arc<RecordingState>,
         device_type: DeviceType,
+        isolated: bool,
     ) -> Result<Self> {
-        Self::create_with_error(device, state, device_type, None).await
+        Self::create_with_error(device, state, device_type, isolated, None).await
     }
 
-    /// Open and start a capture stream with an optional recovery channel for stream errors.
+    /// Open and start a capture stream with an explicit per-stream `isolated` flag and an optional
+    /// recovery channel for stream errors.
     pub async fn create_with_error(
         device: Arc<AudioDevice>,
         state: Arc<RecordingState>,
         device_type: DeviceType,
+        isolated: bool,
         error_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> Result<Self> {
         info!(
-            "Creating {:?} stream for device: {}",
-            device_type, device.name
+            "Creating {:?} stream for device: {} (isolated={})",
+            device_type, device.name, isolated
         );
+
+        let mic_isolated =
+            (device_type == DeviceType::Microphone).then(|| Arc::new(AtomicBool::new(isolated)));
 
         #[cfg(windows)]
         if device_type == DeviceType::Microphone {
-            let communications_mode = state.is_mic_isolation_active();
+            let communications_mode = isolated;
             let device_for_open = device.clone();
             let state_for_open = state.clone();
             let error_tx_for_open = error_tx.clone();
+            let mic_isolated_for_open = mic_isolated
+                .as_ref()
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(isolated)));
             let started = tokio::task::spawn_blocking(move || {
                 let (sample_tx, sample_rx) = std::sync::mpsc::sync_channel::<AudioCapture>(1);
                 let mut capture_slot: Option<AudioCapture> = None;
@@ -86,12 +101,13 @@ impl AudioStream {
                         }
                     },
                 )?;
-                let mut capture = AudioCapture::new(
+                let mut capture = AudioCapture::new_with_isolation(
                     device_for_open,
                     state_for_open,
                     mic.info.sample_rate,
                     1,
                     DeviceType::Microphone,
+                    mic_isolated_for_open,
                 );
                 if let Some(tx) = error_tx_for_open {
                     capture.set_error_sender(tx);
@@ -113,6 +129,7 @@ impl AudioStream {
             return Ok(Self {
                 device,
                 stream: StreamHandle::WasapiMic(started),
+                mic_isolated,
             });
         }
 
@@ -124,12 +141,17 @@ impl AudioStream {
             config.sample_format()
         );
 
-        let mut capture = AudioCapture::new(
+        let capture_isolated = mic_isolated
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let mut capture = AudioCapture::new_with_isolation(
             device.clone(),
             state,
             config.sample_rate().0,
             config.channels(),
             device_type,
+            capture_isolated,
         );
         if let Some(tx) = error_tx {
             capture.set_error_sender(tx);
@@ -140,7 +162,17 @@ impl AudioStream {
         Ok(Self {
             device,
             stream: StreamHandle::Cpal(stream),
+            mic_isolated,
         })
+    }
+
+    /// Update this stream's live per-stream isolation policy (non-Windows live toggles only;
+    /// Windows always reopens the WASAPI stream so each stream's flag stays immutable).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn set_mic_isolated(&self, isolated: bool) {
+        if let Some(flag) = &self.mic_isolated {
+            flag.store(isolated, Ordering::Relaxed);
+        }
     }
 
     /// Build stream based on sample format
@@ -373,6 +405,7 @@ impl SystemStream {
                 device.clone(),
                 state,
                 DeviceType::System,
+                false,
                 on_system_error,
             )
             .await
@@ -476,21 +509,30 @@ impl AudioStreamManager {
     /// Start the mic (falling back to default or continuing system-only on failure) and the
     /// system source. A failing Chrome capture fails the start (chosen explicitly); a failing
     /// `AllSystemAudio` falls back to the default output endpoint before continuing mic-only.
-    pub async fn start_streams(
+    pub async fn start_streams<F>(
         &mut self,
         microphone_device: Option<Arc<AudioDevice>>,
+        resolve_mic_isolated: F,
         system_source: Option<SystemSource>,
         on_mic_error: Option<tokio::sync::mpsc::UnboundedSender<String>>,
         on_system_error: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    ) -> Result<Option<Arc<AudioDevice>>> {
+    ) -> Result<Option<Arc<AudioDevice>>>
+    where
+        F: Fn(&str) -> bool,
+    {
         let mut active_mic = None;
         let requested_mic = microphone_device.or_else(|| default_input_device().ok().map(Arc::new));
         if let Some(mic_device) = requested_mic {
-            info!("Creating microphone stream: {}", mic_device.name);
+            let mic_isolated = resolve_mic_isolated(&mic_device.name);
+            info!(
+                "Creating microphone stream: {} (isolated={})",
+                mic_device.name, mic_isolated
+            );
             match AudioStream::create_with_error(
                 mic_device.clone(),
                 self.state.clone(),
                 DeviceType::Microphone,
+                mic_isolated,
                 on_mic_error.clone(),
             )
             .await
@@ -507,10 +549,12 @@ impl AudioStreamManager {
                     if let Ok(fallback) = default_input_device() {
                         if fallback.name != mic_device.name {
                             let fallback = Arc::new(fallback);
+                            let fallback_isolated = resolve_mic_isolated(&fallback.name);
                             match AudioStream::create_with_error(
                                 fallback.clone(),
                                 self.state.clone(),
                                 DeviceType::Microphone,
+                                fallback_isolated,
                                 on_mic_error,
                             )
                             .await
@@ -606,6 +650,15 @@ impl AudioStreamManager {
     /// Set a new microphone stream (used after hot-swap creation).
     pub fn set_mic_stream(&mut self, stream: AudioStream) {
         self.microphone_stream = Some(stream);
+    }
+
+    /// Update only the currently installed active microphone stream's isolation policy
+    /// (non-Windows live toggles; detached/superseded streams are never affected).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn set_active_mic_isolated(&self, isolated: bool) {
+        if let Some(stream) = &self.microphone_stream {
+            stream.set_mic_isolated(isolated);
+        }
     }
 
     /// Take the system stream out for recovery outside the manager lock.

@@ -755,7 +755,7 @@ export function LiveAudioStrip({
       try {
         await saveMicIsolationPref(pref);
       } catch (error) {
-        toast.error("Couldn't save voice isolation setting", {
+        toast.error("Couldn't update voice isolation", {
           description: errorMessage(error),
         });
       } finally {

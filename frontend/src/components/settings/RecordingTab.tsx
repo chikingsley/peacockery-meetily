@@ -48,7 +48,10 @@ const VOICE_ISOLATION_OPTIONS: {
 /** Settings → Recording: the default mic and call / system audio source, with a live level test. */
 export function RecordingTab() {
   const { preferences, setPreferences } = useRecordingPreferences();
-  const { isRecording, isStopping } = useRecordingState();
+
+  const { isRecording, isStopping, micIsolationActive, micIsolationOverride } =
+    useRecordingState();
+
   const { switchAudioDevices, switching } = useSwitchAudioDevices();
 
   const handleDeviceChange = async (
@@ -100,12 +103,22 @@ export function RecordingTab() {
       </SettingsSection>
       <VoiceIsolationSetting
         isRecording={isRecording && !isStopping}
+        micIsolationActive={micIsolationActive}
+        micIsolationOverride={micIsolationOverride}
         disabled={isStopping}
         onSaved={(pref) =>
           setPreferences((prev) =>
             prev ? { ...prev, mic_isolation: pref } : prev
           )
         }
+        onSyncPreferences={() => {
+          voiceService
+            .getRecordingPreferences()
+            .then(setPreferences)
+            .catch(() => {
+              // Keep current preferences if re-reading fails.
+            });
+        }}
       />
       <MeetingFocusSetting locked={isRecording || isStopping} />
     </div>
@@ -114,12 +127,18 @@ export function RecordingTab() {
 
 function VoiceIsolationSetting({
   isRecording,
+  micIsolationActive,
+  micIsolationOverride,
   disabled,
   onSaved,
+  onSyncPreferences,
 }: {
   isRecording: boolean;
+  micIsolationActive: boolean;
+  micIsolationOverride: boolean | null;
   disabled: boolean;
   onSaved: (pref: MicIsolationPreference) => void;
+  onSyncPreferences: () => void;
 }) {
   const { micIsolationPref, saveMicIsolationPref } = useConfig();
   const [saving, setSaving] = useState(false);
@@ -135,7 +154,8 @@ function VoiceIsolationSetting({
       await saveMicIsolationPref(next);
       onSaved(next);
     } catch (error) {
-      toast.error("Couldn’t save voice isolation", {
+      onSyncPreferences();
+      toast.error("Couldn’t update voice isolation", {
         description: errorMessage(error),
       });
     } finally {
@@ -178,8 +198,12 @@ function VoiceIsolationSetting({
       </div>
       {isRecording && (
         <p role="status" className="text-xs text-muted-foreground">
-          Applies immediately to the active recording unless overridden from the
-          bottom audio bar.
+          Active recording:{" "}
+          {micIsolationActive ? "Voice isolation on" : "Open room"}
+          {micIsolationOverride === null
+            ? " (follows this setting immediately)"
+            : " (overridden from the bottom audio bar)"}
+          .
         </p>
       )}
     </SettingsSection>

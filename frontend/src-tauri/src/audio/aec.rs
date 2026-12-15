@@ -363,7 +363,7 @@ impl PipelineEchoCanceller {
                     self.consecutive_errors
                 );
                 self.apm = Self::build_apm(self.sample_rate);
-                self.apm_prime_remaining = self.apm_latency_samples;
+                self.apm_prime_remaining = self.apm_prime_remaining.max(self.frame_samples);
                 self.consecutive_errors = 0;
                 self.resets += 1;
             }
@@ -438,6 +438,11 @@ impl PipelineEchoCanceller {
                 Err(e) => {
                     self.capture_errors += 1;
                     frame_had_error = true;
+                    // Sonora's internal capture delay buffer did not advance on this failed frame,
+                    // so the next successful frame will flush stale pre-error audio (+ QMF/block
+                    // overlap into 430..480). Bridge one full phase-exact frame from
+                    // `fallback_scratch` while `process_capture_f32` refills Sonora cleanly.
+                    self.apm_prime_remaining = self.apm_prime_remaining.max(self.frame_samples);
                     if self.capture_errors <= 5 || self.capture_errors % 100 == 0 {
                         warn!(
                             "[AEC] WebRTC capture frame error (#{}): {}",
@@ -1241,6 +1246,144 @@ mod tests {
             assert!(
                 max_step < 0.06,
                 "{label}: waveform discontinuity detected (max_step={max_step:.4})"
+            );
+        }
+    }
+
+    #[test]
+    fn short_and_long_capture_error_runs_preserve_non_periodic_impulses_without_replay() {
+        // Finding 5 regression test:
+        // Non-periodic distinct-impulse test across 1, 2, 9, 10, and 11 consecutive injected
+        // capture errors (`gpt-6.3-astra` pattern: impulse 1 at sample 19,851, error run starting
+        // on the very next frame at window 5 -> frame_mic [20,160..20,640], impulse 2 at 20,460),
+        // PLUS boundary impulses right before the frame end (20,150) and inside `[430..480]` of
+        // the recovery frame (`20,160 + N*480 + 15`) to verify zero stale QMF/block replay!
+        let total = 10 * WINDOW_SAMPLES; // 48,000 samples (1.0 s)
+        let imp1_idx = 19_851usize;
+        let imp2_idx = 20_460usize;
+
+        for &err_run in &[1u32, 2, 9, 10, 11] {
+            let mut mic = vec![0.0f32; total];
+            mic[imp1_idx] = 0.5;
+            mic[imp2_idx] = 0.6;
+            let sys = vec![0.0f32; total];
+
+            let mut aec = PipelineEchoCanceller::new(PIPELINE_SAMPLE_RATE);
+            let mut clean_all = Vec::with_capacity(total);
+            for (win_idx, (m, s)) in mic
+                .chunks(WINDOW_SAMPLES)
+                .zip(sys.chunks(WINDOW_SAMPLES))
+                .enumerate()
+            {
+                if win_idx == 5 {
+                    aec.inject_capture_errors = err_run;
+                }
+                let (cm, _) = aec.process_window(m, s);
+                clean_all.extend_from_slice(&cm);
+            }
+            let (tm, _) = aec.process_final_window(&[], &[]);
+            clean_all.extend_from_slice(&tm);
+            assert_eq!(clean_all.len(), total);
+
+            let replay_idx = imp1_idx + (err_run as usize) * AEC_FRAME_SAMPLES;
+            let imp1_val = clean_all[imp1_idx];
+            let imp2_val = clean_all[imp2_idx];
+            let replay_val = clean_all[replay_idx];
+
+            // Measure max spurious energy outside tight +/-48-sample neighborhoods around the two
+            // true impulses (accounts for Sonora's 46-sample 3-band FIR filter skirt).
+            let max_spurious = clean_all
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i.abs_diff(imp1_idx) > 48 && i.abs_diff(imp2_idx) > 48)
+                .map(|(_, &v)| v.abs())
+                .fold(0.0f32, f32::max);
+
+            eprintln!(
+                "[AEC non-periodic errors={err_run}] imp1@{imp1_idx}={imp1_val:.4} \
+                 imp2@{imp2_idx}={imp2_val:.4} replay@{replay_idx}={replay_val:.6} \
+                 max_spurious={max_spurious:.6} resets={}",
+                aec.telemetry().resets
+            );
+            assert!(
+                imp1_val > 0.45,
+                "err_run={err_run}: impulse 1 missing at {imp1_idx} (got {imp1_val})"
+            );
+            assert!(
+                imp2_val > 0.55,
+                "err_run={err_run}: impulse 2 lost at {imp2_idx} (got {imp2_val})"
+            );
+            assert!(
+                replay_val.abs() < 1e-4,
+                "err_run={err_run}: impulse 1 replayed at {replay_idx} (val={replay_val})"
+            );
+            assert!(
+                max_spurious < 0.01,
+                "err_run={err_run}: spurious replay/leakage detected (max={max_spurious})"
+            );
+        }
+
+        // Boundary check: impulse right before the error-frame boundary (20,150 -> 10 samples
+        // before end of frame k-1, whose FIR tail crosses into [430..480] of the recovery frame)
+        // AND impulse inside [430..480] of the first recovery frame (`20,160 + N*480 + 15`).
+        for &err_run in &[1u32, 2, 9] {
+            let boundary_pre_idx = 20_150usize;
+            let recovery_tail_idx = 20_160usize + (err_run as usize) * AEC_FRAME_SAMPLES + 15;
+            let replay_boundary_idx = boundary_pre_idx + (err_run as usize) * AEC_FRAME_SAMPLES;
+
+            let mut mic = vec![0.0f32; total];
+            mic[boundary_pre_idx] = 0.5;
+            mic[recovery_tail_idx] = 0.6;
+            let sys = vec![0.0f32; total];
+
+            let mut aec = PipelineEchoCanceller::new(PIPELINE_SAMPLE_RATE);
+            let mut clean_all = Vec::with_capacity(total);
+            for (win_idx, (m, s)) in mic
+                .chunks(WINDOW_SAMPLES)
+                .zip(sys.chunks(WINDOW_SAMPLES))
+                .enumerate()
+            {
+                if win_idx == 5 {
+                    aec.inject_capture_errors = err_run;
+                }
+                let (cm, _) = aec.process_window(m, s);
+                clean_all.extend_from_slice(&cm);
+            }
+            let (tm, _) = aec.process_final_window(&[], &[]);
+            clean_all.extend_from_slice(&tm);
+
+            let pre_val = clean_all[boundary_pre_idx];
+            let rec_val = clean_all[recovery_tail_idx];
+            let max_spurious = clean_all
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| {
+                    i.abs_diff(boundary_pre_idx) > 48 && i.abs_diff(recovery_tail_idx) > 48
+                })
+                .map(|(_, &v)| v.abs())
+                .fold(0.0f32, f32::max);
+            let replay_val = clean_all[replay_boundary_idx];
+
+            eprintln!(
+                "[AEC boundary errors={err_run}] pre@{boundary_pre_idx}={pre_val:.4} \
+                 rec_tail@{recovery_tail_idx}={rec_val:.4} replay@{replay_boundary_idx}={replay_val:.6} \
+                 max_spurious={max_spurious:.6}"
+            );
+            assert!(
+                pre_val > 0.45,
+                "err_run={err_run}: boundary pre-impulse lost (got {pre_val})"
+            );
+            assert!(
+                rec_val > 0.55,
+                "err_run={err_run}: recovery [430..480] impulse lost (got {rec_val})"
+            );
+            assert!(
+                replay_val.abs() < 1e-4,
+                "err_run={err_run}: boundary impulse replayed at {replay_boundary_idx} (val={replay_val})"
+            );
+            assert!(
+                max_spurious < 0.01,
+                "err_run={err_run}: boundary leakage detected (max={max_spurious})"
             );
         }
     }

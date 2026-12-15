@@ -51,8 +51,15 @@ pub struct RecordingManager {
     system_error_sender: mpsc::UnboundedSender<String>,
     system_error_receiver: Option<mpsc::UnboundedReceiver<String>>,
     active_mic_name: Option<String>,
+    active_system_source: Option<SystemSource>,
     recording_mode: RecordingMode,
     mic_isolation_override: Option<bool>,
+    /// Monotonic counter incremented on every microphone stream install/swap/clear or live
+    /// isolation change so automatic recovery never clobbers a newer manual mutation.
+    mic_mutation_seq: u64,
+    /// Monotonic counter incremented on every system stream install/swap/clear so automatic
+    /// system recovery never clobbers a manual device switch.
+    system_mutation_seq: u64,
 }
 
 // SAFETY: the cpal streams inside `AudioStreamManager` are only touched through the
@@ -91,7 +98,8 @@ impl RecordingManager {
         let active_mic = match stream_manager
             .start_streams(
                 microphone_device,
-                system_source,
+                |name| resolve_mic_isolation(mic_isolation_pref, Some(name), recording_mode, None),
+                system_source.clone(),
                 Some(mic_error_sender.clone()),
                 Some(system_error_sender.clone()),
             )
@@ -186,8 +194,11 @@ impl RecordingManager {
             system_error_sender,
             system_error_receiver: Some(system_error_receiver),
             active_mic_name,
+            active_system_source: system_source,
             recording_mode,
             mic_isolation_override: None,
+            mic_mutation_seq: 0,
+            system_mutation_seq: 0,
         })
     }
 
@@ -197,11 +208,14 @@ impl RecordingManager {
         self.device_monitor.stop_monitoring().await;
         let duration_seconds = self.state.get_active_recording_duration();
 
-        // Closes the capture channel: the pipeline drains, then drops every output.
-        self.state.stop_recording();
+        // Stop capture streams FIRST while `state.is_active()` is still true (unless paused) and
+        // the capture channel is still open, so `CaptureInner::drop` flushes any active resampler
+        // tail into the pipeline before we close the channel.
         if let Err(e) = self.stream_manager.stop_streams() {
             error!("Error stopping audio streams: {}", e);
         }
+        // Closes the capture channel: the pipeline drains, then drops every output.
+        self.state.stop_recording();
         let stats = self.pipeline_manager.wait_for_drain().await;
         if let (Some(active), Some(pipeline)) = (duration_seconds, stats.as_ref()) {
             let mixed =
@@ -318,6 +332,18 @@ impl RecordingManager {
         self.active_mic_name.clone()
     }
 
+    pub fn active_system_source(&self) -> Option<SystemSource> {
+        self.active_system_source.clone()
+    }
+
+    pub fn mic_mutation_seq(&self) -> u64 {
+        self.mic_mutation_seq
+    }
+
+    pub fn system_mutation_seq(&self) -> u64 {
+        self.system_mutation_seq
+    }
+
     pub fn recording_mode(&self) -> RecordingMode {
         self.recording_mode
     }
@@ -354,6 +380,9 @@ impl RecordingManager {
             self.mic_isolation_override,
         );
         self.state.set_mic_isolation(active);
+        #[cfg(not(windows))]
+        self.stream_manager.set_active_mic_isolated(active);
+        self.mic_mutation_seq = self.mic_mutation_seq.wrapping_add(1);
         if active != prev {
             self.state.request_aec_dsp_reset();
         }
@@ -370,6 +399,9 @@ impl RecordingManager {
         let prev = self.state.is_mic_isolation_active();
         self.mic_isolation_override = override_enabled;
         self.state.set_mic_isolation(active);
+        #[cfg(not(windows))]
+        self.stream_manager.set_active_mic_isolated(active);
+        self.mic_mutation_seq = self.mic_mutation_seq.wrapping_add(1);
         if active != prev {
             self.state.request_aec_dsp_reset();
         }
@@ -377,7 +409,7 @@ impl RecordingManager {
     }
 
     pub fn refresh_mic_isolation(
-        &self,
+        &mut self,
         preference: MicIsolationPreference,
         mic_name: Option<&str>,
     ) -> bool {
@@ -391,6 +423,9 @@ impl RecordingManager {
         self.state.set_mic_isolation(active);
         self.state
             .set_active_mic_is_headset(mic_name.is_some_and(is_headset_mic));
+        #[cfg(not(windows))]
+        self.stream_manager.set_active_mic_isolated(active);
+        self.mic_mutation_seq = self.mic_mutation_seq.wrapping_add(1);
         if active != prev {
             self.state.request_aec_dsp_reset();
         }
@@ -431,6 +466,7 @@ impl RecordingManager {
         self.state
             .set_active_mic_is_headset(is_headset_mic(&device.name));
         self.stream_manager.set_mic_stream(stream);
+        self.mic_mutation_seq = self.mic_mutation_seq.wrapping_add(1);
         self.device_monitor
             .notify_mic_swapped(Some(device.name.clone()), follow_default);
     }
@@ -439,6 +475,7 @@ impl RecordingManager {
     pub fn clear_mic_in_monitor(&mut self, follow_default: Option<bool>) {
         self.active_mic_name = None;
         self.state.set_active_mic_is_headset(false);
+        self.mic_mutation_seq = self.mic_mutation_seq.wrapping_add(1);
         self.device_monitor.notify_mic_swapped(None, follow_default);
     }
 
@@ -447,9 +484,23 @@ impl RecordingManager {
         self.stream_manager.take_system_stream()
     }
 
-    /// Install the replacement system stream after recovery.
-    pub fn set_system_stream_after_swap(&mut self, stream: SystemStream) {
+    /// Install the replacement system stream after recovery or live device switch.
+    pub fn set_system_stream_after_swap(
+        &mut self,
+        stream: SystemStream,
+        source: Option<SystemSource>,
+    ) {
         self.stream_manager.set_system_stream(stream);
+        if source.is_some() {
+            self.active_system_source = source;
+        }
+        self.system_mutation_seq = self.system_mutation_seq.wrapping_add(1);
+    }
+
+    /// Record that the system stream was intentionally cleared (e.g. manual switch with no output).
+    pub fn clear_system_source(&mut self) {
+        self.active_system_source = None;
+        self.system_mutation_seq = self.system_mutation_seq.wrapping_add(1);
     }
 
     pub fn get_state(&self) -> &Arc<RecordingState> {

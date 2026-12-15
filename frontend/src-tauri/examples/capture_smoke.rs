@@ -268,6 +268,7 @@ async fn run(
                 device_arc.clone(),
                 session,
                 StreamDeviceType::Microphone,
+                after,
                 Some(err_tx),
             )
             .await
