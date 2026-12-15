@@ -1053,6 +1053,35 @@ impl AudioPipeline {
                     .is_some_and(|prev| s.chunk.generation > prev)
             });
 
+            // Resolve any outstanding catch-up half of an earlier staggered swap BEFORE checking
+            // `mic_jump && sys_jump`. Otherwise, during back-to-back swaps (`mic2` -> `mic3` held
+            // while waiting for `sys2`), arriving `sys2` would wrongly hit `mic_jump && sys_jump`
+            // and pair `sys2` (gen 2) with `mic3` (gen 3), zero-padding `mic2`!
+            if sys_jump && self.mic_swapped_awaiting_sys {
+                let new_sys_gen = self.pending_sys.front().unwrap().chunk.generation;
+                self.seen_system_generation = Some(new_sys_gen);
+                self.mic_swapped_awaiting_sys = false;
+                continue;
+            }
+            if mic_jump && self.sys_swapped_awaiting_mic {
+                let (new_mic_gen, new_mic_policy) = {
+                    let front = self.pending_mic.front().unwrap();
+                    (
+                        front.chunk.generation,
+                        self.resolve_chunk_policy(&front.chunk),
+                    )
+                };
+                self.seen_mic_generation = Some(new_mic_gen);
+                self.sys_swapped_awaiting_mic = false;
+                if self.aligner.mic_len() == 0 {
+                    self.flush_and_reset_mic_processor(new_mic_policy.isolated);
+                    self.active_mic_policy = new_mic_policy;
+                    self.active_mic_generation = Some(new_mic_gen);
+                    self.apply_aec_bypass(new_mic_policy.isolated && new_mic_policy.is_headset);
+                }
+                continue;
+            }
+
             if mic_jump && sys_jump {
                 let (new_mic_gen, new_mic_policy) = {
                     let front = self.pending_mic.front().unwrap();
@@ -1103,7 +1132,9 @@ impl AudioPipeline {
                 if let Some((mic, sys, segs)) = self.aligner.drain_matched_with_segments() {
                     self.process_segmented_window(&mic, &sys, &segs, false);
                 }
-                if self.aligner.mic_len() > 0 && self.pending_sys.is_empty() {
+                if (self.aligner.mic_len() > 0 || self.mic_swapped_awaiting_sys)
+                    && self.pending_sys.is_empty()
+                {
                     if !*channel_closed && !*receiver_exhausted {
                         continue;
                     }
@@ -1119,7 +1150,9 @@ impl AudioPipeline {
                 if let Some((mic, sys, segs)) = self.aligner.drain_matched_with_segments() {
                     self.process_segmented_window(&mic, &sys, &segs, false);
                 }
-                if self.aligner.sys_len() > 0 && self.pending_mic.is_empty() {
+                if (self.aligner.sys_len() > 0 || self.sys_swapped_awaiting_mic)
+                    && self.pending_mic.is_empty()
+                {
                     if !*channel_closed && !*receiver_exhausted {
                         continue;
                     }
@@ -3330,5 +3363,388 @@ mod tests {
                 generation: 3,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn back_to_back_generation_swaps_are_scheduler_independent() {
+        // Finding 5 (MEDIUM) regression test:
+        // Exact `gpt-6.3-astra` repro:
+        //   `mic1(50ms), sys1(60ms), mic2(100ms), mic3(100ms), sys2(100ms), sys3(100ms)`
+        // tested across:
+        //   1. Prequeued whole-groups
+        //   2. 5 ms staggered whole-groups
+        //   3. 10 ms fragmented packets (prequeued)
+        //   4. 10 ms fragmented packets (staggered)
+        //   5. Symmetric `sys`-first `sys1(50ms), mic1(60ms), sys2(100ms), sys3(100ms), mic2(100ms), mic3(100ms)` (prequeued + staggered)
+        //   6. 3-way back-to-back swaps (`gen 1 -> 2 -> 3 -> 4`, prequeued + staggered)
+        // ALL 2-swap variants MUST match identically:
+        //   `sys2_start == 2,880`, `sys3_start == 7,680`, `total == 12,480`, `aec_resets == 2`!
+        let rate = PIPELINE_SAMPLE_RATE as usize;
+        let ms = |n: usize| n * rate / 1000;
+        let pkt = ms(10); // 480 samples
+
+        // Helper to send a logical group as either one chunk or 10 ms fragmented packets.
+        async fn send_group(
+            tx: &mpsc::UnboundedSender<AudioChunk>,
+            device_type: DeviceType,
+            generation: u64,
+            samples: Vec<f32>,
+            fragment_len: Option<usize>,
+            stagger_ms: u64,
+        ) {
+            if let Some(frag) = fragment_len {
+                for slice in samples.chunks(frag) {
+                    let c = match device_type {
+                        DeviceType::Microphone => {
+                            mic_chunk(slice.to_vec(), generation, false, false)
+                        }
+                        DeviceType::System => chunk(slice.to_vec(), DeviceType::System, generation),
+                    };
+                    tx.send(c).unwrap();
+                }
+            } else {
+                let c = match device_type {
+                    DeviceType::Microphone => mic_chunk(samples, generation, false, false),
+                    DeviceType::System => chunk(samples, DeviceType::System, generation),
+                };
+                tx.send(c).unwrap();
+            }
+            if stagger_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+            }
+        }
+
+        // 1..4: Mic-first back-to-back swaps (`gen 1 -> 2 -> 3`).
+        for &(label, fragment_len, stagger_ms) in &[
+            ("prequeued_whole", None, 0u64),
+            ("staggered_5ms_whole", None, 5),
+            ("prequeued_10ms_frag", Some(pkt), 0),
+            ("staggered_5ms_10ms_frag", Some(pkt), 5),
+        ] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (rec_tx, mut rec_rx) = mpsc::unbounded_channel();
+            let pipeline = AudioPipeline::new(
+                rx,
+                PIPELINE_SAMPLE_RATE,
+                PipelineConfig {
+                    enable_aec: true,
+                    enable_mic_processor: true,
+                    ..PipelineConfig::default()
+                },
+                PipelineOutputs {
+                    recording: Some(rec_tx),
+                    live: None,
+                    levels: None,
+                },
+            );
+            let handle = tokio::spawn(pipeline.run());
+
+            // Use distinct constant system levels per generation (gen 1 = 0.0, gen 2 = 0.25, gen 3 = 0.65)
+            // with silent mic so exact `sys2_start` and `sys3_start` indices are unambiguous!
+            send_group(
+                &tx,
+                DeviceType::Microphone,
+                1,
+                vec![0.0; ms(50)],
+                fragment_len,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::System,
+                1,
+                vec![0.0; ms(60)],
+                fragment_len,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::Microphone,
+                2,
+                vec![0.0; ms(100)],
+                fragment_len,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::Microphone,
+                3,
+                vec![0.0; ms(100)],
+                fragment_len,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::System,
+                2,
+                vec![0.25; ms(100)],
+                fragment_len,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::System,
+                3,
+                vec![0.65; ms(100)],
+                fragment_len,
+                stagger_ms,
+            )
+            .await;
+            drop(tx);
+
+            let stats = handle.await.unwrap();
+            let mut recorded = Vec::new();
+            while let Some(c) = rec_rx.recv().await {
+                recorded.extend_from_slice(&c.data);
+            }
+            let sys2_start = recorded
+                .iter()
+                .position(|&s| (s - 0.25).abs() < 0.05)
+                .expect("sys2 marker missing");
+            let sys3_start = recorded
+                .iter()
+                .position(|&s| (s - 0.65).abs() < 0.05)
+                .expect("sys3 marker missing");
+            eprintln!(
+                "[Back-to-back mic-first {label}] sys2_start={sys2_start} sys3_start={sys3_start} \
+                 total={} aec_resets={}",
+                recorded.len(),
+                stats.aec_resets
+            );
+            assert_eq!(sys2_start, 2_880, "{label}: sys2 shifted");
+            assert_eq!(sys3_start, 7_680, "{label}: sys3 shifted");
+            assert_eq!(recorded.len(), 12_480, "{label}: total length mismatch");
+            assert_eq!(stats.aligned_samples, 12_480, "{label}");
+            assert_eq!(stats.aec_resets, 2, "{label}: expected exact 2 AEC resets");
+        }
+
+        // 5: Symmetric `sys`-first (`sys1(50ms), mic1(60ms), sys2(100ms), sys3(100ms), mic2(100ms), mic3(100ms)`).
+        for &(label, stagger_ms) in &[
+            ("sys_first_prequeued", 0u64),
+            ("sys_first_staggered_5ms", 5),
+        ] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (rec_tx, mut rec_rx) = mpsc::unbounded_channel();
+            let pipeline = AudioPipeline::new(
+                rx,
+                PIPELINE_SAMPLE_RATE,
+                PipelineConfig {
+                    enable_aec: true,
+                    enable_mic_processor: true,
+                    ..PipelineConfig::default()
+                },
+                PipelineOutputs {
+                    recording: Some(rec_tx),
+                    live: None,
+                    levels: None,
+                },
+            );
+            let handle = tokio::spawn(pipeline.run());
+
+            let mut mic2 = vec![0.0f32; ms(100)];
+            mic2[48] = 0.7;
+            let mut mic3 = vec![0.0f32; ms(100)];
+            mic3[48] = 0.7;
+
+            send_group(
+                &tx,
+                DeviceType::System,
+                1,
+                vec![0.0; ms(50)],
+                None,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::Microphone,
+                1,
+                vec![0.0; ms(60)],
+                None,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::System,
+                2,
+                vec![0.0; ms(100)],
+                None,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::System,
+                3,
+                vec![0.0; ms(100)],
+                None,
+                stagger_ms,
+            )
+            .await;
+            send_group(&tx, DeviceType::Microphone, 2, mic2, None, stagger_ms).await;
+            send_group(&tx, DeviceType::Microphone, 3, mic3, None, stagger_ms).await;
+            drop(tx);
+
+            let stats = handle.await.unwrap();
+            let mut recorded = Vec::new();
+            while let Some(c) = rec_rx.recv().await {
+                recorded.extend_from_slice(&c.data);
+            }
+            let (peak2_idx, _) = recorded[..7_680]
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                .unwrap();
+            let (peak3_rel, _) = recorded[7_680..]
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                .unwrap();
+            let mic2_start = peak2_idx.saturating_sub(48);
+            let mic3_start = (7_680 + peak3_rel).saturating_sub(48);
+            eprintln!(
+                "[Back-to-back {label}] mic2_start={mic2_start} mic3_start={mic3_start} \
+                 total={} aec_resets={}",
+                recorded.len(),
+                stats.aec_resets
+            );
+            assert_eq!(mic2_start, 2_880, "{label}: mic2 shifted");
+            assert_eq!(mic3_start, 7_680, "{label}: mic3 shifted");
+            assert_eq!(recorded.len(), 12_480, "{label}");
+            assert_eq!(stats.aec_resets, 2, "{label}: expected exact 2 AEC resets");
+        }
+
+        // 6: 3-way back-to-back swaps (`gen 1 -> 2 -> 3 -> 4`, prequeued vs 5 ms staggered).
+        for &(label, stagger_ms) in &[
+            ("three_way_prequeued", 0u64),
+            ("three_way_staggered_5ms", 5),
+        ] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (rec_tx, mut rec_rx) = mpsc::unbounded_channel();
+            let pipeline = AudioPipeline::new(
+                rx,
+                PIPELINE_SAMPLE_RATE,
+                PipelineConfig {
+                    enable_aec: true,
+                    enable_mic_processor: true,
+                    ..PipelineConfig::default()
+                },
+                PipelineOutputs {
+                    recording: Some(rec_tx),
+                    live: None,
+                    levels: None,
+                },
+            );
+            let handle = tokio::spawn(pipeline.run());
+
+            send_group(
+                &tx,
+                DeviceType::Microphone,
+                1,
+                vec![0.0; ms(50)],
+                None,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::System,
+                1,
+                vec![0.0; ms(60)],
+                None,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::Microphone,
+                2,
+                vec![0.0; ms(100)],
+                None,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::Microphone,
+                3,
+                vec![0.0; ms(100)],
+                None,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::Microphone,
+                4,
+                vec![0.0; ms(100)],
+                None,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::System,
+                2,
+                vec![0.20; ms(100)],
+                None,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::System,
+                3,
+                vec![0.45; ms(100)],
+                None,
+                stagger_ms,
+            )
+            .await;
+            send_group(
+                &tx,
+                DeviceType::System,
+                4,
+                vec![0.75; ms(100)],
+                None,
+                stagger_ms,
+            )
+            .await;
+            drop(tx);
+
+            let stats = handle.await.unwrap();
+            let mut recorded = Vec::new();
+            while let Some(c) = rec_rx.recv().await {
+                recorded.extend_from_slice(&c.data);
+            }
+            let sys2_start = recorded
+                .iter()
+                .position(|&s| (s - 0.20).abs() < 0.05)
+                .unwrap();
+            let sys3_start = recorded
+                .iter()
+                .position(|&s| (s - 0.45).abs() < 0.05)
+                .unwrap();
+            let sys4_start = recorded
+                .iter()
+                .position(|&s| (s - 0.75).abs() < 0.05)
+                .unwrap();
+            eprintln!(
+                "[Back-to-back {label}] sys2={sys2_start} sys3={sys3_start} sys4={sys4_start} \
+                 total={} aec_resets={}",
+                recorded.len(),
+                stats.aec_resets
+            );
+            assert_eq!(sys2_start, 2_880, "{label}");
+            assert_eq!(sys3_start, 7_680, "{label}");
+            assert_eq!(sys4_start, 12_480, "{label}");
+            assert_eq!(recorded.len(), 17_280, "{label}");
+            assert_eq!(stats.aec_resets, 3, "{label}");
+        }
     }
 }

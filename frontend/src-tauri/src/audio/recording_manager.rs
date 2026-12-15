@@ -13,7 +13,7 @@ use super::levels::LevelsCallback;
 use super::mic_processing::{is_headset_mic, resolve_mic_isolation, MicIsolationPreference};
 use super::pipeline::{AudioPipelineManager, PipelineOutputs, PipelineStats};
 use super::recording_saver::{MeetingTarget, RecordingSaver};
-use super::recording_state::{AudioChunk, RecordingState};
+use super::recording_state::{AudioChunk, RecordingState, StreamErrorEvent};
 use super::stream::{AudioStream, AudioStreamManager, SystemSource, SystemStream};
 use crate::live::{channels_for, report_unavailable, LiveConfig, LiveManager, LiveSink};
 use crate::recording_context::RecordingMode;
@@ -46,20 +46,22 @@ pub struct RecordingManager {
     live: Option<LiveManager>,
     device_monitor: AudioDeviceMonitor,
     device_event_receiver: Option<mpsc::UnboundedReceiver<MicEvent>>,
-    mic_error_sender: mpsc::UnboundedSender<String>,
-    mic_error_receiver: Option<mpsc::UnboundedReceiver<String>>,
-    system_error_sender: mpsc::UnboundedSender<String>,
-    system_error_receiver: Option<mpsc::UnboundedReceiver<String>>,
+    mic_error_sender: mpsc::UnboundedSender<StreamErrorEvent>,
+    mic_error_receiver: Option<mpsc::UnboundedReceiver<StreamErrorEvent>>,
+    system_error_sender: mpsc::UnboundedSender<StreamErrorEvent>,
+    system_error_receiver: Option<mpsc::UnboundedReceiver<StreamErrorEvent>>,
     active_mic_name: Option<String>,
     active_system_source: Option<SystemSource>,
     recording_mode: RecordingMode,
     mic_isolation_override: Option<bool>,
-    /// Monotonic counter incremented on every microphone stream install/swap/clear or live
-    /// isolation change so automatic recovery never clobbers a newer manual mutation.
-    mic_mutation_seq: u64,
-    /// Monotonic counter incremented on every system stream install/swap/clear so automatic
-    /// system recovery never clobbers a manual device switch.
-    system_mutation_seq: u64,
+    /// Monotonic token allocator for automatic mic/system recovery ownership.
+    next_recovery_token: u64,
+    /// Active automatic microphone recovery owner, if any. Cleared ONLY when a real mic stream
+    /// is installed, cleared, or superseded by a newer recovery (NEVER by policy-only preference
+    /// saves while the mic slot is empty).
+    mic_recovery_token: Option<u64>,
+    /// Active automatic system recovery owner, if any.
+    system_recovery_token: Option<u64>,
 }
 
 // SAFETY: the cpal streams inside `AudioStreamManager` are only touched through the
@@ -92,10 +94,11 @@ impl RecordingManager {
 
         // Streams first (into the not-yet-ready pipeline, chunks are skipped), so the live
         // sessions know which sources exist.
-        let (mic_error_sender, mic_error_receiver) = mpsc::unbounded_channel::<String>();
-        let (system_error_sender, system_error_receiver) = mpsc::unbounded_channel::<String>();
+        let (mic_error_sender, mic_error_receiver) = mpsc::unbounded_channel::<StreamErrorEvent>();
+        let (system_error_sender, system_error_receiver) =
+            mpsc::unbounded_channel::<StreamErrorEvent>();
         let mut stream_manager = AudioStreamManager::new(state.clone());
-        let active_mic = match stream_manager
+        let (active_mic, active_system_source) = match stream_manager
             .start_streams(
                 microphone_device,
                 |name| resolve_mic_isolation(mic_isolation_pref, Some(name), recording_mode, None),
@@ -105,7 +108,7 @@ impl RecordingManager {
             )
             .await
         {
-            Ok(active_mic) => active_mic,
+            Ok(active) => active,
             Err(e) => {
                 state.stop_recording();
                 if let Err(stop_error) = stream_manager.stop_streams() {
@@ -194,11 +197,12 @@ impl RecordingManager {
             system_error_sender,
             system_error_receiver: Some(system_error_receiver),
             active_mic_name,
-            active_system_source: system_source,
+            active_system_source,
             recording_mode,
             mic_isolation_override: None,
-            mic_mutation_seq: 0,
-            system_mutation_seq: 0,
+            next_recovery_token: 1,
+            mic_recovery_token: None,
+            system_recovery_token: None,
         })
     }
 
@@ -208,9 +212,10 @@ impl RecordingManager {
         self.device_monitor.stop_monitoring().await;
         let duration_seconds = self.state.get_active_recording_duration();
 
-        // Stop capture streams FIRST while `state.is_active()` is still true (unless paused) and
-        // the capture channel is still open, so `CaptureInner::drop` flushes any active resampler
-        // tail into the pipeline before we close the channel.
+        // Freeze ALL new capture callback admission on BOTH mic and system simultaneously before
+        // tearing down streams sequentially, while keeping `audio_sender` open solely for
+        // already-admitted pre-stop active-epoch resampler tail flushes.
+        self.state.begin_stopping_save();
         if let Err(e) = self.stream_manager.stop_streams() {
             error!("Error stopping audio streams: {}", e);
         }
@@ -244,7 +249,7 @@ impl RecordingManager {
             live.detach_display();
         }
         self.device_monitor.stop_monitoring().await;
-        self.state.stop_recording();
+        self.state.begin_discarding();
         if let Err(e) = self.stream_manager.stop_streams() {
             error!("Error stopping audio streams during discard: {}", e);
         }
@@ -271,7 +276,9 @@ impl RecordingManager {
     }
 
     pub fn pause_recording(&self) -> Result<()> {
-        self.state.pause_recording()
+        self.state.pause_recording()?;
+        self.stream_manager.flush_active_tails_for_pause();
+        Ok(())
     }
 
     pub fn resume_recording(&self) -> Result<()> {
@@ -320,11 +327,11 @@ impl RecordingManager {
     }
 
     /// Hand the runtime mic-error stream to the background recovery processor.
-    pub fn take_mic_error_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<String>> {
+    pub fn take_mic_error_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<StreamErrorEvent>> {
         self.mic_error_receiver.take()
     }
 
-    pub fn mic_error_sender(&self) -> mpsc::UnboundedSender<String> {
+    pub fn mic_error_sender(&self) -> mpsc::UnboundedSender<StreamErrorEvent> {
         self.mic_error_sender.clone()
     }
 
@@ -332,16 +339,48 @@ impl RecordingManager {
         self.active_mic_name.clone()
     }
 
+    pub fn active_mic_generation(&self) -> Option<u64> {
+        self.stream_manager.active_mic_generation()
+    }
+
     pub fn active_system_source(&self) -> Option<SystemSource> {
         self.active_system_source.clone()
     }
 
-    pub fn mic_mutation_seq(&self) -> u64 {
-        self.mic_mutation_seq
+    pub fn active_system_generation(&self) -> Option<u64> {
+        self.stream_manager.active_system_generation()
     }
 
-    pub fn system_mutation_seq(&self) -> u64 {
-        self.system_mutation_seq
+    fn alloc_recovery_token(&mut self) -> u64 {
+        let token = self.next_recovery_token;
+        self.next_recovery_token = self.next_recovery_token.wrapping_add(1).max(1);
+        token
+    }
+
+    pub fn claim_mic_recovery(&mut self) -> u64 {
+        let token = self.alloc_recovery_token();
+        self.mic_recovery_token = Some(token);
+        token
+    }
+
+    pub fn mic_recovery_token(&self) -> Option<u64> {
+        self.mic_recovery_token
+    }
+
+    pub fn claim_system_recovery(&mut self) -> u64 {
+        let token = self.alloc_recovery_token();
+        self.system_recovery_token = Some(token);
+        token
+    }
+
+    pub fn system_recovery_token(&self) -> Option<u64> {
+        self.system_recovery_token
+    }
+
+    pub fn clear_system_recovery_token(&mut self, expected: u64) {
+        if self.system_recovery_token == Some(expected) {
+            self.system_recovery_token = None;
+        }
     }
 
     pub fn recording_mode(&self) -> RecordingMode {
@@ -382,7 +421,12 @@ impl RecordingManager {
         self.state.set_mic_isolation(active);
         #[cfg(not(windows))]
         self.stream_manager.set_active_mic_isolated(active);
-        self.mic_mutation_seq = self.mic_mutation_seq.wrapping_add(1);
+        // Only a live toggle acting on an actually installed microphone supersedes a pending
+        // recovery; policy-only updates while the mic slot is empty MUST preserve recovery
+        // ownership so automatic recovery completes with the updated policy.
+        if self.has_microphone() {
+            self.mic_recovery_token = None;
+        }
         if active != prev {
             self.state.request_aec_dsp_reset();
         }
@@ -401,7 +445,6 @@ impl RecordingManager {
         self.state.set_mic_isolation(active);
         #[cfg(not(windows))]
         self.stream_manager.set_active_mic_isolated(active);
-        self.mic_mutation_seq = self.mic_mutation_seq.wrapping_add(1);
         if active != prev {
             self.state.request_aec_dsp_reset();
         }
@@ -425,7 +468,6 @@ impl RecordingManager {
             .set_active_mic_is_headset(mic_name.is_some_and(is_headset_mic));
         #[cfg(not(windows))]
         self.stream_manager.set_active_mic_isolated(active);
-        self.mic_mutation_seq = self.mic_mutation_seq.wrapping_add(1);
         if active != prev {
             self.state.request_aec_dsp_reset();
         }
@@ -441,11 +483,13 @@ impl RecordingManager {
     }
 
     /// Hand the runtime system-error stream to the background recovery task.
-    pub fn take_system_error_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<String>> {
+    pub fn take_system_error_receiver(
+        &mut self,
+    ) -> Option<mpsc::UnboundedReceiver<StreamErrorEvent>> {
         self.system_error_receiver.take()
     }
 
-    pub fn system_error_sender(&self) -> mpsc::UnboundedSender<String> {
+    pub fn system_error_sender(&self) -> mpsc::UnboundedSender<StreamErrorEvent> {
         self.system_error_sender.clone()
     }
 
@@ -466,7 +510,7 @@ impl RecordingManager {
         self.state
             .set_active_mic_is_headset(is_headset_mic(&device.name));
         self.stream_manager.set_mic_stream(stream);
-        self.mic_mutation_seq = self.mic_mutation_seq.wrapping_add(1);
+        self.mic_recovery_token = None;
         self.device_monitor
             .notify_mic_swapped(Some(device.name.clone()), follow_default);
     }
@@ -475,7 +519,7 @@ impl RecordingManager {
     pub fn clear_mic_in_monitor(&mut self, follow_default: Option<bool>) {
         self.active_mic_name = None;
         self.state.set_active_mic_is_headset(false);
-        self.mic_mutation_seq = self.mic_mutation_seq.wrapping_add(1);
+        self.mic_recovery_token = None;
         self.device_monitor.notify_mic_swapped(None, follow_default);
     }
 
@@ -494,13 +538,13 @@ impl RecordingManager {
         if source.is_some() {
             self.active_system_source = source;
         }
-        self.system_mutation_seq = self.system_mutation_seq.wrapping_add(1);
+        self.system_recovery_token = None;
     }
 
-    /// Record that the system stream was intentionally cleared (e.g. manual switch with no output).
+    /// Record that the system stream was cleared (manual switch with no output or failed rollback).
     pub fn clear_system_source(&mut self) {
         self.active_system_source = None;
-        self.system_mutation_seq = self.system_mutation_seq.wrapping_add(1);
+        self.system_recovery_token = None;
     }
 
     pub fn get_state(&self) -> &Arc<RecordingState> {

@@ -48,6 +48,34 @@ pub enum AudioError {
     AppAudioEnded,
 }
 
+/// Runtime stream error tagged with the originating stream's immutable generation.
+///
+/// `stream_generation: Some(gen)` binds the error to the stream that emitted it so a queued error
+/// from an outgoing/replaced stream never tears down a healthy replacement.
+/// `stream_generation: None` is an explicit empty-slot recovery trigger (used when a manual swap
+/// or reopen failed rollback and left the stream slot empty).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamErrorEvent {
+    pub stream_generation: Option<u64>,
+    pub message: String,
+}
+
+impl StreamErrorEvent {
+    pub fn for_stream(stream_generation: u64, message: impl Into<String>) -> Self {
+        Self {
+            stream_generation: Some(stream_generation),
+            message: message.into(),
+        }
+    }
+
+    pub fn empty_slot(message: impl Into<String>) -> Self {
+        Self {
+            stream_generation: None,
+            message: message.into(),
+        }
+    }
+}
+
 impl AudioError {
     /// Capture continues after a recoverable error (a disconnected mic falls back to the
     /// default input).
@@ -88,6 +116,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 pub struct RecordingState {
     is_recording: AtomicBool,
+    /// True while new capture callbacks are allowed to enter capture resamplers and the pipeline.
+    /// Cleared immediately by `begin_stopping_save()` and `begin_discarding()` so teardown stalls
+    /// on one stream can never admit post-stop audio from another stream.
+    admitting_capture: AtomicBool,
+    /// True once `begin_discarding()` starts so teardown never flushes buffered tails.
+    is_discarding: AtomicBool,
     capture_epoch: AtomicU32,
     mic_gap_ms: AtomicU64,
     system_expected: AtomicBool,
@@ -162,7 +196,9 @@ impl RecordingState {
     }
 
     pub fn start_recording(&self) -> Result<()> {
+        self.is_discarding.store(false, Ordering::SeqCst);
         self.is_recording.store(true, Ordering::SeqCst);
+        self.admitting_capture.store(true, Ordering::SeqCst);
         *lock(&self.recording_start) = Some(Instant::now());
         self.error_count.store(0, Ordering::SeqCst);
         self.recoverable_error_count.store(0, Ordering::SeqCst);
@@ -170,8 +206,23 @@ impl RecordingState {
         Ok(())
     }
 
+    /// Freeze ALL new capture callback admission across both mic and system simultaneously while
+    /// keeping `audio_sender` open solely for already-admitted pre-stop active-epoch tail flushes.
+    pub fn begin_stopping_save(&self) {
+        self.admitting_capture.store(false, Ordering::SeqCst);
+    }
+
+    /// Mark the session as discarding, freeze new capture admission, and immediately close
+    /// `audio_sender` so teardown flushes zero samples.
+    pub fn begin_discarding(&self) {
+        self.is_discarding.store(true, Ordering::SeqCst);
+        self.admitting_capture.store(false, Ordering::SeqCst);
+        self.stop_recording();
+    }
+
     /// Stop accepting audio and close the pipeline channel (the pipeline then drains).
     pub fn stop_recording(&self) {
+        self.admitting_capture.store(false, Ordering::SeqCst);
         self.is_recording.store(false, Ordering::SeqCst);
         self.is_paused.store(false, Ordering::SeqCst);
         *lock(&self.pause_start) = None;
@@ -225,6 +276,16 @@ impl RecordingState {
         self.is_recording() && !self.is_paused()
     }
 
+    /// True only while recording is active (not paused, not stopping, not discarding) and new
+    /// capture callbacks may admit audio into capture resamplers and the pipeline.
+    pub fn is_admitting_capture(&self) -> bool {
+        self.is_recording() && !self.is_paused() && self.admitting_capture.load(Ordering::SeqCst)
+    }
+
+    pub fn is_discarding(&self) -> bool {
+        self.is_discarding.load(Ordering::SeqCst)
+    }
+
     /// Attach the pipeline. Chunks captured before this are skipped, so this is audio time 0:
     /// the recording clock restarts here (opening the streams can take seconds).
     pub fn set_audio_sender(&self, sender: mpsc::UnboundedSender<AudioChunk>) {
@@ -234,7 +295,7 @@ impl RecordingState {
     }
 
     pub fn capture_epoch(&self) -> u32 {
-        if self.is_active() {
+        if self.is_admitting_capture() {
             self.capture_epoch.load(Ordering::SeqCst)
         } else {
             0
@@ -262,11 +323,7 @@ impl RecordingState {
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
     }
 
-    /// Hand a capture chunk to the pipeline. Chunks are dropped while paused.
-    pub fn send_audio_chunk(&self, mut chunk: AudioChunk) -> Result<()> {
-        if self.is_paused() {
-            return Ok(());
-        }
+    fn deliver_chunk(&self, mut chunk: AudioChunk) -> Result<()> {
         if chunk.device_type == DeviceType::Microphone && chunk.mic_policy.is_none() {
             chunk.mic_policy = Some(MicChunkPolicy {
                 isolated: self.is_mic_isolation_active(),
@@ -284,6 +341,32 @@ impl RecordingState {
                 "Audio pipeline not ready - no sender available"
             )),
         }
+    }
+
+    /// Hand a live capture chunk to the pipeline. Silently dropped while paused or once
+    /// `begin_stopping_save()` has frozen new capture admission.
+    pub fn send_audio_chunk(&self, chunk: AudioChunk) -> Result<()> {
+        if !self.is_admitting_capture() {
+            if self.is_recording() {
+                return Ok(());
+            }
+            return Err(anyhow::anyhow!(
+                "Audio pipeline not ready - no sender available"
+            ));
+        }
+        self.deliver_chunk(chunk)
+    }
+
+    /// Deliver an already-admitted pre-pause or pre-stop active-epoch resampler tail to the
+    /// pipeline. Permitted while `is_recording() && !is_discarding()`, and rejected once
+    /// `stop_recording()` or `begin_discarding()` closes capture.
+    pub(crate) fn send_flushed_tail_chunk(&self, chunk: AudioChunk) -> Result<()> {
+        if !self.is_recording() || self.is_discarding() {
+            return Err(anyhow::anyhow!(
+                "Audio pipeline not ready - no sender available"
+            ));
+        }
+        self.deliver_chunk(chunk)
     }
 
     pub fn set_error_callback<F>(&self, callback: F)
@@ -350,6 +433,7 @@ impl RecordingState {
     /// Reset everything (end of session).
     pub fn cleanup(&self) {
         self.stop_recording();
+        self.is_discarding.store(false, Ordering::SeqCst);
         *lock(&self.error_callback) = None;
         *lock(&self.recording_start) = None;
         *lock(&self.total_pause_duration) = Duration::ZERO;
@@ -445,5 +529,48 @@ mod tests {
         assert_eq!(received, 2);
         assert!(rx.is_closed());
         assert!(state.send_audio_chunk(chunk()).is_err());
+    }
+
+    #[test]
+    fn begin_stopping_save_freezes_new_admission_while_allowing_flushed_tails_and_discard_blocks_all(
+    ) {
+        let state = RecordingState::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        state.set_audio_sender(tx);
+        state.start_recording().unwrap();
+        assert!(state.is_admitting_capture());
+        assert!(!state.is_discarding());
+
+        // Active chunk admitted normally.
+        state.send_audio_chunk(chunk()).unwrap();
+        // Freeze admission for save teardown: new callbacks drop silently while flushed tails pass.
+        state.begin_stopping_save();
+        assert!(!state.is_admitting_capture());
+        assert_eq!(state.capture_epoch(), 0);
+        state.send_audio_chunk(chunk()).unwrap(); // dropped
+        state.send_flushed_tail_chunk(chunk()).unwrap(); // admitted
+
+        // Closing via `stop_recording` rejects both live and flushed tails.
+        state.stop_recording();
+        assert!(state.send_audio_chunk(chunk()).is_err());
+        assert!(state.send_flushed_tail_chunk(chunk()).is_err());
+
+        let mut received = 0;
+        while rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, 2, "expected 1 active chunk + 1 flushed tail only");
+
+        // Discard immediately closes channel and marks `is_discarding`, rejecting tail flushes.
+        let state_discard = RecordingState::new();
+        let (tx_d, mut rx_d) = mpsc::unbounded_channel();
+        state_discard.set_audio_sender(tx_d);
+        state_discard.start_recording().unwrap();
+        state_discard.begin_discarding();
+        assert!(state_discard.is_discarding());
+        assert!(!state_discard.is_admitting_capture());
+        assert!(state_discard.send_flushed_tail_chunk(chunk()).is_err());
+        assert!(rx_d.try_recv().is_err());
+        assert!(rx_d.is_closed());
     }
 }

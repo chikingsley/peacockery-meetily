@@ -14,7 +14,9 @@ use super::audio_processing::audio_to_mono;
 use super::devices::AudioDevice;
 use super::mic_processing::is_headset_mic;
 use super::pipeline::PIPELINE_SAMPLE_RATE;
-use super::recording_state::{AudioChunk, AudioError, DeviceType, MicChunkPolicy, RecordingState};
+use super::recording_state::{
+    AudioChunk, AudioError, DeviceType, MicChunkPolicy, RecordingState, StreamErrorEvent,
+};
 
 /// Fixed input block for the persistent capture resampler.
 const RESAMPLER_CHUNK_SIZE: usize = 512;
@@ -82,6 +84,9 @@ struct ResamplerState {
     epoch: u32,
     in_samples_epoch: u64,
     out_samples_epoch: u64,
+    /// Microphone isolation/headset policy captured while admitting samples in the current epoch,
+    /// preserved when flushing the outgoing epoch's tail at pause or stop boundaries.
+    last_policy: Option<MicChunkPolicy>,
 }
 
 impl ResamplerState {
@@ -97,6 +102,7 @@ impl ResamplerState {
             epoch: initial_epoch,
             in_samples_epoch: 0,
             out_samples_epoch: 0,
+            last_policy: None,
         }
     }
 
@@ -105,6 +111,7 @@ impl ResamplerState {
             || self.in_samples_epoch > 0
             || self.out_samples_epoch > 0
             || self.epoch != 0
+            || self.last_policy.is_some()
     }
 
     fn reset(&mut self, from_rate: u32, needs_resampling: bool, new_epoch: u32) {
@@ -112,6 +119,7 @@ impl ResamplerState {
         self.in_samples_epoch = 0;
         self.out_samples_epoch = 0;
         self.epoch = new_epoch;
+        self.last_policy = None;
         if needs_resampling {
             if let Some(resampler) = self.resampler.as_mut() {
                 resampler.reset();
@@ -143,6 +151,13 @@ struct CaptureInner {
 }
 
 impl CaptureInner {
+    fn current_mic_policy(&self) -> Option<MicChunkPolicy> {
+        (self.device_type == DeviceType::Microphone).then(|| MicChunkPolicy {
+            isolated: self.mic_isolated.load(Ordering::Relaxed),
+            is_headset: self.is_headset,
+        })
+    }
+
     fn reset_resampler_if_dirty(&self) {
         if !self.needs_resampling {
             return;
@@ -154,15 +169,34 @@ impl CaptureInner {
         }
     }
 
-    fn emit_chunk(&self, mono: Vec<f32>) {
-        if mono.is_empty() {
+    /// Handles a callback arriving while capture admission is frozen (paused, stopping-save,
+    /// stopped, or discarding) WITHOUT touching incoming callback samples.
+    fn handle_inactive_callback(&self) {
+        if !self.needs_resampling {
             return;
         }
+        if self.state.is_recording() && !self.state.is_discarding() {
+            // Paused or stopping-save: lazily flush any already-admitted pre-pause / pre-stop
+            // active epoch buffered in `rs` (pure zero-padding), then immediately reset `rs`.
+            self.flush();
+        } else {
+            self.reset_resampler_if_dirty();
+        }
+    }
+
+    /// Sends one chunk into the pipeline channel without invoking `report_error` while any
+    /// `CaptureInner` mutex is held.
+    fn try_send_chunk(
+        &self,
+        mono: Vec<f32>,
+        mic_policy: Option<MicChunkPolicy>,
+        allow_tail_channel: bool,
+    ) -> Option<AudioError> {
+        if mono.is_empty() {
+            return None;
+        }
         let chunk_id = self.chunk_counter.fetch_add(1, Ordering::SeqCst);
-        let mic_policy = (self.device_type == DeviceType::Microphone).then(|| MicChunkPolicy {
-            isolated: self.mic_isolated.load(Ordering::Relaxed),
-            is_headset: self.is_headset,
-        });
+        let mic_policy = mic_policy.or_else(|| self.current_mic_policy());
         let audio_chunk = AudioChunk {
             data: mono,
             device_type: self.device_type.clone(),
@@ -170,11 +204,16 @@ impl CaptureInner {
             mic_policy,
         };
 
-        if let Err(e) = self.state.send_audio_chunk(audio_chunk) {
+        let result = if allow_tail_channel {
+            self.state.send_flushed_tail_chunk(audio_chunk)
+        } else {
+            self.state.send_audio_chunk(audio_chunk)
+        };
+        if let Err(e) = result {
             let message = e.to_string();
             if message.contains("Audio pipeline not ready") {
                 debug!("Audio pipeline not ready yet, skipping chunk {}", chunk_id);
-                return;
+                return None;
             }
             warn!("Failed to send audio chunk: {}", message);
             let error = if message.contains("channel closed") {
@@ -182,132 +221,224 @@ impl CaptureInner {
             } else {
                 AudioError::ProcessingFailed
             };
-            self.state.report_error(error);
+            return Some(error);
         }
+        None
     }
 
-    fn resample_to_pipeline_rate(&self, mono: Vec<f32>, current_epoch: u32) -> Option<Vec<f32>> {
-        let Ok(mut rs) = self.resampler.lock() else {
-            return Some(super::audio_processing::resample_audio(
-                &mono,
-                self.sample_rate,
-                PIPELINE_SAMPLE_RATE,
-            ));
-        };
-        if rs.epoch != current_epoch {
-            rs.reset(self.sample_rate, self.needs_resampling, current_epoch);
+    /// Zero-pads and drains the remaining output samples (`in_samples_epoch -> expected_out`) of
+    /// an outgoing active epoch without ever reading any incoming paused/post-stop data.
+    fn drain_tail_locked(&self, rs: &mut ResamplerState) -> (Vec<f32>, Option<MicChunkPolicy>) {
+        if rs.in_samples_epoch == 0 {
+            return (Vec::new(), None);
         }
+        let policy = rs.last_policy.or_else(|| self.current_mic_policy());
         if rs.resampler.is_none() {
-            return Some(super::audio_processing::resample_audio(
-                &mono,
-                self.sample_rate,
-                PIPELINE_SAMPLE_RATE,
-            ));
+            let leftover = std::mem::take(&mut rs.input_buffer);
+            let flushed = if leftover.is_empty() {
+                Vec::new()
+            } else {
+                super::audio_processing::resample_audio(
+                    &leftover,
+                    self.sample_rate,
+                    PIPELINE_SAMPLE_RATE,
+                )
+            };
+            return (flushed, policy);
         }
 
-        rs.in_samples_epoch += mono.len() as u64;
-        rs.input_buffer.extend_from_slice(&mono);
-        let mut output = Vec::new();
-        while rs.input_buffer.len() >= RESAMPLER_CHUNK_SIZE {
-            let block: Vec<f32> = rs.input_buffer.drain(..RESAMPLER_CHUNK_SIZE).collect();
-            let res = rs
-                .resampler
-                .as_mut()
-                .expect("checked Some above")
-                .process(&[block], None);
-            match res {
-                Ok(mut waves_out) => {
-                    if let Some(channel) = waves_out.pop() {
-                        // `SincFixedIn` initializes `last_index = -(sinc_len / 2)` so output
-                        // sample 0 already aligns with input sample 0 (0 leading zeros); its
-                        // `output_delay()` is trailing lookahead buffered until `flush()`.
-                        output.extend_from_slice(&channel);
-                        rs.out_samples_epoch += channel.len() as u64;
-                    }
-                }
-                Err(e) => {
-                    warn!("Persistent resampler failed: {}", e);
+        let expected_out = ((rs.in_samples_epoch as f64 * PIPELINE_SAMPLE_RATE as f64)
+            / f64::from(self.sample_rate))
+        .round() as u64;
+        let remaining = expected_out.saturating_sub(rs.out_samples_epoch) as usize;
+        let mut flushed = Vec::with_capacity(remaining);
+        if remaining > 0 {
+            for _ in 0..MAX_FLUSH_BLOCKS {
+                if flushed.len() >= remaining {
                     break;
+                }
+                if rs.input_buffer.len() < RESAMPLER_CHUNK_SIZE {
+                    rs.input_buffer.resize(RESAMPLER_CHUNK_SIZE, 0.0);
+                }
+                let block: Vec<f32> = rs.input_buffer.drain(..RESAMPLER_CHUNK_SIZE).collect();
+                let res = rs
+                    .resampler
+                    .as_mut()
+                    .expect("checked Some above")
+                    .process(&[block], None);
+                match res {
+                    Ok(mut waves_out) => {
+                        let Some(channel) = waves_out.pop() else {
+                            break;
+                        };
+                        if channel.is_empty() {
+                            break;
+                        }
+                        let need = remaining - flushed.len();
+                        let take = channel.len().min(need);
+                        flushed.extend_from_slice(&channel[..take]);
+                        rs.out_samples_epoch += take as u64;
+                    }
+                    Err(e) => {
+                        warn!("Persistent resampler flush failed: {}", e);
+                        break;
+                    }
                 }
             }
         }
-        if output.is_empty() {
-            None
-        } else {
-            Some(output)
+        (flushed, policy)
+    }
+
+    fn process_resampled_and_emit(&self, mono: Vec<f32>) {
+        let mut deferred_errors: Vec<AudioError> = Vec::new();
+        {
+            let Ok(mut rs) = self.resampler.lock() else {
+                if !self.state.is_admitting_capture() {
+                    return;
+                }
+                let resampled = super::audio_processing::resample_audio(
+                    &mono,
+                    self.sample_rate,
+                    PIPELINE_SAMPLE_RATE,
+                );
+                if let Some(err) = self.try_send_chunk(resampled, None, false) {
+                    self.state.report_error(err);
+                }
+                return;
+            };
+
+            // Re-check admission INSIDE the resampler mutex so no callback racing
+            // `begin_stopping_save()` or `pause_recording()` can ever sneak samples into `rs`.
+            if !self.state.is_admitting_capture() {
+                if self.state.is_recording()
+                    && !self.state.is_discarding()
+                    && rs.in_samples_epoch > 0
+                {
+                    let (tail, policy) = self.drain_tail_locked(&mut rs);
+                    rs.reset(self.sample_rate, self.needs_resampling, 0);
+                    if let Some(err) = self.try_send_chunk(tail, policy, true) {
+                        deferred_errors.push(err);
+                    }
+                } else if rs.has_buffered_state() {
+                    rs.reset(self.sample_rate, self.needs_resampling, 0);
+                }
+            } else {
+                let current_epoch = self.state.capture_epoch();
+                if current_epoch == 0 {
+                    if rs.has_buffered_state() {
+                        rs.reset(self.sample_rate, self.needs_resampling, 0);
+                    }
+                } else {
+                    if rs.epoch != current_epoch {
+                        // Zero-callback pause/resume: finalize and flush the outgoing active epoch
+                        // FIRST using pure zero-padding (never touching the new epoch's `mono`),
+                        // then immediately reset `rs` so ZERO FIR history crosses the boundary.
+                        if rs.in_samples_epoch > 0
+                            && self.state.is_recording()
+                            && !self.state.is_discarding()
+                        {
+                            let (tail, policy) = self.drain_tail_locked(&mut rs);
+                            if let Some(err) = self.try_send_chunk(tail, policy, true) {
+                                deferred_errors.push(err);
+                            }
+                        }
+                        rs.reset(self.sample_rate, self.needs_resampling, current_epoch);
+                    }
+
+                    let chunk_policy = self.current_mic_policy();
+                    rs.last_policy = chunk_policy;
+
+                    if rs.resampler.is_none() {
+                        let resampled = super::audio_processing::resample_audio(
+                            &mono,
+                            self.sample_rate,
+                            PIPELINE_SAMPLE_RATE,
+                        );
+                        if let Some(err) = self.try_send_chunk(resampled, chunk_policy, true) {
+                            deferred_errors.push(err);
+                        }
+                    } else {
+                        rs.in_samples_epoch += mono.len() as u64;
+                        rs.input_buffer.extend_from_slice(&mono);
+                        let mut output = Vec::new();
+                        while rs.input_buffer.len() >= RESAMPLER_CHUNK_SIZE {
+                            let block: Vec<f32> =
+                                rs.input_buffer.drain(..RESAMPLER_CHUNK_SIZE).collect();
+                            let res = rs
+                                .resampler
+                                .as_mut()
+                                .expect("checked Some above")
+                                .process(&[block], None);
+                            match res {
+                                Ok(mut waves_out) => {
+                                    if let Some(channel) = waves_out.pop() {
+                                        // `SincFixedIn` initializes `last_index = -(sinc_len / 2)`
+                                        // so output sample 0 already aligns with input sample 0;
+                                        // its `output_delay()` is trailing lookahead flushed at
+                                        // pause and teardown boundaries.
+                                        output.extend_from_slice(&channel);
+                                        rs.out_samples_epoch += channel.len() as u64;
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("Persistent resampler failed: {}", e);
+                                    break;
+                                }
+                            }
+                        }
+                        // Send while holding `rs` lock (via tail-allowed path since admission was
+                        // already verified inside this lock) so a racing pause/stop flush strictly
+                        // orders the remaining tail AFTER this already-admitted block.
+                        if let Some(err) = self.try_send_chunk(output, chunk_policy, true) {
+                            deferred_errors.push(err);
+                        }
+                    }
+                }
+            }
+        }
+        for err in deferred_errors {
+            self.state.report_error(err);
         }
     }
 
-    /// Idempotently flushes any remaining buffered samples and `SincFixedIn::output_delay()` tail
-    /// for the current active capture epoch. Strict no-op while paused, stopped, or discarded.
+    /// Idempotently flushes any already-admitted buffered samples and `SincFixedIn::output_delay()`
+    /// tail for the outgoing active capture epoch, then immediately resets filter state.
+    /// Strict no-op when stopped, discarded, or when no active samples are buffered (including
+    /// paused teardown after pause already flushed).
     fn flush(&self) {
-        if !self.needs_resampling || !self.state.is_active() {
+        if !self.needs_resampling {
             return;
         }
-        let current_epoch = self.state.capture_epoch();
-        if current_epoch == 0 {
+        if !self.state.is_recording() || self.state.is_discarding() {
+            self.reset_resampler_if_dirty();
             return;
         }
 
-        let tail = {
+        let deferred_error = {
             let Ok(mut rs) = self.resampler.lock() else {
                 return;
             };
-            if rs.in_samples_epoch == 0 || rs.epoch != current_epoch {
+            if !self.state.is_recording() || self.state.is_discarding() {
+                if rs.has_buffered_state() {
+                    rs.reset(self.sample_rate, self.needs_resampling, 0);
+                }
                 return;
             }
-            if rs.resampler.is_none() {
-                rs.reset(self.sample_rate, self.needs_resampling, current_epoch);
+            if rs.in_samples_epoch == 0 {
+                if rs.has_buffered_state() {
+                    rs.reset(self.sample_rate, self.needs_resampling, 0);
+                }
                 return;
             }
 
-            let expected_out = ((rs.in_samples_epoch as f64 * PIPELINE_SAMPLE_RATE as f64)
-                / f64::from(self.sample_rate))
-            .round() as u64;
-            let remaining = expected_out.saturating_sub(rs.out_samples_epoch) as usize;
-            let mut flushed = Vec::with_capacity(remaining);
-            if remaining > 0 {
-                for _ in 0..MAX_FLUSH_BLOCKS {
-                    if flushed.len() >= remaining {
-                        break;
-                    }
-                    if rs.input_buffer.len() < RESAMPLER_CHUNK_SIZE {
-                        rs.input_buffer.resize(RESAMPLER_CHUNK_SIZE, 0.0);
-                    }
-                    let block: Vec<f32> = rs.input_buffer.drain(..RESAMPLER_CHUNK_SIZE).collect();
-                    let res = rs
-                        .resampler
-                        .as_mut()
-                        .expect("checked Some above")
-                        .process(&[block], None);
-                    match res {
-                        Ok(mut waves_out) => {
-                            let Some(channel) = waves_out.pop() else {
-                                break;
-                            };
-                            if channel.is_empty() {
-                                break;
-                            }
-                            let need = remaining - flushed.len();
-                            let take = channel.len().min(need);
-                            flushed.extend_from_slice(&channel[..take]);
-                            rs.out_samples_epoch += take as u64;
-                        }
-                        Err(e) => {
-                            warn!("Persistent resampler flush failed: {}", e);
-                            break;
-                        }
-                    }
-                }
-            }
-            // Clear state so a subsequent flush (or Drop after explicit flush) is a no-op.
-            rs.reset(self.sample_rate, self.needs_resampling, current_epoch);
-            flushed
+            let (tail, policy) = self.drain_tail_locked(&mut rs);
+            // Clear state so a subsequent flush (or Drop after pause/explicit flush) is a no-op.
+            rs.reset(self.sample_rate, self.needs_resampling, 0);
+            self.try_send_chunk(tail, policy, true)
         };
 
-        if !tail.is_empty() && self.state.is_active() && self.state.capture_epoch() == current_epoch
-        {
-            self.emit_chunk(tail);
+        if let Some(err) = deferred_error {
+            self.state.report_error(err);
         }
     }
 }
@@ -325,8 +456,9 @@ pub struct AudioCapture {
     clock_origin: Option<cpal::StreamInstant>,
     monotonic_origin: Option<Instant>,
     inner: Arc<CaptureInner>,
-    /// Optional recovery channel for runtime capture failures (mic and system).
-    stream_error_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Optional recovery channel for runtime capture failures (mic and system), tagged with this
+    /// stream's immutable generation.
+    stream_error_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamErrorEvent>>,
 }
 
 impl AudioCapture {
@@ -357,8 +489,28 @@ impl AudioCapture {
         device_type: DeviceType,
         mic_isolated: Arc<AtomicBool>,
     ) -> Self {
-        let needs_resampling = sample_rate != PIPELINE_SAMPLE_RATE;
         let generation = state.next_stream_generation(&device_type);
+        Self::new_with_isolation_and_generation(
+            device,
+            state,
+            sample_rate,
+            channels,
+            device_type,
+            mic_isolated,
+            generation,
+        )
+    }
+
+    pub fn new_with_isolation_and_generation(
+        device: Arc<AudioDevice>,
+        state: Arc<RecordingState>,
+        sample_rate: u32,
+        channels: u16,
+        device_type: DeviceType,
+        mic_isolated: Arc<AtomicBool>,
+        generation: u64,
+    ) -> Self {
+        let needs_resampling = sample_rate != PIPELINE_SAMPLE_RATE;
         let is_headset = device_type == DeviceType::Microphone && is_headset_mic(&device.name);
         let initial_epoch = state.capture_epoch();
         info!(
@@ -398,7 +550,14 @@ impl AudioCapture {
         }
     }
 
-    pub fn set_error_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<String>) {
+    pub fn generation(&self) -> u64 {
+        self.inner.generation
+    }
+
+    pub fn set_error_sender(
+        &mut self,
+        sender: tokio::sync::mpsc::UnboundedSender<StreamErrorEvent>,
+    ) {
         self.stream_error_tx = Some(sender);
     }
 
@@ -486,15 +645,17 @@ impl AudioCapture {
 
     /// Process one capture callback buffer.
     pub fn process_audio_data(&self, data: &[f32]) {
-        // Reject inactive or paused callbacks BEFORE downmixing or feeding the resampler so
-        // paused speech can NEVER enter FIR filter history and leak after resume.
-        if !self.inner.state.is_active() {
-            self.inner.reset_resampler_if_dirty();
+        // Reject inactive, paused, or stopping-save callbacks BEFORE downmixing or feeding the
+        // resampler so paused or post-stop audio can NEVER enter FIR filter history or the
+        // pipeline. Any already-admitted pre-pause/pre-stop active tail flushes with pure
+        // zero-padding and resets `ResamplerState` immediately.
+        if !self.inner.state.is_admitting_capture() {
+            self.inner.handle_inactive_callback();
             return;
         }
         let current_epoch = self.inner.state.capture_epoch();
         if current_epoch == 0 {
-            self.inner.reset_resampler_if_dirty();
+            self.inner.handle_inactive_callback();
             return;
         }
 
@@ -504,30 +665,28 @@ impl AudioCapture {
             data.to_vec()
         };
 
-        let mono = if self.inner.needs_resampling {
-            match self.inner.resample_to_pipeline_rate(mono, current_epoch) {
-                Some(resampled) => resampled,
-                None => return,
-            }
-        } else {
-            mono
-        };
-
-        self.inner.emit_chunk(mono);
+        if self.inner.needs_resampling {
+            self.inner.process_resampled_and_emit(mono);
+        } else if let Some(err) = self.inner.try_send_chunk(mono, None, false) {
+            self.inner.state.report_error(err);
+        }
     }
 
     /// Map a cpal stream error onto `AudioError` and report it (or schedule stream recovery).
     pub fn handle_stream_error(&self, error: cpal::StreamError) {
         error!(
-            "Audio stream error for {}: {}",
-            self.inner.device.name, error
+            "Audio stream error for {} (gen={}): {}",
+            self.inner.device.name, self.inner.generation, error
         );
         if let Some(tx) = &self.stream_error_tx {
             warn!(
-                "Scheduling {:?} audio recovery after stream error for '{}': {}",
-                self.inner.device_type, self.inner.device.name, error
+                "Scheduling {:?} audio recovery after stream error for '{}' (gen={}): {}",
+                self.inner.device_type, self.inner.device.name, self.inner.generation, error
             );
-            let _ = tx.send(error.to_string());
+            let _ = tx.send(StreamErrorEvent::for_stream(
+                self.inner.generation,
+                error.to_string(),
+            ));
             return;
         }
         let error_str = error.to_string().to_lowercase();
@@ -557,11 +716,14 @@ impl AudioCapture {
     /// A non-cpal source (Chrome or all-system loopback) stopped delivering audio.
     pub fn report_source_ended(&self, message: &str) {
         error!(
-            "Audio source '{}' ended: {}",
-            self.inner.device.name, message
+            "Audio source '{}' ended (gen={}): {}",
+            self.inner.device.name, self.inner.generation, message
         );
         if let Some(tx) = &self.stream_error_tx {
-            let _ = tx.send(message.to_string());
+            let _ = tx.send(StreamErrorEvent::for_stream(
+                self.inner.generation,
+                message.to_string(),
+            ));
             return;
         }
         self.inner.state.report_error(AudioError::AppAudioEnded);
@@ -700,8 +862,9 @@ mod resampler_lifecycle_tests {
             }
         }
 
-        // Also verify epoch reset when NO callbacks fire during pause (pre-pause tone buffered in
-        // resampler -> pause -> immediate resume -> silence -> post-resume silence stays 0.0).
+        // Also verify zero-callback pause/resume flushes the outgoing pre-pause active epoch
+        // FIRST and immediately resets filter state so ZERO FIR history leaks into post-resume
+        // silence (exact pre-pause tail preserved + exact 4,800 post-resume zeros).
         for &rate in &[16_000u32, 44_100] {
             let state = RecordingState::new();
             let (tx, mut rx) = mpsc::unbounded_channel();
@@ -719,8 +882,8 @@ mod resampler_lifecycle_tests {
                 DeviceType::Microphone,
                 Arc::new(AtomicBool::new(false)),
             );
-            // Feed < 512 samples of loud tone so it sits inside `input_buffer`, then pause + resume
-            // with 0 callbacks during pause.
+            // Feed < 512 samples of loud pre-pause active tone so it sits inside `input_buffer`,
+            // then pause + resume with 0 callbacks during pause, followed by 100 ms silence.
             capture.process_audio_data(&vec![0.8f32; 300]);
             state.pause_recording().unwrap();
             state.resume_recording().unwrap();
@@ -728,15 +891,32 @@ mod resampler_lifecycle_tests {
             drop(capture);
             state.stop_recording();
 
-            let mut post_resume = Vec::new();
+            let mut all_emitted = Vec::new();
             while let Ok(chunk) = rx.try_recv() {
-                post_resume.extend_from_slice(&chunk.data);
+                all_emitted.extend_from_slice(&chunk.data);
             }
-            let peak = post_resume.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-            assert_eq!(post_resume.len(), 4_800);
+            let expected_pre =
+                ((300.0 * f64::from(PIPELINE_SAMPLE_RATE)) / f64::from(rate)).round() as usize;
             assert_eq!(
-                peak, 0.0,
-                "{rate} Hz zero-callback pause/resume leaked pre-pause buffered tone (peak={peak})"
+                all_emitted.len(),
+                expected_pre + 4_800,
+                "{rate} Hz zero-callback pause/resume lost pre-pause or post-resume samples"
+            );
+            let pre_peak = all_emitted[..expected_pre]
+                .iter()
+                .map(|s| s.abs())
+                .fold(0.0f32, f32::max);
+            let post_peak = all_emitted[expected_pre..]
+                .iter()
+                .map(|s| s.abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                pre_peak > 0.5,
+                "{rate} Hz pre-pause active tone should be preserved (peak={pre_peak})"
+            );
+            assert_eq!(
+                post_peak, 0.0,
+                "{rate} Hz zero-callback pause/resume leaked pre-pause tone across resume (peak={post_peak})"
             );
         }
     }
@@ -843,14 +1023,15 @@ mod resampler_lifecycle_tests {
             );
         }
 
-        // Paused teardown and stopped/discarded teardown MUST flush 0 tail samples!
+        // Discarded teardown MUST flush 0 tail samples; paused teardown after pause flush MUST
+        // also flush 0 extra tail samples (and reject any paused audio callbacks).
         for &rate in &[16_000u32, 44_100] {
-            for &stop_before_drop in &[false, true] {
+            // 1. Discarded teardown flushes 0 samples.
+            {
                 let state = RecordingState::new();
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 state.set_audio_sender(tx);
                 state.start_recording().unwrap();
-
                 let device = Arc::new(AudioDevice::new(
                     "Microphone (Logitech BRIO)".to_string(),
                     HardwareDeviceType::Input,
@@ -863,16 +1044,9 @@ mod resampler_lifecycle_tests {
                     DeviceType::Microphone,
                     Arc::new(AtomicBool::new(false)),
                 );
-
-                // Feed fewer than 512 samples so everything stays buffered in `input_buffer`.
                 capture.process_audio_data(&vec![0.4f32; 300]);
                 assert!(rx.try_recv().is_err(), "expected samples still buffered");
-
-                if stop_before_drop {
-                    state.stop_recording();
-                } else {
-                    state.pause_recording().unwrap();
-                }
+                state.begin_discarding();
                 capture.flush();
                 drop(capture);
 
@@ -882,9 +1056,554 @@ mod resampler_lifecycle_tests {
                 }
                 assert_eq!(
                     flushed_samples, 0,
-                    "{rate} Hz (stop_before_drop={stop_before_drop}) must flush 0 samples"
+                    "{rate} Hz discard teardown must flush 0 samples"
                 );
             }
+
+            // 2. Pause eagerly flushes pre-pause active tail once; paused callbacks and paused
+            //    teardown afterwards flush 0 additional samples.
+            {
+                let state = RecordingState::new();
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                state.set_audio_sender(tx);
+                state.start_recording().unwrap();
+                let device = Arc::new(AudioDevice::new(
+                    "Microphone (Logitech BRIO)".to_string(),
+                    HardwareDeviceType::Input,
+                ));
+                let capture = AudioCapture::new_with_isolation(
+                    device,
+                    Arc::clone(&state),
+                    rate,
+                    1,
+                    DeviceType::Microphone,
+                    Arc::new(AtomicBool::new(false)),
+                );
+                capture.process_audio_data(&vec![0.4f32; 300]);
+                assert!(rx.try_recv().is_err(), "expected samples still buffered");
+
+                state.pause_recording().unwrap();
+                capture.flush(); // eager pause flush matching RecordingManager::pause_recording()
+                let expected_pre =
+                    ((300.0 * f64::from(PIPELINE_SAMPLE_RATE)) / f64::from(rate)).round() as usize;
+                let mut pause_flushed = 0usize;
+                while let Ok(chunk) = rx.try_recv() {
+                    pause_flushed += chunk.data.len();
+                }
+                assert_eq!(pause_flushed, expected_pre);
+
+                // Paused callbacks + paused stop-teardown MUST emit 0 extra samples.
+                capture.process_audio_data(&vec![0.9f32; 600]);
+                state.begin_stopping_save();
+                capture.flush();
+                drop(capture);
+                state.stop_recording();
+
+                let mut teardown_flushed = 0usize;
+                while let Ok(chunk) = rx.try_recv() {
+                    teardown_flushed += chunk.data.len();
+                }
+                assert_eq!(
+                    teardown_flushed, 0,
+                    "{rate} Hz paused teardown must flush 0 additional samples"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_admission_freeze_blocks_post_stop_system_audio_during_teardown_stall() {
+        // Finding 1 (HIGH) regression test:
+        // Simulate a 150 ms mic teardown stall after `begin_stopping_save()` while a concurrent
+        // 48 kHz system capture thread continuously pushes non-zero audio exclusively AFTER stop.
+        // Verify with BOTH 16 kHz and 44.1 kHz microphones through real `RecordingState`,
+        // `AudioPipeline`, and `RecordingSaver` (disk journal):
+        //   - Pre-stop 100 ms buffered mic tails STILL flush exact 4,800 samples!
+        //   - 0 post-stop system samples reach the pipeline or disk journal (`peak == 0.0`)!
+        use crate::audio::recording_saver::{MeetingTarget, RecordingSaver};
+        use std::sync::atomic::AtomicBool as StdAtomicBool;
+
+        for &mic_rate in &[16_000u32, 44_100] {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "meetily-stop-freeze-{}-{}",
+                mic_rate,
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let state = RecordingState::new();
+            state.start_recording().unwrap();
+            let (pipe_tx, pipe_rx) = mpsc::unbounded_channel();
+            state.set_audio_sender(pipe_tx);
+
+            let (rec_tx, rec_rx) = mpsc::unbounded_channel();
+            let target = MeetingTarget {
+                meeting_id: format!("test-stop-freeze-{mic_rate}"),
+                meeting_name: "Stop Freeze Test".to_string(),
+                folder: tmp_dir.clone(),
+            };
+            let mut saver = RecordingSaver::start(target, rec_rx).unwrap();
+
+            let pipeline = AudioPipeline::new(
+                pipe_rx,
+                PIPELINE_SAMPLE_RATE,
+                PipelineConfig {
+                    enable_aec: false,
+                    enable_mic_processor: false,
+                    ..PipelineConfig::default()
+                },
+                PipelineOutputs {
+                    recording: Some(rec_tx),
+                    live: None,
+                    levels: None,
+                },
+            );
+            let pipe_handle = tokio::spawn(pipeline.run());
+
+            let mic_capture = AudioCapture::new_with_isolation(
+                Arc::new(AudioDevice::new(
+                    "Microphone (Logitech BRIO)".to_string(),
+                    HardwareDeviceType::Input,
+                )),
+                Arc::clone(&state),
+                mic_rate,
+                1,
+                DeviceType::Microphone,
+                Arc::new(AtomicBool::new(false)),
+            );
+            let sys_capture = AudioCapture::new_with_isolation(
+                Arc::new(AudioDevice::new(
+                    "app:system".to_string(),
+                    HardwareDeviceType::Output,
+                )),
+                Arc::clone(&state),
+                PIPELINE_SAMPLE_RATE,
+                1,
+                DeviceType::System,
+                Arc::new(AtomicBool::new(false)),
+            );
+
+            // Pre-stop: 100 ms of quiet mic (with an impulse near 95 ms to prove tail flush)
+            // + 100 ms of silent system audio.
+            let mic_in_len = (mic_rate as usize * 100) / 1000;
+            let mut mic_pre = vec![0.0f32; mic_in_len];
+            mic_pre[(mic_rate as usize * 95) / 1000] = 0.5;
+            let mic_pkt = (mic_rate / 100) as usize;
+            for chunk in mic_pre.chunks(mic_pkt) {
+                mic_capture.process_audio_data(chunk);
+            }
+            for _ in 0..10 {
+                sys_capture.process_audio_data(&vec![0.0f32; 480]);
+            }
+
+            // `RecordingManager::stop_and_save()` freezes ALL capture admission BEFORE stopping
+            // streams sequentially!
+            state.begin_stopping_save();
+
+            // Spawn a system capture thread generating loud non-zero post-stop audio during a
+            // simulated 150 ms mic teardown stall!
+            let stop_sys_thread = Arc::new(StdAtomicBool::new(false));
+            let stop_flag_clone = Arc::clone(&stop_sys_thread);
+            let sys_capture_thread = sys_capture.clone();
+            let sys_callbacks_fired = Arc::new(AtomicU64::new(0));
+            let sys_callbacks_clone = Arc::clone(&sys_callbacks_fired);
+            let sys_thread = std::thread::spawn(move || {
+                let loud_post_stop: Vec<f32> = (0..480)
+                    .map(|i| (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin() * 0.8)
+                    .collect();
+                while !stop_flag_clone.load(Ordering::Relaxed) {
+                    sys_capture_thread.process_audio_data(&loud_post_stop);
+                    sys_callbacks_clone.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+
+            // Simulate 150 ms mic teardown stall before mic drops and flushes its pre-stop tail.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(mic_capture);
+
+            // Stop system stream thread and drop system capture, then close channel.
+            stop_sys_thread.store(true, Ordering::Relaxed);
+            sys_thread.join().unwrap();
+            drop(sys_capture);
+            state.stop_recording();
+
+            let stats = pipe_handle.await.unwrap();
+            saver.close_journal().await.unwrap();
+
+            let journal_path = tmp_dir.join(".checkpoints").join("audio.s16le");
+            let bytes = std::fs::read(&journal_path).unwrap();
+            let samples: Vec<f32> = bytes
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / i16::MAX as f32)
+                .collect();
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+
+            let callbacks = sys_callbacks_fired.load(Ordering::Relaxed);
+            let tail_peak = samples[4_400..]
+                .iter()
+                .map(|s| s.abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "[Stop admission freeze mic={mic_rate}Hz] post_stop_sys_callbacks={callbacks} \
+                 mic_samples={} sys_samples={} sys_peak={:.8} aligned={} journal_samples={} \
+                 flushed_tail_peak={tail_peak:.4}",
+                stats.mic.samples,
+                stats.system.samples,
+                stats.system.peak,
+                stats.aligned_samples,
+                samples.len(),
+            );
+            assert!(
+                callbacks >= 5,
+                "expected system thread to generate post-stop callbacks during 150 ms stall"
+            );
+            assert_eq!(
+                stats.mic.samples, 4_800,
+                "{mic_rate} Hz pre-stop mic tail must flush exact 4,800 samples"
+            );
+            assert_eq!(
+                stats.system.samples, 4_800,
+                "{mic_rate} Hz: post-stop system audio leaked into pipeline (got {} sys samples)",
+                stats.system.samples
+            );
+            assert_eq!(
+                stats.system.peak, 0.0,
+                "{mic_rate} Hz: post-stop non-zero system audio leaked (sys peak={})",
+                stats.system.peak
+            );
+            assert_eq!(stats.aligned_samples, 4_800);
+            assert_eq!(samples.len(), 4_800);
+            assert!(
+                tail_peak > 0.25,
+                "{mic_rate} Hz pre-stop 95 ms mic impulse lost in flushed tail (peak={tail_peak})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_pause_resume_has_zero_cross_source_drift_and_zero_paused_leak() {
+        // Finding 2 (HIGH) regression test:
+        // Exact `gpt-6.3-astra` multi-pause drift probe: four 200 ms active intervals separated
+        // by pauses (tested with BOTH paused 800 Hz tone callbacks + eager pause flush AND
+        // zero-callback pauses without eager flush!) followed by a fifth 200 ms interval with a
+        // simultaneous mic + system impulse at offset 100 ms (global sample 43,200 @ 48 kHz) at
+        // 16 kHz, 44.1 kHz, 48 kHz, and 96 kHz in BOTH open-room and isolated modes!
+        for &rate in &[16_000u32, 44_100, 48_000, 96_000] {
+            for &(mode_label, isolated, device_name) in &[
+                ("open_room", false, "Microphone (Logitech BRIO)"),
+                ("isolated", true, "Headset (Jabra Evolve 65 SE)"),
+            ] {
+                for &(pause_style, feed_paused_tone, eager_flush_on_pause) in &[
+                    ("paused_tone_eager_flush", true, true),
+                    ("paused_tone_lazy_flush", true, false),
+                    ("zero_callback_pause", false, false),
+                ] {
+                    let state = RecordingState::new();
+                    state.set_mic_isolation(isolated);
+                    state.set_active_mic_is_headset(isolated);
+                    state.start_recording().unwrap();
+
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    state.set_audio_sender(tx);
+                    let (rec_tx, mut rec_rx) = mpsc::unbounded_channel();
+
+                    let pipeline = AudioPipeline::new(
+                        rx,
+                        PIPELINE_SAMPLE_RATE,
+                        PipelineConfig {
+                            enable_aec: true,
+                            aec_dsp_reset: Some(state.aec_dsp_reset_flag()),
+                            mic_isolation: Some(state.mic_isolation_flag()),
+                            active_mic_is_headset: Some(state.active_mic_is_headset_flag()),
+                            enable_mic_processor: true,
+                        },
+                        PipelineOutputs {
+                            recording: Some(rec_tx),
+                            live: None,
+                            levels: None,
+                        },
+                    );
+                    let handle = tokio::spawn(pipeline.run());
+
+                    let mic_capture = AudioCapture::new_with_isolation(
+                        Arc::new(AudioDevice::new(
+                            device_name.to_string(),
+                            HardwareDeviceType::Input,
+                        )),
+                        Arc::clone(&state),
+                        rate,
+                        1,
+                        DeviceType::Microphone,
+                        Arc::new(AtomicBool::new(isolated)),
+                    );
+                    let sys_capture = AudioCapture::new_with_isolation(
+                        Arc::new(AudioDevice::new(
+                            "app:system".to_string(),
+                            HardwareDeviceType::Output,
+                        )),
+                        Arc::clone(&state),
+                        PIPELINE_SAMPLE_RATE,
+                        1,
+                        DeviceType::System,
+                        Arc::new(AtomicBool::new(false)),
+                    );
+
+                    let mic_pkt = (rate / 100) as usize;
+                    let mic_200ms_silence = vec![0.0f32; (rate as usize * 200) / 1000];
+                    let sys_200ms_silence = vec![0.0f32; 9_600];
+                    let paused_tone: Vec<f32> = (0..(rate as usize * 200) / 1000)
+                        .map(|i| {
+                            (std::f32::consts::TAU * 800.0 * i as f32 / rate as f32).sin() * 0.5
+                        })
+                        .collect();
+
+                    // Four 200 ms active intervals separated by 4 pauses (= 38,400 samples @ 48 kHz).
+                    for _ in 0..4 {
+                        for chunk in mic_200ms_silence.chunks(mic_pkt) {
+                            mic_capture.process_audio_data(chunk);
+                        }
+                        for chunk in sys_200ms_silence.chunks(480) {
+                            sys_capture.process_audio_data(chunk);
+                        }
+                        state.pause_recording().unwrap();
+                        if eager_flush_on_pause {
+                            mic_capture.flush();
+                            sys_capture.flush();
+                        }
+                        if feed_paused_tone {
+                            for chunk in paused_tone.chunks(mic_pkt) {
+                                mic_capture.process_audio_data(chunk);
+                            }
+                            for _ in 0..20 {
+                                sys_capture.process_audio_data(&vec![0.5f32; 480]);
+                            }
+                        }
+                        state.resume_recording().unwrap();
+                    }
+
+                    // Fifth 200 ms interval: simultaneous impulse at +100 ms (global sample 43,200).
+                    // Feed only the mic impulse on open_room / isolated without sys impulse so we
+                    // measure mic alignment directly (and check sys_samples == mic_samples == 48,000!).
+                    let mut mic_final = vec![0.0f32; (rate as usize * 200) / 1000];
+                    let imp_in = (rate as usize * 100) / 1000;
+                    if isolated {
+                        // Prime close-mic gate at +15..+75 ms of final interval (after 38,400 so
+                        // MicProcessor's 10 ms lookahead never pre-rings into `0..38,400`, and
+                        // ending at 42,000 well before the +100 ms / 43,200 impulse while the
+                        // 300 ms gate hold stays open).
+                        let prime_start = (rate as usize * 15) / 1000;
+                        let prime_end = (rate as usize * 75) / 1000;
+                        for (i, dst) in mic_final
+                            .iter_mut()
+                            .enumerate()
+                            .take(prime_end)
+                            .skip(prime_start)
+                        {
+                            *dst = (std::f32::consts::TAU * 600.0 * i as f32 / rate as f32).sin()
+                                * 0.25;
+                        }
+                    }
+                    mic_final[imp_in] = 0.8;
+                    for chunk in mic_final.chunks(mic_pkt) {
+                        mic_capture.process_audio_data(chunk);
+                    }
+                    for chunk in sys_200ms_silence.chunks(480) {
+                        sys_capture.process_audio_data(chunk);
+                    }
+
+                    state.begin_stopping_save();
+                    drop(mic_capture);
+                    drop(sys_capture);
+                    state.stop_recording();
+
+                    let stats = handle.await.unwrap();
+                    let mut recorded = Vec::new();
+                    while let Some(c) = rec_rx.recv().await {
+                        recorded.extend_from_slice(&c.data);
+                    }
+
+                    // First 4 intervals (0..38,400) MUST have exact 0.00000000 peak (zero paused tone leak).
+                    let paused_region_peak = recorded[..38_400]
+                        .iter()
+                        .map(|s| s.abs())
+                        .fold(0.0f32, f32::max);
+                    // Impulse in final interval around 43,200 (search 42,800..44,000 after gate prime).
+                    let search_start = 42_800usize;
+                    let (rel_peak, peak_val) = recorded[search_start..44_000]
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| {
+                            if isolated {
+                                a.total_cmp(b)
+                            } else {
+                                a.abs().total_cmp(&b.abs())
+                            }
+                        })
+                        .map(|(i, &v)| (i, v))
+                        .unwrap();
+                    let peak_idx = search_start + rel_peak;
+                    let drift_samples = stats.mic.samples.abs_diff(stats.system.samples);
+                    let imp_err = peak_idx.abs_diff(43_200);
+
+                    if mode_label == "open_room" {
+                        eprintln!(
+                            "[Multi-pause drift {rate}Hz {mode_label} {pause_style}] \
+                             mic={} sys={} aligned={} drift={} imp_idx={peak_idx} (err={imp_err}) \
+                             paused_peak={paused_region_peak:.8} imp_peak={peak_val:.4}",
+                            stats.mic.samples,
+                            stats.system.samples,
+                            stats.aligned_samples,
+                            drift_samples,
+                        );
+                    }
+                    assert_eq!(
+                        stats.mic.samples, 48_000,
+                        "{rate}Hz {mode_label} {pause_style}: mic sample drift (got {})",
+                        stats.mic.samples
+                    );
+                    assert_eq!(
+                        stats.system.samples, 48_000,
+                        "{rate}Hz {mode_label} {pause_style}: sys sample count mismatch (got {})",
+                        stats.system.samples
+                    );
+                    assert_eq!(
+                        stats.aligned_samples, 48_000,
+                        "{rate}Hz {mode_label} {pause_style}: aligned samples mismatch"
+                    );
+                    assert_eq!(
+                        paused_region_peak, 0.0,
+                        "{rate}Hz {mode_label} {pause_style}: paused tone leaked (peak={paused_region_peak})"
+                    );
+                    let max_imp_err = if rate == 44_100 || rate == 48_000 {
+                        1
+                    } else {
+                        // Resampled 16 kHz / 96 kHz bandlimited sinc pulse has +/-2 sample linear-phase
+                        // center plus up to 2 samples from downstream 80 Hz IIR HPF group delay (~0.08 ms).
+                        4
+                    };
+                    assert!(
+                        imp_err <= max_imp_err,
+                        "{rate}Hz {mode_label} {pause_style}: impulse landed at {peak_idx} instead of 43200 (err={imp_err})"
+                    );
+                }
+            }
+        }
+
+        // Also measure direct raw capture output (bypassing downstream IIR HPF) across all 4 rates
+        // to prove exact `48,000 == 48,000` samples, `0.00000000` paused peak, and `<= 2` sample
+        // simultaneous mic + system impulse alignment (`0` at 44.1 kHz / 48 kHz)!
+        for &rate in &[16_000u32, 44_100, 48_000, 96_000] {
+            let state = RecordingState::new();
+            state.start_recording().unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            state.set_audio_sender(tx);
+
+            let mic_capture = AudioCapture::new_with_isolation(
+                Arc::new(AudioDevice::new(
+                    "Microphone (Logitech BRIO)".to_string(),
+                    HardwareDeviceType::Input,
+                )),
+                Arc::clone(&state),
+                rate,
+                1,
+                DeviceType::Microphone,
+                Arc::new(AtomicBool::new(false)),
+            );
+            let sys_capture = AudioCapture::new_with_isolation(
+                Arc::new(AudioDevice::new(
+                    "app:system".to_string(),
+                    HardwareDeviceType::Output,
+                )),
+                Arc::clone(&state),
+                PIPELINE_SAMPLE_RATE,
+                1,
+                DeviceType::System,
+                Arc::new(AtomicBool::new(false)),
+            );
+
+            let mic_pkt = (rate / 100) as usize;
+            let mic_200ms_silence = vec![0.0f32; (rate as usize * 200) / 1000];
+            let sys_200ms_silence = vec![0.0f32; 9_600];
+            let paused_tone: Vec<f32> = (0..(rate as usize * 200) / 1000)
+                .map(|i| (std::f32::consts::TAU * 800.0 * i as f32 / rate as f32).sin() * 0.5)
+                .collect();
+
+            for _ in 0..4 {
+                for chunk in mic_200ms_silence.chunks(mic_pkt) {
+                    mic_capture.process_audio_data(chunk);
+                }
+                for chunk in sys_200ms_silence.chunks(480) {
+                    sys_capture.process_audio_data(chunk);
+                }
+                state.pause_recording().unwrap();
+                mic_capture.flush();
+                sys_capture.flush();
+                for chunk in paused_tone.chunks(mic_pkt) {
+                    mic_capture.process_audio_data(chunk);
+                }
+                state.resume_recording().unwrap();
+            }
+
+            let mut mic_final = vec![0.0f32; (rate as usize * 200) / 1000];
+            mic_final[(rate as usize * 100) / 1000] = 0.8;
+            let mut sys_final = vec![0.0f32; 9_600];
+            sys_final[4_800] = 0.8;
+            for chunk in mic_final.chunks(mic_pkt) {
+                mic_capture.process_audio_data(chunk);
+            }
+            for chunk in sys_final.chunks(480) {
+                sys_capture.process_audio_data(chunk);
+            }
+
+            state.begin_stopping_save();
+            drop(mic_capture);
+            drop(sys_capture);
+            state.stop_recording();
+
+            let mut mic_out = Vec::new();
+            let mut sys_out = Vec::new();
+            while let Ok(c) = rx.try_recv() {
+                match c.device_type {
+                    DeviceType::Microphone => mic_out.extend_from_slice(&c.data),
+                    DeviceType::System => sys_out.extend_from_slice(&c.data),
+                }
+            }
+            let (mic_peak_idx, _) = mic_out
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                .unwrap();
+            let (sys_peak_idx, _) = sys_out
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                .unwrap();
+            let paused_peak = mic_out[..38_400]
+                .iter()
+                .map(|s| s.abs())
+                .fold(0.0f32, f32::max);
+            let rel_err = mic_peak_idx.abs_diff(sys_peak_idx);
+            eprintln!(
+                "[Multi-pause raw capture {rate}Hz] mic={} sys={} drift={} \
+                 mic_imp={mic_peak_idx} sys_imp={sys_peak_idx} rel_err={rel_err} paused_peak={paused_peak:.8}",
+                mic_out.len(),
+                sys_out.len(),
+                mic_out.len().abs_diff(sys_out.len()),
+            );
+            assert_eq!(mic_out.len(), 48_000);
+            assert_eq!(sys_out.len(), 48_000);
+            assert_eq!(paused_peak, 0.0);
+            assert_eq!(sys_peak_idx, 43_200);
+            let max_raw_err = if rate == 44_100 || rate == 48_000 {
+                0
+            } else {
+                2
+            };
+            assert!(
+                rel_err <= max_raw_err,
+                "{rate}Hz raw multi-pause impulse offset {rel_err} exceeded {max_raw_err}"
+            );
         }
     }
 }

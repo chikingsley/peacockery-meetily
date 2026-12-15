@@ -10,7 +10,7 @@ use super::capture::AudioCapture;
 use super::devices::{
     default_input_device, default_output_device, get_device_and_config, AudioDevice,
 };
-use super::recording_state::{DeviceType, RecordingState};
+use super::recording_state::{DeviceType, RecordingState, StreamErrorEvent};
 
 /// One audio input stream: Windows native WASAPI microphone (with Communications/Other stream
 /// category), or a cpal stream (Linux mic / render endpoint fallback).
@@ -23,6 +23,9 @@ enum StreamHandle {
 pub struct AudioStream {
     device: Arc<AudioDevice>,
     stream: StreamHandle,
+    /// Shared handle to this stream's capture processor (for immutable generation lookup and
+    /// eager pause/teardown resampler tail flushing).
+    capture: AudioCapture,
     /// Per-stream isolation policy flag shared solely with this microphone stream's `AudioCapture`.
     /// Strictly immutable on Windows (where isolation toggles reopen the stream); updated in place
     /// on non-Windows only for the currently installed active stream.
@@ -51,11 +54,14 @@ impl AudioStream {
         state: Arc<RecordingState>,
         device_type: DeviceType,
         isolated: bool,
-        error_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        error_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamErrorEvent>>,
     ) -> Result<Self> {
+        // Allocate the immutable stream generation BEFORE starting any OS capture callback so
+        // every sample chunk and every error callback shares the exact same generation identity.
+        let generation = state.next_stream_generation(&device_type);
         info!(
-            "Creating {:?} stream for device: {} (isolated={})",
-            device_type, device.name, isolated
+            "Creating {:?} stream (gen={}) for device: {} (isolated={})",
+            device_type, generation, device.name, isolated
         );
 
         let mic_isolated =
@@ -71,7 +77,7 @@ impl AudioStream {
                 .as_ref()
                 .map(Arc::clone)
                 .unwrap_or_else(|| Arc::new(AtomicBool::new(isolated)));
-            let started = tokio::task::spawn_blocking(move || {
+            let (started, flush_handle) = tokio::task::spawn_blocking(move || {
                 let (sample_tx, sample_rx) = std::sync::mpsc::sync_channel::<AudioCapture>(1);
                 let mut capture_slot: Option<AudioCapture> = None;
                 let error_device_name = device_for_open.name.clone();
@@ -90,38 +96,41 @@ impl AudioStream {
                     },
                     move |message| {
                         error!(
-                            "WASAPI microphone '{}' ended: {}",
-                            error_device_name, message
+                            "WASAPI microphone '{}' (gen={}) ended: {}",
+                            error_device_name, generation, message
                         );
                         if let Some(tx) = &error_sender {
-                            let _ = tx.send(message);
+                            let _ = tx.send(StreamErrorEvent::for_stream(generation, message));
                         } else {
                             error_state
                                 .report_error(super::recording_state::AudioError::StreamFailed);
                         }
                     },
                 )?;
-                let mut capture = AudioCapture::new_with_isolation(
+                let mut capture = AudioCapture::new_with_isolation_and_generation(
                     device_for_open,
                     state_for_open,
                     mic.info.sample_rate,
                     1,
                     DeviceType::Microphone,
                     mic_isolated_for_open,
+                    generation,
                 );
                 if let Some(tx) = error_tx_for_open {
                     capture.set_error_sender(tx);
                 }
+                let flush_handle = capture.clone();
                 let _ = sample_tx.send(capture);
-                Ok::<_, app_loopback::AppLoopbackError>(mic)
+                Ok::<_, app_loopback::AppLoopbackError>((mic, flush_handle))
             })
             .await
             .map_err(|e| anyhow::anyhow!("WASAPI microphone open task failed: {}", e))?
             .map_err(|e| anyhow::anyhow!("Failed to open WASAPI microphone: {}", e))?;
 
             info!(
-                "WASAPI microphone stream started for '{}' ({} Hz, {} ch, communications_mode={})",
+                "WASAPI microphone stream started for '{}' (gen={}, {} Hz, {} ch, communications_mode={})",
                 started.info.device_name,
+                generation,
                 started.info.sample_rate,
                 started.info.channels,
                 started.info.communications_mode
@@ -129,6 +138,7 @@ impl AudioStream {
             return Ok(Self {
                 device,
                 stream: StreamHandle::WasapiMic(started),
+                capture: flush_handle,
                 mic_isolated,
             });
         }
@@ -145,25 +155,39 @@ impl AudioStream {
             .as_ref()
             .map(Arc::clone)
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let mut capture = AudioCapture::new_with_isolation(
+        let mut capture = AudioCapture::new_with_isolation_and_generation(
             device.clone(),
             state,
             config.sample_rate().0,
             config.channels(),
             device_type,
             capture_isolated,
+            generation,
         );
         if let Some(tx) = error_tx {
             capture.set_error_sender(tx);
         }
+        let flush_handle = capture.clone();
         let stream = Self::build_stream(&cpal_device, &config, capture)?;
         stream.play()?;
-        info!("Stream started for device: {}", device.name);
+        info!(
+            "Stream started for device: {} (gen={})",
+            device.name, generation
+        );
         Ok(Self {
             device,
             stream: StreamHandle::Cpal(stream),
+            capture: flush_handle,
             mic_isolated,
         })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.capture.generation()
+    }
+
+    pub fn flush_capture(&self) {
+        self.capture.flush();
     }
 
     /// Update this stream's live per-stream isolation policy (non-Windows live toggles only;
@@ -280,6 +304,11 @@ impl AudioStream {
             }
         }
 
+        // Flush any already-admitted pre-stop active-epoch resampler tail now that OS callbacks
+        // are completely stopped, then drop the capture handle.
+        self.capture.flush();
+        drop(self.capture);
+
         // Explicitly drop self.device Arc reference
         drop(self.device);
         info!("Audio stream stopped and device reference dropped");
@@ -349,16 +378,22 @@ fn chrome_root_pid() -> Result<u32> {
 
 /// A running system-audio capture.
 pub enum SystemStream {
-    AllSystem(app_loopback::AppLoopbackCapture),
+    AllSystem {
+        capture: app_loopback::AppLoopbackCapture,
+        flush_handle: AudioCapture,
+    },
     Endpoint(AudioStream),
-    ChromeApp(app_loopback::AppLoopbackCapture),
+    ChromeApp {
+        capture: app_loopback::AppLoopbackCapture,
+        flush_handle: AudioCapture,
+    },
 }
 
 impl SystemStream {
     pub async fn open(
         source: &SystemSource,
         state: Arc<RecordingState>,
-        on_system_error: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        on_system_error: Option<tokio::sync::mpsc::UnboundedSender<StreamErrorEvent>>,
     ) -> Result<Self> {
         match source {
             SystemSource::AllSystemAudio => {
@@ -379,6 +414,7 @@ impl SystemStream {
                 if let Some(tx) = on_system_error {
                     capture.set_error_sender(tx);
                 }
+                let flush_handle = capture.clone();
                 let on_error = capture.clone();
                 let started = tokio::task::spawn_blocking(move || {
                     app_loopback::AppLoopbackCapture::start_system_excluding(
@@ -391,7 +427,10 @@ impl SystemStream {
                 .await
                 .map_err(|e| anyhow::anyhow!("All-system audio task failed: {}", e))?;
                 match started {
-                    Ok(capture) => Ok(SystemStream::AllSystem(capture)),
+                    Ok(capture) => Ok(SystemStream::AllSystem {
+                        capture,
+                        flush_handle,
+                    }),
                     Err(app_loopback::AppLoopbackError::Unsupported) => {
                         Err(anyhow::anyhow!(ALL_SYSTEM_UNSUPPORTED))
                     }
@@ -424,6 +463,7 @@ impl SystemStream {
                     1,
                     DeviceType::System,
                 );
+                let flush_handle = capture.clone();
                 let on_error = capture.clone();
                 // Activation blocks up to 10 s: keep it off the async runtime.
                 let started = tokio::task::spawn_blocking(move || {
@@ -436,7 +476,10 @@ impl SystemStream {
                 .await
                 .map_err(|e| anyhow::anyhow!("Chrome capture task failed: {}", e))?;
                 match started {
-                    Ok(capture) => Ok(SystemStream::ChromeApp(capture)),
+                    Ok(capture) => Ok(SystemStream::ChromeApp {
+                        capture,
+                        flush_handle,
+                    }),
                     Err(app_loopback::AppLoopbackError::Unsupported) => {
                         Err(anyhow::anyhow!(CHROME_UNSUPPORTED))
                     }
@@ -452,16 +495,40 @@ impl SystemStream {
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        match self {
+            SystemStream::AllSystem { flush_handle, .. }
+            | SystemStream::ChromeApp { flush_handle, .. } => flush_handle.generation(),
+            SystemStream::Endpoint(stream) => stream.generation(),
+        }
+    }
+
+    pub fn flush_capture(&self) {
+        match self {
+            SystemStream::AllSystem { flush_handle, .. }
+            | SystemStream::ChromeApp { flush_handle, .. } => flush_handle.flush(),
+            SystemStream::Endpoint(stream) => stream.flush_capture(),
+        }
+    }
+
     pub fn stop(self) -> Result<()> {
         match self {
-            SystemStream::AllSystem(capture) => {
+            SystemStream::AllSystem {
+                capture,
+                flush_handle,
+            } => {
                 capture.stop();
+                flush_handle.flush();
                 info!("All-system audio capture stopped");
                 Ok(())
             }
             SystemStream::Endpoint(stream) => stream.stop(),
-            SystemStream::ChromeApp(capture) => {
+            SystemStream::ChromeApp {
+                capture,
+                flush_handle,
+            } => {
                 capture.stop();
+                flush_handle.flush();
                 info!("Chrome audio capture stopped");
                 Ok(())
             }
@@ -491,7 +558,7 @@ impl AudioStreamManager {
     async fn open_system_with_timeout(
         source: &SystemSource,
         state: Arc<RecordingState>,
-        on_system_error: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        on_system_error: Option<tokio::sync::mpsc::UnboundedSender<StreamErrorEvent>>,
     ) -> Result<SystemStream> {
         match tokio::time::timeout(
             Duration::from_secs(15),
@@ -509,18 +576,20 @@ impl AudioStreamManager {
     /// Start the mic (falling back to default or continuing system-only on failure) and the
     /// system source. A failing Chrome capture fails the start (chosen explicitly); a failing
     /// `AllSystemAudio` falls back to the default output endpoint before continuing mic-only.
+    /// Returns `(actual_active_mic, actual_active_system_source)`.
     pub async fn start_streams<F>(
         &mut self,
         microphone_device: Option<Arc<AudioDevice>>,
         resolve_mic_isolated: F,
         system_source: Option<SystemSource>,
-        on_mic_error: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-        on_system_error: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    ) -> Result<Option<Arc<AudioDevice>>>
+        on_mic_error: Option<tokio::sync::mpsc::UnboundedSender<StreamErrorEvent>>,
+        on_system_error: Option<tokio::sync::mpsc::UnboundedSender<StreamErrorEvent>>,
+    ) -> Result<(Option<Arc<AudioDevice>>, Option<SystemSource>)>
     where
         F: Fn(&str) -> bool,
     {
         let mut active_mic = None;
+        let mut active_system = None;
         let requested_mic = microphone_device.or_else(|| default_input_device().ok().map(Arc::new));
         if let Some(mic_device) = requested_mic {
             let mic_isolated = resolve_mic_isolated(&mic_device.name);
@@ -580,7 +649,10 @@ impl AudioStreamManager {
             )
             .await
             {
-                Ok(stream) => self.system_stream = Some(stream),
+                Ok(stream) => {
+                    self.system_stream = Some(stream);
+                    active_system = Some(source);
+                }
                 Err(e) if matches!(source, SystemSource::ChromeApp) => return Err(e),
                 Err(e) if matches!(source, SystemSource::AllSystemAudio) => {
                     warn!(
@@ -596,7 +668,10 @@ impl AudioStreamManager {
                         )
                         .await
                         {
-                            Ok(stream) => self.system_stream = Some(stream),
+                            Ok(stream) => {
+                                self.system_stream = Some(stream);
+                                active_system = Some(fallback);
+                            }
                             Err(err) => warn!("Fallback output endpoint failed: {}", err),
                         }
                     }
@@ -607,7 +682,7 @@ impl AudioStreamManager {
         if self.microphone_stream.is_none() && self.system_stream.is_none() {
             return Err(anyhow::anyhow!("No audio streams could be created"));
         }
-        Ok(active_mic)
+        Ok((active_mic, active_system))
     }
 
     pub fn has_microphone(&self) -> bool {
@@ -616,6 +691,26 @@ impl AudioStreamManager {
 
     pub fn has_system(&self) -> bool {
         self.system_stream.is_some()
+    }
+
+    pub fn active_mic_generation(&self) -> Option<u64> {
+        self.microphone_stream.as_ref().map(AudioStream::generation)
+    }
+
+    pub fn active_system_generation(&self) -> Option<u64> {
+        self.system_stream.as_ref().map(SystemStream::generation)
+    }
+
+    /// Eagerly flush any buffered pre-pause active-epoch resampler tails on both streams right
+    /// after `RecordingState::pause_recording()` freezes admission, so zero cross-source drift
+    /// accumulates across pause/resume even if no callbacks arrive during pause.
+    pub fn flush_active_tails_for_pause(&self) {
+        if let Some(mic) = &self.microphone_stream {
+            mic.flush_capture();
+        }
+        if let Some(sys) = &self.system_stream {
+            sys.flush_capture();
+        }
     }
 
     /// Stop all audio streams

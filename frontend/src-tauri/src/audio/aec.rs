@@ -91,6 +91,10 @@ pub struct PipelineEchoCanceller {
     render_errors: u64,
     capture_errors: u64,
     consecutive_errors: u32,
+    /// Set whenever a render or capture APM call returns `Err` so `self.apm` is rebuilt cleanly
+    /// before the next frame (eliminating render/capture history skew that otherwise drops AEC3
+    /// suppression to 1-9 dB for 16+ seconds) while preserving external delay queues and phase.
+    needs_apm_rebuild: bool,
     #[cfg(test)]
     inject_capture_errors: u32,
 }
@@ -140,6 +144,7 @@ impl PipelineEchoCanceller {
             render_errors: 0,
             capture_errors: 0,
             consecutive_errors: 0,
+            needs_apm_rebuild: false,
             #[cfg(test)]
             inject_capture_errors: 0,
         }
@@ -231,6 +236,7 @@ impl PipelineEchoCanceller {
         self.total_in = 0;
         self.total_out = 0;
         self.consecutive_errors = 0;
+        self.needs_apm_rebuild = false;
     }
 
     /// Process an aligned `(mic, sys)` window and return sample-aligned `(clean_mic, aligned_sys)`.
@@ -350,6 +356,7 @@ impl PipelineEchoCanceller {
         self.apm_prime_remaining = 0;
         self.total_in = 0;
         self.total_out = 0;
+        self.needs_apm_rebuild = false;
 
         (clean_out, sys_out)
     }
@@ -364,6 +371,7 @@ impl PipelineEchoCanceller {
                 );
                 self.apm = Self::build_apm(self.sample_rate);
                 self.apm_prime_remaining = self.apm_prime_remaining.max(self.frame_samples);
+                self.needs_apm_rebuild = false;
                 self.consecutive_errors = 0;
                 self.resets += 1;
             }
@@ -404,6 +412,18 @@ impl PipelineEchoCanceller {
                 *dst = self.fallback_mic_delay.pop_front().unwrap_or(0.0);
             }
 
+            // If a prior render or capture call errored, Sonora's internal render/capture queues
+            // are skewed by >= 1 frame. Rebuild `apm` cleanly before feeding this frame while
+            // keeping external causal/shadow delay rings intact and bridging one recovery frame
+            // from `fallback_scratch` for exact 0-sample phase continuity and immediate AEC3
+            // reconvergence.
+            if self.needs_apm_rebuild {
+                self.apm = Self::build_apm(self.sample_rate);
+                self.apm_prime_remaining = self.apm_prime_remaining.max(self.frame_samples);
+                self.resets += 1;
+                self.needs_apm_rebuild = false;
+            }
+
             let mut frame_had_error = false;
             if let Err(e) = self
                 .apm
@@ -411,6 +431,7 @@ impl PipelineEchoCanceller {
             {
                 self.render_errors += 1;
                 frame_had_error = true;
+                self.needs_apm_rebuild = true;
                 if self.render_errors <= 5 || self.render_errors % 100 == 0 {
                     warn!(
                         "[AEC] WebRTC render frame error (#{}): {}",
@@ -438,10 +459,11 @@ impl PipelineEchoCanceller {
                 Err(e) => {
                     self.capture_errors += 1;
                     frame_had_error = true;
-                    // Sonora's internal capture delay buffer did not advance on this failed frame,
-                    // so the next successful frame will flush stale pre-error audio (+ QMF/block
-                    // overlap into 430..480). Bridge one full phase-exact frame from
-                    // `fallback_scratch` while `process_capture_f32` refills Sonora cleanly.
+                    self.needs_apm_rebuild = true;
+                    // Sonora's internal capture delay buffer did not advance on this failed frame;
+                    // `needs_apm_rebuild` rebuilds `apm` before the next frame so render/capture
+                    // histories never stay skewed, and bridging one full phase-exact frame from
+                    // `fallback_scratch` prevents both stale replay and cold-start silence holes.
                     self.apm_prime_remaining = self.apm_prime_remaining.max(self.frame_samples);
                     if self.capture_errors <= 5 || self.capture_errors % 100 == 0 {
                         warn!(
@@ -1197,7 +1219,9 @@ mod tests {
             tel.capture_errors,
             1 + u64::from(MAX_CONSECUTIVE_APM_ERRORS)
         );
-        assert_eq!(tel.resets, 1);
+        // Each error triggers a clean APM rebuild before the next frame (eliminating render/capture
+        // skew immediately rather than waiting for 10 consecutive errors).
+        assert_eq!(tel.resets, 1 + u64::from(MAX_CONSECUTIVE_APM_ERRORS));
 
         // Verify zero phase jump and zero silence hole across BOTH the single-error window
         // (~0.70..0.95 s) and the 10-error reset window (~1.30..1.70 s)!
@@ -1384,6 +1408,70 @@ mod tests {
             assert!(
                 max_spurious < 0.01,
                 "err_run={err_run}: boundary leakage detected (max={max_spurious})"
+            );
+        }
+    }
+
+    #[test]
+    fn sustained_twenty_second_echo_reconvergence_after_capture_errors() {
+        // Finding 4 (HIGH) regression test:
+        // Sustained 20-second echo-reconvergence test with `-60 ms` render skew:
+        //   - Measure healthy 0-error baseline across `t = 4..5 s` and `t = 6..20 s`.
+        //   - Inject `1`, `2`, and `10` consecutive capture errors at `t = 2 s` (window 20).
+        //   - Assert prompt reconvergence (`>= 35 dB` within 2-3 s, i.e. `t = 4..5 s`) AND
+        //     sustained suppression (`>= 50 dB` across `t = 6..20 s`)!
+        let duration_s = 20.0f32;
+        let shift = 60 * RATE / 1000;
+        let mut far = speech_like_signal(duration_s, 0.14, 601, 148.0);
+        let total = far.len();
+        far[total - shift..].fill(0.0);
+        let echo = simulate_room_echo(&far, 0, 0.65, 602);
+        let mut late_sys = vec![0.0f32; total];
+        late_sys[shift..].copy_from_slice(&far[..total - shift]);
+
+        let eval_early = (4 * RATE)..(5 * RATE); // 2..3 s after t=2 s error injection
+        let eval_sustained = (6 * RATE)..(total - shift); // t = 6..19.94 s sustained
+
+        for &err_run in &[0u32, 1, 2, 10] {
+            let mut aec = PipelineEchoCanceller::new(PIPELINE_SAMPLE_RATE);
+            let mut clean_aec = Vec::with_capacity(total);
+            for (win_idx, (m, s)) in echo
+                .chunks(WINDOW_SAMPLES)
+                .zip(late_sys.chunks(WINDOW_SAMPLES))
+                .enumerate()
+            {
+                if err_run > 0 && win_idx == 20 {
+                    aec.inject_capture_errors = err_run;
+                }
+                let (cm, _) = aec.process_window(m, s);
+                clean_aec.extend_from_slice(&cm);
+            }
+            let (tm, _) = aec.process_final_window(&[], &[]);
+            clean_aec.extend_from_slice(&tm);
+            assert_eq!(clean_aec.len(), total);
+
+            // Real production chain: `PipelineEchoCanceller (enforce_hpf=false) -> MicProcessor (80 Hz HPF)`.
+            let mut mic_proc = MicProcessor::new(Arc::new(AtomicBool::new(false)));
+            let clean_all = mic_proc.process_final(&clean_aec);
+            assert_eq!(clean_all.len(), total);
+
+            let early_sup_db =
+                rms_db(&echo[eval_early.clone()]) - rms_db(&clean_all[eval_early.clone()]);
+            let sustained_sup_db =
+                rms_db(&echo[eval_sustained.clone()]) - rms_db(&clean_all[eval_sustained.clone()]);
+            let tel = aec.telemetry();
+            eprintln!(
+                "[AEC 20s -60ms errors={err_run}] early_4..5s={early_sup_db:.1}dB \
+                 sustained_6..20s={sustained_sup_db:.1}dB resets={} capture_err={}",
+                tel.resets, tel.capture_errors
+            );
+            assert!(
+                early_sup_db >= 35.0,
+                "errors={err_run}: failed prompt reconvergence at t=4..5s ({early_sup_db:.1} dB < 35.0 dB)"
+            );
+            assert!(
+                sustained_sup_db >= 50.0,
+                "errors={err_run}: failed sustained 6..20s echo suppression ({sustained_sup_db:.1} dB < 50.0 dB)"
             );
         }
     }

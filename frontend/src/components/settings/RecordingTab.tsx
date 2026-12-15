@@ -125,7 +125,57 @@ export function RecordingTab() {
   );
 }
 
-function VoiceIsolationSetting({
+export function hasLiveMicIsolationMismatch({
+  isRecording,
+  micIsolationPref,
+  micIsolationActive,
+  micIsolationOverride,
+  liveApplyFailed,
+}: {
+  isRecording: boolean;
+  micIsolationPref: MicIsolationPreference;
+  micIsolationActive: boolean;
+  micIsolationOverride: boolean | null;
+  liveApplyFailed: boolean;
+}): boolean {
+  if (!isRecording || micIsolationOverride !== null) {
+    return false;
+  }
+
+  if (micIsolationPref === "on" && !micIsolationActive) {
+    return true;
+  }
+
+  if (micIsolationPref === "off" && micIsolationActive) {
+    return true;
+  }
+
+  return liveApplyFailed;
+}
+
+export function formatLiveMicIsolationStatus({
+  micIsolationActive,
+  micIsolationOverride,
+  liveMismatch,
+}: {
+  micIsolationActive: boolean;
+  micIsolationOverride: boolean | null;
+  liveMismatch: boolean;
+}): string {
+  const mode = micIsolationActive ? "Voice isolation on" : "Open room";
+
+  if (micIsolationOverride !== null) {
+    return `Active recording: ${mode} (overridden from the bottom audio bar).`;
+  }
+
+  if (liveMismatch) {
+    return `Active recording: ${mode} (saved setting could not be applied to the active recording; click it again to retry).`;
+  }
+
+  return `Active recording: ${mode} (follows this setting immediately).`;
+}
+
+export function VoiceIsolationSetting({
   isRecording,
   micIsolationActive,
   micIsolationOverride,
@@ -142,9 +192,24 @@ function VoiceIsolationSetting({
 }) {
   const { micIsolationPref, saveMicIsolationPref } = useConfig();
   const [saving, setSaving] = useState(false);
+  const [liveApplyFailed, setLiveApplyFailed] = useState(false);
+
+  useEffect(() => {
+    if (!isRecording || micIsolationOverride !== null) {
+      setLiveApplyFailed(false);
+    }
+  }, [isRecording, micIsolationOverride]);
+
+  const liveMismatch = hasLiveMicIsolationMismatch({
+    isRecording,
+    liveApplyFailed,
+    micIsolationActive,
+    micIsolationOverride,
+    micIsolationPref,
+  });
 
   async function select(next: MicIsolationPreference) {
-    if (next === micIsolationPref) {
+    if (next === micIsolationPref && !liveMismatch) {
       return;
     }
 
@@ -152,8 +217,13 @@ function VoiceIsolationSetting({
 
     try {
       await saveMicIsolationPref(next);
+      setLiveApplyFailed(false);
       onSaved(next);
     } catch (error) {
+      if (isRecording && micIsolationOverride === null) {
+        setLiveApplyFailed(true);
+      }
+
       onSyncPreferences();
       toast.error("Couldn’t update voice isolation", {
         description: errorMessage(error),
@@ -198,12 +268,11 @@ function VoiceIsolationSetting({
       </div>
       {isRecording && (
         <p role="status" className="text-xs text-muted-foreground">
-          Active recording:{" "}
-          {micIsolationActive ? "Voice isolation on" : "Open room"}
-          {micIsolationOverride === null
-            ? " (follows this setting immediately)"
-            : " (overridden from the bottom audio bar)"}
-          .
+          {formatLiveMicIsolationStatus({
+            liveMismatch,
+            micIsolationActive,
+            micIsolationOverride,
+          })}
         </p>
       )}
     </SettingsSection>
