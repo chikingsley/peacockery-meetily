@@ -4,6 +4,7 @@
 //!   WASAPI `AUDCLNT_STREAMFLAGS_LOOPBACK` mixed on a 20 ms clock with hot-plug recovery.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -29,7 +30,8 @@ use windows::Win32::System::Threading::{
 
 use crate::{
     decode_to_mono_f32, decode_to_mono_f32_limited, downmix_stereo_f32le, mix_endpoint_queues,
-    resample_linear, AppLoopbackError, MicStreamInfo, PcmFormat, ProcessEntry, SAMPLE_RATE,
+    resample_linear, signal_topology_change, AppLoopbackError, MicStreamInfo, PcmFormat,
+    ProcessEntry, SAMPLE_RATE,
 };
 
 /// Stereo f32 frame size of the requested stream format.
@@ -111,10 +113,11 @@ impl Capture {
 
     pub(crate) fn start_system_excluding(
         _pid: u32,
+        on_topology_change: Option<Arc<AtomicBool>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
-        Self::start_all_endpoints(on_samples, on_error)
+        Self::start_all_endpoints(on_topology_change, on_samples, on_error)
     }
 
     pub(crate) fn start_microphone(
@@ -196,6 +199,7 @@ impl Capture {
     }
 
     fn start_all_endpoints(
+        on_topology_change: Option<Arc<AtomicBool>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
@@ -208,7 +212,15 @@ impl Capture {
         let thread_stop = Arc::clone(&stop_event);
         let thread = thread::Builder::new()
             .name("sys-loopback-all".to_string())
-            .spawn(move || all_endpoints_thread(thread_stop, ready_tx, on_samples, on_error))
+            .spawn(move || {
+                all_endpoints_thread(
+                    thread_stop,
+                    ready_tx,
+                    on_topology_change,
+                    on_samples,
+                    on_error,
+                )
+            })
             .map_err(|e| AppLoopbackError::Thread(e.to_string()))?;
 
         Self::wait_ready(stop_event, thread, ready_rx)
@@ -365,6 +377,7 @@ fn run_loop(
 fn all_endpoints_thread(
     stop_event: Arc<OwnedHandle>,
     ready_tx: mpsc::SyncSender<Result<(), AppLoopbackError>>,
+    on_topology_change: Option<Arc<AtomicBool>>,
     mut on_samples: impl FnMut(&[f32]),
     mut on_error: impl FnMut(String),
 ) {
@@ -386,16 +399,20 @@ fn all_endpoints_thread(
     };
 
     let mut active: HashMap<String, EndpointStream> = HashMap::new();
-    sync_endpoints(&enumerator, &mut active);
+    let _ = sync_endpoints(&enumerator, &mut active);
     log::info!(
         "[AllSystem] Multi-endpoint WASAPI loopback started ({} playback endpoint(s))",
         active.len()
     );
 
     if ready_tx.send(Ok(())).is_ok() {
-        if let Err(message) =
-            run_all_endpoints_loop(&enumerator, &mut active, &stop_event, &mut on_samples)
-        {
+        if let Err(message) = run_all_endpoints_loop(
+            &enumerator,
+            &mut active,
+            &stop_event,
+            on_topology_change.as_ref(),
+            &mut on_samples,
+        ) {
             on_error(message);
         }
     }
@@ -487,13 +504,19 @@ fn open_endpoint_loopback(device: &Device) -> Result<EndpointStream, String> {
     })
 }
 
-fn sync_endpoints(enumerator: &DeviceEnumerator, active: &mut HashMap<String, EndpointStream>) {
+/// Synchronizes active render loopback endpoints with current Windows render devices.
+/// Returns `true` if any render endpoint was added or removed.
+fn sync_endpoints(
+    enumerator: &DeviceEnumerator,
+    active: &mut HashMap<String, EndpointStream>,
+) -> bool {
     let Ok(collection) = enumerator.get_device_collection(Direction::Render) else {
-        return;
+        return false;
     };
     let Ok(count) = collection.get_nbr_devices() else {
-        return;
+        return false;
     };
+    let mut changed = false;
     let mut present_ids = HashSet::with_capacity(count as usize);
     for idx in 0..count {
         let Ok(device) = collection.get_device_at_index(idx) else {
@@ -512,6 +535,7 @@ fn sync_endpoints(enumerator: &DeviceEnumerator, active: &mut HashMap<String, En
         match open_endpoint_loopback(&device) {
             Ok(ep) => {
                 active.insert(id, ep);
+                changed = true;
             }
             Err(err) => {
                 log::warn!("[AllSystem] Skipping render endpoint '{}': {}", name, err);
@@ -527,8 +551,10 @@ fn sync_endpoints(enumerator: &DeviceEnumerator, active: &mut HashMap<String, En
         if let Some(ep) = active.remove(&id) {
             log::info!("[AllSystem] Render endpoint removed: '{}'", ep.name);
             let _ = ep.client.stop_stream();
+            changed = true;
         }
     }
+    changed
 }
 
 fn drain_endpoint(
@@ -574,6 +600,7 @@ fn run_all_endpoints_loop(
     enumerator: &DeviceEnumerator,
     active: &mut HashMap<String, EndpointStream>,
     stop_event: &OwnedHandle,
+    on_topology_change: Option<&Arc<AtomicBool>>,
     on_samples: &mut impl FnMut(&[f32]),
 ) -> Result<(), String> {
     const TICK_MS: u32 = 20;
@@ -606,7 +633,9 @@ fn run_all_endpoints_loop(
 
         let now = Instant::now();
         if now >= next_scan {
-            sync_endpoints(enumerator, active);
+            if sync_endpoints(enumerator, active) {
+                signal_topology_change(on_topology_change);
+            }
             next_scan = now + SCAN_INTERVAL;
         }
 
@@ -627,6 +656,7 @@ fn run_all_endpoints_loop(
                     let _ = ep.client.stop_stream();
                 }
             }
+            signal_topology_change(on_topology_change);
             next_scan = next_scan.min(now + RECONNECT_DELAY);
         }
 

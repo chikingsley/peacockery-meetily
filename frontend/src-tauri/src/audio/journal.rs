@@ -176,6 +176,7 @@ mod tests {
         AudioChunk {
             data: vec![0.1f32; samples],
             device_type: DeviceType::Microphone,
+            generation: 0,
         }
     }
 
@@ -206,6 +207,7 @@ mod tests {
             .add_chunk(AudioChunk {
                 data: vec![2.0, -2.0, 0.0, 1.0],
                 device_type: DeviceType::Microphone,
+                generation: 0,
             })
             .unwrap();
         let bytes = std::fs::read(journal_path(&meeting_folder)).unwrap();

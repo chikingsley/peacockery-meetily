@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use super::device_monitor::{AudioDeviceMonitor, MicEvent};
 use super::devices::AudioDevice;
 use super::levels::LevelsCallback;
-use super::mic_processing::{resolve_mic_isolation, MicIsolationPreference};
+use super::mic_processing::{is_headset_mic, resolve_mic_isolation, MicIsolationPreference};
 use super::pipeline::{AudioPipelineManager, PipelineOutputs, PipelineStats};
 use super::recording_saver::{MeetingTarget, RecordingSaver};
 use super::recording_state::{AudioChunk, RecordingState};
@@ -74,13 +74,11 @@ impl RecordingManager {
         levels: LevelsCallback,
     ) -> Result<Self> {
         let state = RecordingState::new();
-        let initial_isolated = resolve_mic_isolation(
-            mic_isolation_pref,
-            microphone_device.as_deref().map(|d| d.name.as_str()),
-            recording_mode,
-            None,
-        );
+        let initial_mic_name = microphone_device.as_deref().map(|d| d.name.as_str());
+        let initial_isolated =
+            resolve_mic_isolation(mic_isolation_pref, initial_mic_name, recording_mode, None);
         state.set_mic_isolation(initial_isolated);
+        state.set_active_mic_is_headset(initial_mic_name.is_some_and(is_headset_mic));
         let (recording_sender, recording_receiver) = mpsc::unbounded_channel::<AudioChunk>();
         let recording_saver = RecordingSaver::start(target.clone(), recording_receiver)?;
         state.start_recording()?;
@@ -118,9 +116,14 @@ impl RecordingManager {
             None,
         );
         state.set_mic_isolation(resolved_isolated);
+        state.set_active_mic_is_headset(active_mic_name.as_deref().is_some_and(is_headset_mic));
         info!(
-            "Microphone voice isolation: active={} (pref={:?}, mode={:?}, mic={:?})",
-            resolved_isolated, mic_isolation_pref, recording_mode, active_mic_name
+            "Microphone voice isolation: active={} headset={} (pref={:?}, mode={:?}, mic={:?})",
+            resolved_isolated,
+            active_mic_name.as_deref().is_some_and(is_headset_mic),
+            mic_isolation_pref,
+            recording_mode,
+            active_mic_name
         );
 
         let (live_manager, taps) = match live {
@@ -342,7 +345,7 @@ impl RecordingManager {
         );
         self.state.set_mic_isolation(active);
         if active != prev {
-            self.state.request_aec_reset();
+            self.state.request_aec_dsp_reset();
         }
         active
     }
@@ -352,6 +355,7 @@ impl RecordingManager {
         preference: MicIsolationPreference,
         mic_name: Option<&str>,
     ) -> bool {
+        let prev = self.state.is_mic_isolation_active();
         let active = resolve_mic_isolation(
             preference,
             mic_name,
@@ -359,6 +363,11 @@ impl RecordingManager {
             self.mic_isolation_override,
         );
         self.state.set_mic_isolation(active);
+        self.state
+            .set_active_mic_is_headset(mic_name.is_some_and(is_headset_mic));
+        if active != prev {
+            self.state.request_aec_dsp_reset();
+        }
         active
     }
 
@@ -393,8 +402,9 @@ impl RecordingManager {
         follow_default: Option<bool>,
     ) {
         self.active_mic_name = Some(device.name.clone());
+        self.state
+            .set_active_mic_is_headset(is_headset_mic(&device.name));
         self.stream_manager.set_mic_stream(stream);
-        self.state.request_aec_reset();
         self.device_monitor
             .notify_mic_swapped(Some(device.name.clone()), follow_default);
     }
@@ -402,6 +412,7 @@ impl RecordingManager {
     /// Clear tracked microphone when no input device is available; monitor watches for return.
     pub fn clear_mic_in_monitor(&mut self, follow_default: Option<bool>) {
         self.active_mic_name = None;
+        self.state.set_active_mic_is_headset(false);
         self.device_monitor.notify_mic_swapped(None, follow_default);
     }
 
@@ -413,7 +424,6 @@ impl RecordingManager {
     /// Install the replacement system stream after recovery.
     pub fn set_system_stream_after_swap(&mut self, stream: SystemStream) {
         self.stream_manager.set_system_stream(stream);
-        self.state.request_aec_reset();
     }
 
     pub fn get_state(&self) -> &Arc<RecordingState> {

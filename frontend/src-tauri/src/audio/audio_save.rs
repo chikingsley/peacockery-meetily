@@ -222,6 +222,7 @@ mod tests {
             .add_chunk(AudioChunk {
                 data: vec![0.1; PIPELINE_SAMPLE_RATE as usize],
                 device_type: DeviceType::Microphone,
+                generation: 0,
             })
             .unwrap();
         journal.close().unwrap();

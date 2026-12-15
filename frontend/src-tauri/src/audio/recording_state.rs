@@ -16,6 +16,10 @@ pub enum DeviceType {
 pub struct AudioChunk {
     pub data: Vec<f32>,
     pub device_type: DeviceType,
+    /// Monotonic per-source stream generation assigned when the capture stream opens.
+    /// Allows `AudioPipeline` to detect exact device-swap boundaries in-band without
+    /// shifting prior-generation audio.
+    pub generation: u64,
 }
 
 /// Errors reported by the capture streams.
@@ -85,8 +89,16 @@ pub struct RecordingState {
     total_pause_duration: Mutex<Duration>,
     /// Live lock-free toggle for close-mic voice isolation on the active microphone processor.
     mic_isolation: Arc<AtomicBool>,
-    /// Signals `AudioPipeline` to resync alignment and reset WebRTC AEC3 after a device swap.
-    aec_reset: Arc<AtomicBool>,
+    /// True when the active microphone looks like a personal headset (paired with `mic_isolation`
+    /// to bypass AEC3 on isolated headsets for zero cold-start attenuation).
+    active_mic_is_headset: Arc<AtomicBool>,
+    /// Signals `AudioPipeline` to reset WebRTC AEC3 DSP filter state ONLY (never shifting
+    /// `AudioAligner` queues) — used for `AllSystem` render endpoint topology changes, live
+    /// isolation toggles, and pause/resume.
+    aec_dsp_reset: Arc<AtomicBool>,
+    /// Monotonic per-source stream generation counters assigned when capture streams open.
+    mic_generation: AtomicU64,
+    system_generation: AtomicU64,
 }
 
 impl RecordingState {
@@ -106,12 +118,29 @@ impl RecordingState {
         self.mic_isolation.store(isolated, Ordering::Relaxed);
     }
 
-    pub fn aec_reset_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.aec_reset)
+    pub fn active_mic_is_headset_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.active_mic_is_headset)
     }
 
-    pub fn request_aec_reset(&self) {
-        self.aec_reset.store(true, Ordering::Release);
+    pub fn set_active_mic_is_headset(&self, is_headset: bool) {
+        self.active_mic_is_headset
+            .store(is_headset, Ordering::Relaxed);
+    }
+
+    pub fn aec_dsp_reset_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.aec_dsp_reset)
+    }
+
+    pub fn request_aec_dsp_reset(&self) {
+        self.aec_dsp_reset.store(true, Ordering::Release);
+    }
+
+    /// Allocates the next monotonic stream generation for a newly opened capture stream.
+    pub fn next_stream_generation(&self, device_type: &DeviceType) -> u64 {
+        match device_type {
+            DeviceType::Microphone => self.mic_generation.fetch_add(1, Ordering::AcqRel),
+            DeviceType::System => self.system_generation.fetch_add(1, Ordering::AcqRel),
+        }
     }
 
     pub fn start_recording(&self) -> Result<()> {
@@ -160,7 +189,7 @@ impl RecordingState {
             );
         }
         self.capture_epoch.fetch_add(1, Ordering::SeqCst);
-        self.request_aec_reset();
+        self.request_aec_dsp_reset();
         *lock(&self.last_system_packet) = Some(Instant::now());
         self.is_paused.store(false, Ordering::SeqCst);
         Ok(())
@@ -302,7 +331,10 @@ impl RecordingState {
         *lock(&self.total_pause_duration) = Duration::ZERO;
         self.error_count.store(0, Ordering::SeqCst);
         self.recoverable_error_count.store(0, Ordering::SeqCst);
-        self.aec_reset.store(false, Ordering::Relaxed);
+        self.aec_dsp_reset.store(false, Ordering::Relaxed);
+        self.active_mic_is_headset.store(false, Ordering::Relaxed);
+        self.mic_generation.store(0, Ordering::Relaxed);
+        self.system_generation.store(0, Ordering::Relaxed);
     }
 }
 
@@ -314,6 +346,7 @@ mod tests {
         AudioChunk {
             data: vec![0.0; 4],
             device_type: DeviceType::Microphone,
+            generation: 0,
         }
     }
 

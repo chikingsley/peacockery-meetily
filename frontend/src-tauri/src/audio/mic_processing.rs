@@ -361,7 +361,7 @@ pub struct MicProcessor {
 }
 
 impl MicProcessor {
-    pub fn new(isolated: Arc<AtomicBool>) -> Self {
+    fn build_apms() -> (AudioProcessing, AudioProcessing) {
         let stream_cfg = StreamConfig::new(PIPELINE_SAMPLE_RATE, 1);
         let apm_isolated = AudioProcessing::builder()
             .config(Config {
@@ -385,6 +385,11 @@ impl MicProcessor {
             })
             .capture_config(stream_cfg)
             .build();
+        (apm_isolated, apm_open)
+    }
+
+    pub fn new(isolated: Arc<AtomicBool>) -> Self {
+        let (apm_isolated, apm_open) = Self::build_apms();
 
         let initial = isolated.load(Ordering::Relaxed);
         info!(
@@ -405,6 +410,18 @@ impl MicProcessor {
         }
     }
 
+    /// Re-initializes internal WebRTC APM, close-mic gate anchor, and limiter state after a
+    /// live microphone swap so the new microphone hardware calibrates cleanly from scratch.
+    pub fn reset_for_device_swap(&mut self) {
+        let (apm_isolated, apm_open) = Self::build_apms();
+        self.apm_isolated = apm_isolated;
+        self.apm_open = apm_open;
+        self.gate = CloseMicGate::new(PIPELINE_SAMPLE_RATE);
+        self.limiter = TruePeakLimiter::new(PIPELINE_SAMPLE_RATE);
+        self.input_buffer.clear();
+        self.last_isolated = self.isolated.load(Ordering::Relaxed);
+    }
+
     /// Process arbitrary-length 48 kHz mono chunks into conditioned 48 kHz mono samples.
     /// Buffers sub-10 ms tails internally until a full 480-sample WebRTC frame is available.
     pub fn process(&mut self, samples: &[f32]) -> Vec<f32> {
@@ -412,6 +429,24 @@ impl MicProcessor {
             return Vec::new();
         }
         self.input_buffer.extend_from_slice(samples);
+        self.drain_complete_frames()
+    }
+
+    /// Process the final chunk at recording stop or device-swap boundary, flushing any sub-10 ms
+    /// remainder buffered inside `input_buffer` so output sample count matches total input.
+    pub fn process_final(&mut self, samples: &[f32]) -> Vec<f32> {
+        let mut output = self.process(samples);
+        let rem = self.input_buffer.len();
+        if rem > 0 {
+            self.input_buffer.resize(MIC_FRAME_SAMPLES, 0.0);
+            let tail_frame = self.drain_complete_frames();
+            output.extend_from_slice(&tail_frame[..rem.min(tail_frame.len())]);
+            self.input_buffer.clear();
+        }
+        output
+    }
+
+    fn drain_complete_frames(&mut self) -> Vec<f32> {
         let frames = self.input_buffer.len() / MIC_FRAME_SAMPLES;
         if frames == 0 {
             return Vec::new();
@@ -657,5 +692,21 @@ mod tests {
             total_out += proc.process(&chunk).len();
         }
         assert_eq!(total_out, 30 * 160);
+    }
+
+    #[test]
+    fn process_final_flushes_sub_frame_tail_and_device_swap_resets_state() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut proc = MicProcessor::new(flag);
+        let first = proc.process(&vec![0.05f32; 160]);
+        assert!(first.is_empty());
+        let flushed = proc.process_final(&vec![0.05f32; 137]);
+        assert_eq!(flushed.len(), 160 + 137);
+        assert!(proc.input_buffer.is_empty());
+
+        let _ = proc.process(&vec![0.05f32; 123]);
+        assert_eq!(proc.input_buffer.len(), 123);
+        proc.reset_for_device_swap();
+        assert!(proc.input_buffer.is_empty());
     }
 }

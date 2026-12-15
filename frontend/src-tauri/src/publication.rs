@@ -820,6 +820,7 @@ mod tests {
             .add_chunk(crate::audio::AudioChunk {
                 data: vec![0.1; 480],
                 device_type: crate::audio::recording_state::DeviceType::Microphone,
+                generation: 0,
             })
             .unwrap();
         journal.close().unwrap();

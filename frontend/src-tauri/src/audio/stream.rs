@@ -336,6 +336,7 @@ impl SystemStream {
                     ALL_SYSTEM_DEVICE.to_string(),
                     super::devices::DeviceType::Output,
                 ));
+                let topology_flag = state.aec_dsp_reset_flag();
                 let mut capture = AudioCapture::new(
                     device,
                     state,
@@ -350,6 +351,7 @@ impl SystemStream {
                 let started = tokio::task::spawn_blocking(move || {
                     app_loopback::AppLoopbackCapture::start_system_excluding(
                         pid,
+                        Some(topology_flag),
                         move |samples| capture.process_audio_data(samples),
                         move |message| on_error.report_source_ended(&message),
                     )

@@ -1,6 +1,6 @@
 //! `AudioCapture` runs on the capture callback thread (Windows WASAPI mic, cpal, or loopback):
-//! mono, resample to 48 kHz, mic-only WebRTC conditioning + live-toggleable voice isolation,
-//! then hands an `AudioChunk` to the pipeline channel.
+//! mono, resample to 48 kHz, tag with per-source stream generation, then hand raw linear
+//! `AudioChunk`s to the pipeline channel (where AEC3 and `MicProcessor` run in order).
 
 use log::{debug, error, info, warn};
 use rubato::{
@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use super::audio_processing::audio_to_mono;
 use super::devices::AudioDevice;
-use super::mic_processing::MicProcessor;
 use super::pipeline::PIPELINE_SAMPLE_RATE;
 use super::recording_state::{AudioChunk, AudioError, DeviceType, RecordingState};
 
@@ -85,12 +84,11 @@ pub struct AudioCapture {
     channels: u16,
     chunk_counter: Arc<AtomicU64>,
     device_type: DeviceType,
+    generation: u64,
     needs_resampling: bool,
     /// Persistent resampler (one per stream) so energy is preserved across chunks.
     resampler: Arc<Mutex<Option<SincFixedIn<f32>>>>,
     resampler_input_buffer: Arc<Mutex<Vec<f32>>>,
-    /// Microphone only: WebRTC HPF/NS + live-toggleable adaptive close-mic gate + peak limiter.
-    mic_processor: Arc<Mutex<Option<MicProcessor>>>,
     /// Optional recovery channel for runtime capture failures (mic and system).
     stream_error_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
@@ -104,9 +102,11 @@ impl AudioCapture {
         device_type: DeviceType,
     ) -> Self {
         let needs_resampling = sample_rate != PIPELINE_SAMPLE_RATE;
+        let generation = state.next_stream_generation(&device_type);
         info!(
-            "[{:?}] '{}' captures at {} Hz, {} ch{}",
+            "[{:?} gen={}] '{}' captures at {} Hz, {} ch{}",
             device_type,
+            generation,
             device.name,
             sample_rate,
             channels,
@@ -116,12 +116,6 @@ impl AudioCapture {
                 ""
             }
         );
-
-        let mic_processor = if device_type == DeviceType::Microphone {
-            Some(MicProcessor::new(state.mic_isolation_flag()))
-        } else {
-            None
-        };
 
         let resampler = if needs_resampling {
             build_resampler(sample_rate)
@@ -139,12 +133,12 @@ impl AudioCapture {
             channels,
             chunk_counter: Arc::new(AtomicU64::new(0)),
             device_type,
+            generation,
             needs_resampling,
             resampler: Arc::new(Mutex::new(resampler)),
             resampler_input_buffer: Arc::new(Mutex::new(Vec::with_capacity(
                 RESAMPLER_CHUNK_SIZE * 2,
             ))),
-            mic_processor: Arc::new(Mutex::new(mic_processor)),
             stream_error_tx: None,
         }
     }
@@ -279,7 +273,7 @@ impl AudioCapture {
             data.to_vec()
         };
 
-        let mut mono = if self.needs_resampling {
+        let mono = if self.needs_resampling {
             match self.resample_to_pipeline_rate(mono) {
                 Some(resampled) => resampled,
                 None => return,
@@ -288,21 +282,11 @@ impl AudioCapture {
             mono
         };
 
-        if self.device_type == DeviceType::Microphone {
-            if let Ok(mut processor) = self.mic_processor.lock() {
-                if let Some(processor) = processor.as_mut() {
-                    mono = processor.process(&mono);
-                    if mono.is_empty() {
-                        return;
-                    }
-                }
-            }
-        }
-
         let chunk_id = self.chunk_counter.fetch_add(1, Ordering::SeqCst);
         let audio_chunk = AudioChunk {
             data: mono,
             device_type: self.device_type.clone(),
+            generation: self.generation,
         };
 
         if let Err(e) = self.state.send_audio_chunk(audio_chunk) {

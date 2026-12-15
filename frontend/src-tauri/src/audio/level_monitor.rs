@@ -4,6 +4,7 @@
 use anyhow::{anyhow, Result};
 use log::{info, warn};
 use peacockery_voice::rms_dbfs;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Runtime};
@@ -12,6 +13,7 @@ use tokio::task::JoinHandle;
 
 use super::devices::{parse_audio_device, DeviceType as Direction};
 use super::levels::LevelMeter;
+use super::mic_processing::MicProcessor;
 use super::recording_state::{AudioChunk, DeviceType, RecordingState};
 use super::stream::{AudioStream, SystemSource, SystemStream};
 
@@ -86,7 +88,7 @@ pub async fn start_monitoring<R: Runtime>(
     }
     info!("Level test started for {:?}", device_names);
 
-    let task = tokio::spawn(emit_levels(app, receiver));
+    let task = tokio::spawn(emit_levels(app, receiver, state.mic_isolation_flag()));
     *MONITOR.lock().unwrap_or_else(|p| p.into_inner()) = Some(Monitor {
         state,
         mic,
@@ -99,8 +101,10 @@ pub async fn start_monitoring<R: Runtime>(
 async fn emit_levels<R: Runtime>(
     app: AppHandle<R>,
     mut receiver: mpsc::UnboundedReceiver<AudioChunk>,
+    mic_isolation: Arc<AtomicBool>,
 ) {
     let mut meter = LevelMeter::default();
+    let mut mic_processor = MicProcessor::new(mic_isolation);
     let mut mic = Vec::new();
     let mut sys = Vec::new();
     let mut tick = tokio::time::interval(FRAME);
@@ -108,7 +112,10 @@ async fn emit_levels<R: Runtime>(
         tokio::select! {
             chunk = receiver.recv() => match chunk {
                 Some(chunk) => match chunk.device_type {
-                    DeviceType::Microphone => mic.extend_from_slice(&chunk.data),
+                    DeviceType::Microphone => {
+                        let conditioned = mic_processor.process(&chunk.data);
+                        mic.extend_from_slice(&conditioned);
+                    }
                     DeviceType::System => sys.extend_from_slice(&chunk.data),
                 },
                 None => break,

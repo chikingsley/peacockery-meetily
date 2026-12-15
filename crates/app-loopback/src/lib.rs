@@ -7,6 +7,9 @@
 //!
 //! Samples are delivered as mono `f32` at [`SAMPLE_RATE`] Hz from a dedicated capture thread.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 #[cfg(windows)]
 mod windows_impl;
 #[cfg(windows)]
@@ -74,12 +77,17 @@ impl AppLoopbackCapture {
 
     /// Captures all active Windows render endpoints simultaneously via WASAPI endpoint loopback
     /// and mixes them into one mono `f32` stream at [`SAMPLE_RATE`] Hz.
+    ///
+    /// When `on_topology_change` is provided, it is set to `true` (`Ordering::Release`) whenever
+    /// an active render endpoint is added, removed, or disconnects/reconnects mid-session so
+    /// downstream acoustic echo cancellation can reset its adaptive filter cleanly.
     pub fn start_system_excluding(
         pid: u32,
+        on_topology_change: Option<Arc<AtomicBool>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<AppLoopbackCapture, AppLoopbackError> {
-        imp::Capture::start_system_excluding(pid, on_samples, on_error)
+        imp::Capture::start_system_excluding(pid, on_topology_change, on_samples, on_error)
             .map(|inner| AppLoopbackCapture { _inner: inner })
     }
 
@@ -127,6 +135,14 @@ impl WasapiMicCapture {
 
     /// Stops the stream and joins the capture thread (consuming `self` drops it).
     pub fn stop(self) {}
+}
+
+/// Signals an internal render-endpoint topology change (device added, removed, or reconnected).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn signal_topology_change(flag: Option<&Arc<AtomicBool>>) {
+    if let Some(flag) = flag {
+        flag.store(true, Ordering::Release);
+    }
 }
 
 /// One Toolhelp32 process entry.
@@ -454,6 +470,14 @@ mod tests {
         assert!(q3.is_empty());
     }
 
+    #[test]
+    fn topology_change_flag_signals_aec_reset() {
+        signal_topology_change(None);
+        let flag = Arc::new(AtomicBool::new(false));
+        signal_topology_change(Some(&flag));
+        assert!(flag.load(Ordering::Acquire));
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn stubs_report_unsupported() {
@@ -461,7 +485,7 @@ mod tests {
         assert_eq!(find_process_tree_root("chrome.exe"), None);
         let result = AppLoopbackCapture::start(1, |_| {}, |_| {});
         assert!(matches!(result, Err(AppLoopbackError::Unsupported)));
-        let sys_result = AppLoopbackCapture::start_system_excluding(1, |_| {}, |_| {});
+        let sys_result = AppLoopbackCapture::start_system_excluding(1, None, |_| {}, |_| {});
         assert!(matches!(sys_result, Err(AppLoopbackError::Unsupported)));
     }
 }
