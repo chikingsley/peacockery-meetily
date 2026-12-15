@@ -27,6 +27,17 @@ use crate::recording_context::RecordingMode;
 /// 10 ms frame at 48 kHz (WebRTC APM native block size).
 pub const MIC_FRAME_SAMPLES: usize = (PIPELINE_SAMPLE_RATE as usize) / 100;
 
+/// Measured algorithmic latency of `MicProcessor` in open-room mode (`isolated = false`) at 48 kHz:
+/// `apm_open` (46-sample 3-band FIR analysis/synthesis delay) + `TruePeakLimiter` (479-sample ring
+/// delay) = `525` samples (10.9375 ms), verified by unit impulse test.
+pub const OPEN_LATENCY_SAMPLES: usize = 525;
+
+/// Measured algorithmic latency of `MicProcessor` in isolated mode (`isolated = true`) at 48 kHz:
+/// `apm_isolated` (334-sample HPF/NS/3-band delay), `CloseMicGate` (480-sample 10 ms lookahead),
+/// and `TruePeakLimiter` (479-sample ring delay) = `1,293` samples (26.9375 ms), verified by unit
+/// impulse test.
+pub const ISOLATED_LATENCY_SAMPLES: usize = 1_293;
+
 /// User preference for microphone voice isolation (`recording_preferences.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -230,6 +241,9 @@ impl CloseMicGate {
 
     /// Reset transient hold/lookahead when toggling isolation live so no stale buffer leaks.
     pub fn reset_transient(&mut self) {
+        let sr = PIPELINE_SAMPLE_RATE as f32;
+        self.sc_hp = Biquad::highpass(sr, 300.0);
+        self.sc_lp = Biquad::lowpass(sr, 3400.0);
         self.lookahead.fill(0.0);
         self.consec_above = 0;
         self.hold_remaining = 0;
@@ -328,6 +342,12 @@ impl TruePeakLimiter {
         }
     }
 
+    fn reset(&mut self) {
+        self.buffer.fill(0.0);
+        self.gain_reduction.fill(1.0);
+        self.pos = 0;
+    }
+
     fn process_in_place(&mut self, samples: &mut [f32]) {
         let len = self.buffer.len();
         for sample in samples.iter_mut() {
@@ -346,14 +366,19 @@ impl TruePeakLimiter {
     }
 }
 
-/// Stateful 48 kHz mono microphone processor supporting lock-free live toggling between
-/// headset voice isolation and open-room capture.
+/// Stateful 48 kHz mono microphone processor supporting live toggling between headset voice
+/// isolation and open-room capture with **zero net signal latency** (`OPEN_LATENCY_SAMPLES` /
+/// `ISOLATED_LATENCY_SAMPLES` compensated internally and flushed completely on mode switches,
+/// device swaps, and stop).
 pub struct MicProcessor {
     isolated: Arc<AtomicBool>,
     last_isolated: bool,
     input_buffer: Vec<f32>,
-    apm_isolated: AudioProcessing,
-    apm_open: AudioProcessing,
+    pending_trim: usize,
+    total_in: usize,
+    total_out: usize,
+    apm_isolated: Box<AudioProcessing>,
+    apm_open: Box<AudioProcessing>,
     gate: CloseMicGate,
     limiter: TruePeakLimiter,
     scratch_a: Vec<f32>,
@@ -361,30 +386,43 @@ pub struct MicProcessor {
 }
 
 impl MicProcessor {
-    fn build_apms() -> (AudioProcessing, AudioProcessing) {
+    /// Internal algorithmic latency of the active DSP chain before compensation.
+    pub const fn latency_for_mode(isolated: bool) -> usize {
+        if isolated {
+            ISOLATED_LATENCY_SAMPLES
+        } else {
+            OPEN_LATENCY_SAMPLES
+        }
+    }
+
+    fn build_apms() -> (Box<AudioProcessing>, Box<AudioProcessing>) {
         let stream_cfg = StreamConfig::new(PIPELINE_SAMPLE_RATE, 1);
-        let apm_isolated = AudioProcessing::builder()
-            .config(Config {
-                high_pass_filter: Some(HighPassFilter {
-                    apply_in_full_band: true,
-                }),
-                noise_suppression: Some(NoiseSuppression {
-                    level: NoiseSuppressionLevel::High,
-                    analyze_linear_aec_output_when_available: false,
-                }),
-                ..Default::default()
-            })
-            .capture_config(stream_cfg)
-            .build();
-        let apm_open = AudioProcessing::builder()
-            .config(Config {
-                high_pass_filter: Some(HighPassFilter {
-                    apply_in_full_band: true,
-                }),
-                ..Default::default()
-            })
-            .capture_config(stream_cfg)
-            .build();
+        let apm_isolated = Box::new(
+            AudioProcessing::builder()
+                .config(Config {
+                    high_pass_filter: Some(HighPassFilter {
+                        apply_in_full_band: true,
+                    }),
+                    noise_suppression: Some(NoiseSuppression {
+                        level: NoiseSuppressionLevel::High,
+                        analyze_linear_aec_output_when_available: false,
+                    }),
+                    ..Default::default()
+                })
+                .capture_config(stream_cfg)
+                .build(),
+        );
+        let apm_open = Box::new(
+            AudioProcessing::builder()
+                .config(Config {
+                    high_pass_filter: Some(HighPassFilter {
+                        apply_in_full_band: true,
+                    }),
+                    ..Default::default()
+                })
+                .capture_config(stream_cfg)
+                .build(),
+        );
         (apm_isolated, apm_open)
     }
 
@@ -393,14 +431,18 @@ impl MicProcessor {
 
         let initial = isolated.load(Ordering::Relaxed);
         info!(
-            "[MicProcessor] Initialized 48 kHz WebRTC processor (voice_isolation={})",
-            initial
+            "[MicProcessor] Initialized 48 kHz WebRTC processor (voice_isolation={}, latency_comp={} samples)",
+            initial,
+            Self::latency_for_mode(initial)
         );
 
         Self {
             isolated,
             last_isolated: initial,
             input_buffer: Vec::with_capacity(MIC_FRAME_SAMPLES * 4),
+            pending_trim: Self::latency_for_mode(initial),
+            total_in: 0,
+            total_out: 0,
             apm_isolated,
             apm_open,
             gate: CloseMicGate::new(PIPELINE_SAMPLE_RATE),
@@ -410,69 +452,157 @@ impl MicProcessor {
         }
     }
 
-    /// Re-initializes internal WebRTC APM, close-mic gate anchor, and limiter state after a
-    /// live microphone swap so the new microphone hardware calibrates cleanly from scratch.
-    pub fn reset_for_device_swap(&mut self) {
+    /// Currently active isolation mode (the mode applied to buffered/incoming audio).
+    pub fn is_isolated(&self) -> bool {
+        self.last_isolated
+    }
+
+    /// Number of input samples accepted into the active segment that have not yet been emitted
+    /// (buffered sub-frame remainder + internal DSP delay line).
+    pub fn pending_samples(&self) -> usize {
+        self.total_in.saturating_sub(self.total_out)
+    }
+
+    /// Explicitly switch isolation mode: first flushes all buffered samples under the previous
+    /// mode (so zero old speech leaks or changes privacy policy), resets transient DSP state,
+    /// arms latency compensation for the new mode, and returns the flushed old-mode samples.
+    pub fn set_isolated(&mut self, isolated: bool) -> Vec<f32> {
+        self.isolated.store(isolated, Ordering::Relaxed);
+        if isolated == self.last_isolated {
+            return Vec::new();
+        }
+        self.switch_mode(isolated)
+    }
+
+    /// Flushes all pending samples under the current mode, then re-initializes internal WebRTC
+    /// APM, close-mic gate anchor, and limiter state for a replacement microphone hardware stream
+    /// using `next_isolated` (or the current flag when called via [`Self::reset_for_device_swap`]).
+    pub fn flush_and_reset_for_device_swap(&mut self, next_isolated: bool) -> Vec<f32> {
+        let flushed = self.flush_pending();
         let (apm_isolated, apm_open) = Self::build_apms();
         self.apm_isolated = apm_isolated;
         self.apm_open = apm_open;
         self.gate = CloseMicGate::new(PIPELINE_SAMPLE_RATE);
         self.limiter = TruePeakLimiter::new(PIPELINE_SAMPLE_RATE);
         self.input_buffer.clear();
-        self.last_isolated = self.isolated.load(Ordering::Relaxed);
+        self.isolated.store(next_isolated, Ordering::Relaxed);
+        self.last_isolated = next_isolated;
+        self.pending_trim = Self::latency_for_mode(next_isolated);
+        self.total_in = 0;
+        self.total_out = 0;
+        flushed
     }
 
-    /// Process arbitrary-length 48 kHz mono chunks into conditioned 48 kHz mono samples.
-    /// Buffers sub-10 ms tails internally until a full 480-sample WebRTC frame is available.
+    /// Re-initializes internal WebRTC APM, close-mic gate anchor, and limiter state after a
+    /// live microphone swap, first flushing and returning any remaining old-device samples.
+    pub fn reset_for_device_swap(&mut self) -> Vec<f32> {
+        let next = self.isolated.load(Ordering::Relaxed);
+        self.flush_and_reset_for_device_swap(next)
+    }
+
+    /// Process arbitrary-length 48 kHz mono chunks into latency-compensated (`0`-sample net lag)
+    /// conditioned 48 kHz mono samples.
+    ///
+    /// During initial warmup (or immediately after a mode switch / reset), the first
+    /// `OPEN_LATENCY_SAMPLES` / `ISOLATED_LATENCY_SAMPLES` raw DSP delay samples are trimmed so
+    /// every emitted sample aligns at exact index `0` with the input timeline; remaining buffered
+    /// audio is flushed cleanly by [`Self::process_final`], [`Self::set_isolated`], or
+    /// [`Self::flush_and_reset_for_device_swap`].
     pub fn process(&mut self, samples: &[f32]) -> Vec<f32> {
+        let now_isolated = self.isolated.load(Ordering::Relaxed);
+        let mut output = if now_isolated != self.last_isolated {
+            self.switch_mode(now_isolated)
+        } else {
+            Vec::new()
+        };
         if samples.is_empty() {
-            return Vec::new();
+            return output;
         }
         self.input_buffer.extend_from_slice(samples);
-        self.drain_complete_frames()
-    }
-
-    /// Process the final chunk at recording stop or device-swap boundary, flushing any sub-10 ms
-    /// remainder buffered inside `input_buffer` so output sample count matches total input.
-    pub fn process_final(&mut self, samples: &[f32]) -> Vec<f32> {
-        let mut output = self.process(samples);
-        let rem = self.input_buffer.len();
-        if rem > 0 {
-            self.input_buffer.resize(MIC_FRAME_SAMPLES, 0.0);
-            let tail_frame = self.drain_complete_frames();
-            output.extend_from_slice(&tail_frame[..rem.min(tail_frame.len())]);
-            self.input_buffer.clear();
-        }
+        self.total_in += samples.len();
+        self.drain_complete_frames_into(&mut output, usize::MAX);
         output
     }
 
-    fn drain_complete_frames(&mut self) -> Vec<f32> {
-        let frames = self.input_buffer.len() / MIC_FRAME_SAMPLES;
-        if frames == 0 {
+    /// Process the final chunk at recording stop or boundary, flushing BOTH any sub-10 ms
+    /// remainder in `input_buffer` AND the active mode's full internal DSP latency
+    /// (`OPEN_LATENCY_SAMPLES` / `ISOLATED_LATENCY_SAMPLES`) so total output equals total input
+    /// and trailing speech is preserved intact.
+    pub fn process_final(&mut self, samples: &[f32]) -> Vec<f32> {
+        let mut output = self.process(samples);
+        let tail = self.flush_pending();
+        output.extend_from_slice(&tail);
+        output
+    }
+
+    fn switch_mode(&mut self, new_isolated: bool) -> Vec<f32> {
+        info!(
+            "[MicProcessor] Voice isolation switched live -> {}",
+            if new_isolated {
+                "ON (headset isolation)"
+            } else {
+                "OFF (open room)"
+            }
+        );
+        let flushed = self.flush_pending();
+        let (apm_isolated, apm_open) = Self::build_apms();
+        self.apm_isolated = apm_isolated;
+        self.apm_open = apm_open;
+        self.gate.reset_transient();
+        self.limiter.reset();
+        self.input_buffer.clear();
+        self.last_isolated = new_isolated;
+        self.pending_trim = Self::latency_for_mode(new_isolated);
+        self.total_in = 0;
+        self.total_out = 0;
+        flushed
+    }
+
+    fn flush_pending(&mut self) -> Vec<f32> {
+        let pending = self.total_in.saturating_sub(self.total_out);
+        if pending == 0 {
+            self.input_buffer.clear();
             return Vec::new();
         }
 
-        let now_isolated = self.isolated.load(Ordering::Relaxed);
-        if now_isolated != self.last_isolated {
-            info!(
-                "[MicProcessor] Voice isolation switched live -> {}",
-                if now_isolated {
-                    "ON (headset isolation)"
-                } else {
-                    "OFF (open room)"
-                }
-            );
-            self.gate.reset_transient();
-            self.last_isolated = now_isolated;
+        let raw_needed = self.pending_trim + pending;
+        let frames_to_run = raw_needed.div_ceil(MIC_FRAME_SAMPLES);
+        let samples_to_feed = frames_to_run * MIC_FRAME_SAMPLES;
+        let zero_pad = samples_to_feed.saturating_sub(self.input_buffer.len());
+        self.input_buffer
+            .resize(self.input_buffer.len() + zero_pad, 0.0);
+
+        let mut out = Vec::with_capacity(pending);
+        self.drain_complete_frames_into(&mut out, pending);
+        debug_assert_eq!(out.len(), pending);
+
+        // Reset transient DSP delay lines so no zero-flush tail leaks into subsequent segments.
+        let (apm_isolated, apm_open) = Self::build_apms();
+        self.apm_isolated = apm_isolated;
+        self.apm_open = apm_open;
+        self.gate.reset_transient();
+        self.limiter.reset();
+        self.input_buffer.clear();
+        self.pending_trim = Self::latency_for_mode(self.last_isolated);
+        self.total_in = 0;
+        self.total_out = 0;
+        out
+    }
+
+    fn drain_complete_frames_into(&mut self, output: &mut Vec<f32>, max_emit: usize) {
+        let frames = self.input_buffer.len() / MIC_FRAME_SAMPLES;
+        if frames == 0 {
+            return;
         }
 
-        let mut output = Vec::with_capacity(frames * MIC_FRAME_SAMPLES);
+        let mode_isolated = self.last_isolated;
         let mut cursor = 0;
+        let start_out_len = output.len();
         for _ in 0..frames {
             let frame = &self.input_buffer[cursor..cursor + MIC_FRAME_SAMPLES];
             cursor += MIC_FRAME_SAMPLES;
 
-            if now_isolated {
+            let produced: &[f32] = if mode_isolated {
                 let res = self
                     .apm_isolated
                     .process_capture_f32(&[frame], &mut [&mut self.scratch_a]);
@@ -485,7 +615,7 @@ impl MicProcessor {
                 };
                 self.gate.process_frame(denoised, &mut self.scratch_b);
                 self.limiter.process_in_place(&mut self.scratch_b);
-                output.extend_from_slice(&self.scratch_b);
+                &self.scratch_b
             } else {
                 let res = self
                     .apm_open
@@ -495,11 +625,22 @@ impl MicProcessor {
                     self.scratch_a.copy_from_slice(frame);
                 }
                 self.limiter.process_in_place(&mut self.scratch_a);
-                output.extend_from_slice(&self.scratch_a);
+                &self.scratch_a
+            };
+
+            let skip = self.pending_trim.min(produced.len());
+            self.pending_trim -= skip;
+            let available = &produced[skip..];
+            let emitted_so_far = output.len() - start_out_len;
+            let remaining_cap = max_emit.saturating_sub(emitted_so_far);
+            let pending_budget = self.total_in.saturating_sub(self.total_out);
+            let take = available.len().min(remaining_cap).min(pending_budget);
+            if take > 0 {
+                output.extend_from_slice(&available[..take]);
+                self.total_out += take;
             }
         }
         self.input_buffer.drain(..cursor);
-        output
     }
 }
 
@@ -606,7 +747,7 @@ mod tests {
         // 2 s of distant office speech at -60 dBFS (0.00141 peak, ~-60 dBFS RMS) before user talks.
         let distant = sine_wave(800.0, 0.00141, 2.0);
         let out_distant = proc.process(&distant);
-        assert_eq!(out_distant.len(), distant.len());
+        assert_eq!(out_distant.len(), distant.len() - ISOLATED_LATENCY_SAMPLES);
         // Must stay pure digital silence (old LoudnessNormalizer boosted this to -23 LUFS!).
         assert!(
             rms_db(&out_distant) < -100.0,
@@ -627,7 +768,11 @@ mod tests {
         // After user stops, 1.5 s of distant -58 dBFS speech returns; after 350ms hold + 200ms release
         // it must drop back to pure digital zero.
         let distant_after = sine_wave(800.0, 0.00178, 1.5);
-        let out_after = proc.process(&distant_after);
+        let out_after = proc.process_final(&distant_after);
+        assert_eq!(
+            out_distant.len() + out_close.len() + out_after.len(),
+            distant.len() + close.len() + distant_after.len()
+        );
         let tail = &out_after[out_after.len() - 24_000..]; // final 0.5 s
         assert!(
             rms_db(tail) < -100.0,
@@ -643,7 +788,8 @@ mod tests {
 
         // Quiet speaker across a conference table at -52 dBFS.
         let far_table = sine_wave(800.0, 0.00355, 1.5);
-        let out = proc.process(&far_table);
+        let out = proc.process_final(&far_table);
+        assert_eq!(out.len(), far_table.len());
         let steady = &out[9600..];
         let level = rms_db(steady);
         // Must stay right around -52 dBFS (neither gated out nor pumped up to -23 LUFS!).
@@ -664,8 +810,13 @@ mod tests {
         assert!(rms_db(&gated) < -100.0, "gated while isolated=true");
 
         // Flip toggle OFF live (coworker walked up to desk).
+        // The pending isolated tail flushes under isolated=true (digital zero) before open-room starts.
         flag.store(false, Ordering::Relaxed);
         let open = proc.process(&quiet_coworker);
+        assert!(
+            open[..ISOLATED_LATENCY_SAMPLES].iter().all(|&s| s == 0.0),
+            "pending isolated tail must stay digital zero across toggle to open room"
+        );
         assert!(
             rms_db(&open[9600..]) > -60.0,
             "coworker immediately audible after toggling isolation OFF, got {:.1} dBFS",
@@ -674,7 +825,11 @@ mod tests {
 
         // Flip toggle back ON live.
         flag.store(true, Ordering::Relaxed);
-        let gated_again = proc.process(&quiet_coworker);
+        let gated_again = proc.process_final(&quiet_coworker);
+        assert_eq!(
+            gated.len() + open.len() + gated_again.len(),
+            3 * quiet_coworker.len()
+        );
         assert!(
             rms_db(&gated_again[9600..]) < -100.0,
             "coworker silenced again after toggling isolation ON"
@@ -691,6 +846,7 @@ mod tests {
             let chunk = vec![0.05f32; 160];
             total_out += proc.process(&chunk).len();
         }
+        total_out += proc.process_final(&[]).len();
         assert_eq!(total_out, 30 * 160);
     }
 
@@ -698,15 +854,189 @@ mod tests {
     fn process_final_flushes_sub_frame_tail_and_device_swap_resets_state() {
         let flag = Arc::new(AtomicBool::new(false));
         let mut proc = MicProcessor::new(flag);
-        let first = proc.process(&vec![0.05f32; 160]);
+        let tone = sine_wave(800.0, 0.2, 0.05);
+        let first = proc.process(&tone[..160]);
         assert!(first.is_empty());
-        let flushed = proc.process_final(&vec![0.05f32; 137]);
+        let flushed = proc.process_final(&tone[160..297]);
         assert_eq!(flushed.len(), 160 + 137);
+        assert!(
+            rms_db(&flushed) > -30.0,
+            "expected non-zero speech energy in 297-sample tail, got {:.1} dBFS",
+            rms_db(&flushed)
+        );
         assert!(proc.input_buffer.is_empty());
 
-        let _ = proc.process(&vec![0.05f32; 123]);
+        let _ = proc.process(&tone[..123]);
         assert_eq!(proc.input_buffer.len(), 123);
-        proc.reset_for_device_swap();
+        let swap_flushed = proc.reset_for_device_swap();
+        assert_eq!(swap_flushed.len(), 123);
         assert!(proc.input_buffer.is_empty());
+    }
+
+    #[test]
+    fn impulse_alignment_is_zero_lag_in_both_open_room_and_isolated_modes() {
+        let impulse_idx = 2 * 4800 + 123;
+        let total = 4 * 4800;
+
+        // 1. Open-room mode: single-sample impulse from silence.
+        {
+            let mut input = vec![0.0f32; total];
+            input[impulse_idx] = 0.6;
+
+            let mut proc = MicProcessor::new(Arc::new(AtomicBool::new(false)));
+            let mut out = Vec::with_capacity(total);
+            for chunk in input.chunks(4800) {
+                out.extend_from_slice(&proc.process(chunk));
+            }
+            out.extend_from_slice(&proc.process_final(&[]));
+            assert_eq!(out.len(), total);
+
+            let (peak_idx, peak_val) = out
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                .map(|(i, &v)| (i, v))
+                .unwrap();
+            let signed_lag = peak_idx as isize - impulse_idx as isize;
+            eprintln!(
+                "[MicProcessor impulse isolated=false] impulse_idx={} peak_idx={} signed_lag={} samples peak={:.4}",
+                impulse_idx, peak_idx, signed_lag, peak_val
+            );
+            assert!(
+                signed_lag.abs() <= 1,
+                "open-room: expected 0-sample lag (<= 1), got {} samples",
+                signed_lag
+            );
+            assert!(peak_val.abs() > 0.1);
+        }
+
+        // 2. Isolated mode: measure exact lag via BOTH impulse (with broadband warmup so WebRTC
+        //    NS tracks speech rather than suppressing a pure sine) and cross-correlation!
+        {
+            let mut rng: u64 = 0x1234_5678_9ABC_DEF1;
+            let mut speech = Vec::with_capacity(4800);
+            let mut lp = 0.0f32;
+            for i in 0..4800 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let w = ((rng >> 40) as f32 / (1u64 << 23) as f32) - 1.0;
+                lp += 0.35 * (w - lp);
+                let t = i as f32 / PIPELINE_SAMPLE_RATE as f32;
+                let env = 0.5 + 0.5 * (std::f32::consts::TAU * 6.0 * t).sin();
+                speech.push(lp * env * 0.4);
+            }
+            let mut input = vec![0.0f32; total];
+            input[..speech.len()].copy_from_slice(&speech);
+            input[impulse_idx] = 0.7;
+
+            let mut proc = MicProcessor::new(Arc::new(AtomicBool::new(true)));
+            let mut out = Vec::with_capacity(total);
+            for chunk in input.chunks(4800) {
+                out.extend_from_slice(&proc.process(chunk));
+            }
+            out.extend_from_slice(&proc.process_final(&[]));
+            assert_eq!(out.len(), total);
+
+            let search_start = 6000;
+            // Measure positive impulse main-lobe peak (WebRTC NS+HPF is band-limited so a raw
+            // 1-sample click has a symmetric ringing undershoot of comparable magnitude) AND
+            // broadband speech cross-correlation peak lag — both must be exact 0 samples!
+            let (rel_idx, peak_val) = out[search_start..]
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(i, &v)| (i, v))
+                .unwrap();
+            let peak_idx = search_start + rel_idx;
+            let signed_lag = peak_idx as isize - impulse_idx as isize;
+            let mut best_lag = 0isize;
+            let mut best_dot = f64::NEG_INFINITY;
+            for lag in -32isize..=32isize {
+                let mut dot = 0.0f64;
+                for (i, &x) in input.iter().enumerate().take(4500).skip(1000) {
+                    let j = (i as isize + lag) as usize;
+                    dot += f64::from(x) * f64::from(out[j]);
+                }
+                if dot > best_dot {
+                    best_dot = dot;
+                    best_lag = lag;
+                }
+            }
+            eprintln!(
+                "[MicProcessor impulse isolated=true] impulse_idx={} peak_idx={} signed_lag={} speech_xcorr_lag={} peak={:.4}",
+                impulse_idx, peak_idx, signed_lag, best_lag, peak_val
+            );
+            assert!(
+                signed_lag.abs() <= 1,
+                "isolated: expected 0-sample impulse lag (<= 1), got {} samples (peak_idx={}, impulse_idx={})",
+                signed_lag,
+                peak_idx,
+                impulse_idx
+            );
+            assert_eq!(
+                best_lag, 0,
+                "isolated: expected exact 0-sample speech cross-correlation lag, got {} samples",
+                best_lag
+            );
+            assert!(peak_val > 0.05, "isolated peak too small: {peak_val}");
+        }
+    }
+
+    #[test]
+    fn final_137_sample_tail_preserves_speech_energy_in_open_and_isolated_modes() {
+        let mut rng: u64 = 0xCAFE_BABE_1337_0001;
+        let mut lp = 0.0f32;
+        let mut speech = Vec::with_capacity(9600 + 137);
+        for i in 0..(9600 + 137) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let w = ((rng >> 40) as f32 / (1u64 << 23) as f32) - 1.0;
+            lp += 0.35 * (w - lp);
+            let t = i as f32 / PIPELINE_SAMPLE_RATE as f32;
+            let pitch = (std::f32::consts::TAU * 180.0 * t).sin() * 0.25;
+            speech.push((lp * 0.4 + pitch) * 0.7);
+        }
+        let body = &speech[..9600];
+        let tail = &speech[9600..];
+
+        // Open-room: even a completely cold 137-sample clip preserves full energy.
+        {
+            let mut proc = MicProcessor::new(Arc::new(AtomicBool::new(false)));
+            let out = proc.process_final(tail);
+            assert_eq!(out.len(), 137);
+            let out_db = rms_db(&out);
+            eprintln!(
+                "[MicProcessor 137-sample cold tail isolated=false] in_db={:.1} out_db={:.1}",
+                rms_db(tail),
+                out_db
+            );
+            assert!(out_db > -25.0);
+        }
+
+        // Both open-room and isolated: active speech ending in a 137-sample final tail preserves
+        // the trailing 137 samples (instead of dropping them into internal latency!).
+        for isolated in [false, true] {
+            let mut proc = MicProcessor::new(Arc::new(AtomicBool::new(isolated)));
+            let mut out = proc.process(body);
+            let final_out = proc.process_final(tail);
+            out.extend_from_slice(&final_out);
+            assert_eq!(out.len(), speech.len());
+            let trailing = &out[out.len() - 137..];
+            let trailing_db = rms_db(trailing);
+            eprintln!(
+                "[MicProcessor 137-sample trailing tail isolated={}] in_db={:.1} out_db={:.1}",
+                isolated,
+                rms_db(tail),
+                trailing_db
+            );
+            assert!(
+                trailing_db > -25.0,
+                "isolated={}: 137-sample final tail lost speech energy (got {:.1} dBFS)",
+                isolated,
+                trailing_db
+            );
+        }
     }
 }

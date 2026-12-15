@@ -11,6 +11,16 @@ pub enum DeviceType {
     System,
 }
 
+/// Per-chunk microphone DSP policy snapshot captured when a microphone chunk is produced.
+///
+/// Travels in-band on microphone [`AudioChunk`]s so live device swaps and isolation toggles
+/// never retroactively re-process already-queued old-generation audio under the new policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MicChunkPolicy {
+    pub isolated: bool,
+    pub is_headset: bool,
+}
+
 /// Mono 48 kHz samples from one capture source (or the mix, towards the saver).
 #[derive(Debug, Clone)]
 pub struct AudioChunk {
@@ -20,6 +30,10 @@ pub struct AudioChunk {
     /// Allows `AudioPipeline` to detect exact device-swap boundaries in-band without
     /// shifting prior-generation audio.
     pub generation: u64,
+    /// Microphone isolation + headset policy captured when this chunk was produced.
+    /// `None` for system chunks, recording-saver chunks, or legacy test helpers (which fall back
+    /// to `PipelineConfig`'s shared atomics).
+    pub mic_policy: Option<MicChunkPolicy>,
 }
 
 /// Errors reported by the capture streams.
@@ -120,6 +134,10 @@ impl RecordingState {
 
     pub fn active_mic_is_headset_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.active_mic_is_headset)
+    }
+
+    pub fn is_active_mic_headset(&self) -> bool {
+        self.active_mic_is_headset.load(Ordering::Relaxed)
     }
 
     pub fn set_active_mic_is_headset(&self, is_headset: bool) {
@@ -245,9 +263,15 @@ impl RecordingState {
     }
 
     /// Hand a capture chunk to the pipeline. Chunks are dropped while paused.
-    pub fn send_audio_chunk(&self, chunk: AudioChunk) -> Result<()> {
+    pub fn send_audio_chunk(&self, mut chunk: AudioChunk) -> Result<()> {
         if self.is_paused() {
             return Ok(());
+        }
+        if chunk.device_type == DeviceType::Microphone && chunk.mic_policy.is_none() {
+            chunk.mic_policy = Some(MicChunkPolicy {
+                isolated: self.is_mic_isolation_active(),
+                is_headset: self.is_active_mic_headset(),
+            });
         }
         if chunk.device_type == DeviceType::System && !chunk.data.is_empty() {
             *lock(&self.last_system_packet) = Some(Instant::now());
@@ -347,6 +371,7 @@ mod tests {
             data: vec![0.0; 4],
             device_type: DeviceType::Microphone,
             generation: 0,
+            mic_policy: None,
         }
     }
 

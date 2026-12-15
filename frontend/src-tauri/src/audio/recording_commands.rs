@@ -803,6 +803,10 @@ pub async fn get_transcript_history() -> Vec<LiveLine> {
 // ============================================================================
 
 /// Phased mic swap: lock is never held during stream teardown or async creation.
+///
+/// Stops the outgoing microphone stream strictly BEFORE mutating `RecordingState`'s isolation
+/// and headset flags so queued chunks from the old hardware never inherit the replacement
+/// device's policy.
 async fn do_mic_swap<R: Runtime>(
     app: &AppHandle<R>,
     device_name: &str,
@@ -811,7 +815,7 @@ async fn do_mic_swap<R: Runtime>(
     follow_default_override: Option<bool>,
 ) -> Result<(), String> {
     let pref = super::recording_preferences::load_recording_preferences(app).mic_isolation;
-    let (old_mic, isolation_state) = {
+    let old_mic = {
         let mut guard = lock_manager();
         let manager = guard
             .as_mut()
@@ -822,14 +826,8 @@ async fn do_mic_swap<R: Runtime>(
         if !Arc::ptr_eq(manager.get_state(), session) {
             return Err("Session changed before hot-swap - aborting".to_string());
         }
-        let active = manager.refresh_mic_isolation(pref, Some(device_name));
-        let state = MicIsolationState {
-            active,
-            override_enabled: manager.mic_isolation_override(),
-        };
-        (manager.take_mic_stream_for_swap(), state)
+        manager.take_mic_stream_for_swap()
     };
-    let _ = app.emit("mic-isolation-changed", &isolation_state);
 
     if let Some(s) = old_mic {
         if let Err(e) = s.stop() {
@@ -842,6 +840,27 @@ async fn do_mic_swap<R: Runtime>(
 
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
+    let (prev_isolated, prev_is_headset, isolation_state) = {
+        let guard = lock_manager();
+        let manager = guard
+            .as_ref()
+            .ok_or_else(|| "Recording manager not available".to_string())?;
+        if !manager.is_recording() {
+            return Err("Recording stopped - aborting mic hot-swap".to_string());
+        }
+        if !Arc::ptr_eq(manager.get_state(), session) {
+            return Err("Session changed before hot-swap - aborting".to_string());
+        }
+        let prev_iso = session.is_mic_isolation_active();
+        let prev_hs = session.is_active_mic_headset();
+        let active = manager.refresh_mic_isolation(pref, Some(device_name));
+        let state = MicIsolationState {
+            active,
+            override_enabled: manager.mic_isolation_override(),
+        };
+        (prev_iso, prev_hs, state)
+    };
+
     let device_arc =
         std::sync::Arc::new(AudioDevice::new(device_name.to_string(), DeviceType::Input));
 
@@ -849,7 +868,7 @@ async fn do_mic_swap<R: Runtime>(
         "[HOT_SWAP] Creating new mic stream for '{}' (lock released)",
         device_name
     );
-    let new_stream = tokio::time::timeout(
+    let new_stream = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
         super::stream::AudioStream::create_with_error(
             device_arc.clone(),
@@ -859,8 +878,26 @@ async fn do_mic_swap<R: Runtime>(
         ),
     )
     .await
-    .map_err(|_| format!("Timed out creating mic stream for '{}'", device_name))?
-    .map_err(|e| format!("Failed to create mic stream: {}", e))?;
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            if session_live(session) {
+                session.set_mic_isolation(prev_isolated);
+                session.set_active_mic_is_headset(prev_is_headset);
+            }
+            return Err(format!("Failed to create mic stream: {}", e));
+        }
+        Err(_) => {
+            if session_live(session) {
+                session.set_mic_isolation(prev_isolated);
+                session.set_active_mic_is_headset(prev_is_headset);
+            }
+            return Err(format!(
+                "Timed out creating mic stream for '{}'",
+                device_name
+            ));
+        }
+    };
 
     {
         let mut guard = lock_manager();
@@ -870,15 +907,20 @@ async fn do_mic_swap<R: Runtime>(
                 info!("[HOT_SWAP] Mic hot-swap to '{}' completed", device_name);
             }
             Some(_) => {
+                drop(guard);
+                let _ = new_stream.stop();
                 return Err(
                     "Session changed during hot-swap - discarding stale mic stream".to_string(),
                 );
             }
             None => {
+                drop(guard);
+                let _ = new_stream.stop();
                 return Err("Recording manager gone during hot-swap".to_string());
             }
         }
     }
+    let _ = app.emit("mic-isolation-changed", &isolation_state);
 
     Ok(())
 }
@@ -1214,56 +1256,153 @@ pub async fn switch_recording_devices(
     let follow_default_mic = mic_device_name.is_none();
     let mic_target = resolve_mic_or_default(&app, mic_device_name.as_deref())?;
     let pref = super::recording_preferences::load_recording_preferences(&app).mic_isolation;
-    let (old_mic, isolation_state) = {
+    // Stop the old microphone stream strictly BEFORE mutating `RecordingState`'s isolation and
+    // headset flags so queued chunks from the outgoing mic keep their original privacy policy.
+    let (old_mic, prev_mic_name, prev_isolated, prev_is_headset) = {
         let mut guard = lock_manager();
         match guard.as_mut() {
-            Some(manager) if Arc::ptr_eq(manager.get_state(), &session) => {
-                let active = manager
-                    .refresh_mic_isolation(pref, mic_target.as_deref().map(|d| d.name.as_str()));
-                let state = MicIsolationState {
-                    active,
-                    override_enabled: manager.mic_isolation_override(),
-                };
-                (manager.take_mic_stream_for_swap(), state)
-            }
+            Some(manager) if Arc::ptr_eq(manager.get_state(), &session) => (
+                manager.take_mic_stream_for_swap(),
+                manager.active_mic_name(),
+                session.is_mic_isolation_active(),
+                session.is_active_mic_headset(),
+            ),
             _ => return Ok(()),
         }
     };
-    let _ = app.emit("mic-isolation-changed", &isolation_state);
     if let Some(stream) = old_mic {
         if let Err(e) = stream.stop() {
             warn!("[LIVE_SWAP] Failed to stop previous mic stream: {}", e);
         }
     }
     if let Some(device) = mic_target {
-        let new_mic = tokio::time::timeout(
+        let new_isolation_state = {
+            let guard = lock_manager();
+            match guard.as_ref() {
+                Some(manager)
+                    if manager.is_recording() && Arc::ptr_eq(manager.get_state(), &session) =>
+                {
+                    let active = manager.refresh_mic_isolation(pref, Some(&device.name));
+                    MicIsolationState {
+                        active,
+                        override_enabled: manager.mic_isolation_override(),
+                    }
+                }
+                _ => return Ok(()),
+            }
+        };
+        let open_result = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             super::stream::AudioStream::create_with_error(
                 device.clone(),
                 session.clone(),
                 super::recording_state::DeviceType::Microphone,
-                Some(mic_error_sender),
+                Some(mic_error_sender.clone()),
             ),
         )
-        .await
-        .map_err(|_| format!("Timed out opening microphone '{}'", device.name))?
-        .map_err(|e| format!("Failed to open microphone '{}': {}", device.name, e))?;
-        let mut guard = lock_manager();
-        if let Some(manager) = guard
-            .as_mut()
-            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
-        {
-            manager.set_mic_stream_after_swap(new_mic, device, Some(follow_default_mic));
-        } else {
-            drop(guard);
-            let _ = new_mic.stop();
-            return Ok(());
+        .await;
+        match open_result {
+            Ok(Ok(new_mic)) => {
+                let mut guard = lock_manager();
+                if let Some(manager) = guard
+                    .as_mut()
+                    .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+                {
+                    manager.set_mic_stream_after_swap(new_mic, device, Some(follow_default_mic));
+                    drop(guard);
+                    let _ = app.emit("mic-isolation-changed", &new_isolation_state);
+                } else {
+                    drop(guard);
+                    let _ = new_mic.stop();
+                    return Ok(());
+                }
+            }
+            open_err => {
+                let err_msg = match open_err {
+                    Ok(Err(e)) => format!("Failed to open microphone '{}': {}", device.name, e),
+                    Err(_) => format!("Timed out opening microphone '{}'", device.name),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                // Attempt to restore the previous microphone stream so we never leave a silent
+                // dangling mic state on failed swap.
+                let mut restored = false;
+                if let Some(prev_name) = prev_mic_name {
+                    session.set_mic_isolation(prev_isolated);
+                    session.set_active_mic_is_headset(prev_is_headset);
+                    let prev_device =
+                        Arc::new(AudioDevice::new(prev_name.clone(), DeviceType::Input));
+                    if let Ok(Ok(prev_stream)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        super::stream::AudioStream::create_with_error(
+                            prev_device.clone(),
+                            session.clone(),
+                            super::recording_state::DeviceType::Microphone,
+                            Some(mic_error_sender.clone()),
+                        ),
+                    )
+                    .await
+                    {
+                        let mut guard = lock_manager();
+                        if let Some(manager) = guard
+                            .as_mut()
+                            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+                        {
+                            manager.set_mic_stream_after_swap(prev_stream, prev_device, None);
+                            let restored_state = MicIsolationState {
+                                active: manager.mic_isolation_active(),
+                                override_enabled: manager.mic_isolation_override(),
+                            };
+                            drop(guard);
+                            let _ = app.emit("mic-isolation-changed", &restored_state);
+                            restored = true;
+                        } else {
+                            drop(guard);
+                            let _ = prev_stream.stop();
+                        }
+                    }
+                }
+                if !restored {
+                    let cleared_state = {
+                        let mut guard = lock_manager();
+                        guard
+                            .as_mut()
+                            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+                            .map(|manager| {
+                                manager.clear_mic_in_monitor(Some(follow_default_mic));
+                                let active = manager.refresh_mic_isolation(pref, None);
+                                MicIsolationState {
+                                    active,
+                                    override_enabled: manager.mic_isolation_override(),
+                                }
+                            })
+                    };
+                    if let Some(st) = cleared_state {
+                        let _ = app.emit("mic-isolation-changed", &st);
+                    }
+                    let _ = app.emit("mic-unavailable", serde_json::json!({}));
+                    let _ = mic_error_sender.send(err_msg.clone());
+                }
+                return Err(err_msg);
+            }
         }
-    } else if let Some(manager) = lock_manager()
-        .as_mut()
-        .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
-    {
-        manager.clear_mic_in_monitor(Some(follow_default_mic));
+    } else {
+        let cleared_state = {
+            let mut guard = lock_manager();
+            guard
+                .as_mut()
+                .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+                .map(|manager| {
+                    manager.clear_mic_in_monitor(Some(follow_default_mic));
+                    let active = manager.refresh_mic_isolation(pref, None);
+                    MicIsolationState {
+                        active,
+                        override_enabled: manager.mic_isolation_override(),
+                    }
+                })
+        };
+        if let Some(st) = cleared_state {
+            let _ = app.emit("mic-isolation-changed", &st);
+        }
     }
 
     let sys_target = resolve_system_or_default(system_device_name.as_deref())?;
@@ -1309,11 +1448,241 @@ pub async fn switch_recording_devices(
     Ok(())
 }
 
+/// Platform-independent host interface for reopening a microphone stream across a voice
+/// isolation category transition with guaranteed old-stream stop before policy flip, rollback on
+/// reopen failure, and explicit mic recovery if rollback also fails.
+#[cfg_attr(not(windows), allow(dead_code))]
+trait IsolationReopenHost {
+    type Stream;
+
+    fn take_mic_stream(&mut self) -> Option<Self::Stream>;
+    fn stop_mic_stream(&mut self, stream: Self::Stream);
+    fn apply_isolation_state(
+        &mut self,
+        override_enabled: Option<bool>,
+        active: bool,
+    ) -> Option<MicIsolationState>;
+    fn install_mic_stream(&mut self, stream: Self::Stream, mic_name: &str) -> bool;
+    fn clear_mic_and_refresh_isolation(
+        &mut self,
+        override_enabled: Option<bool>,
+        pref: MicIsolationPreference,
+    ) -> Option<MicIsolationState>;
+    fn emit_isolation_changed(&mut self, state: &MicIsolationState);
+    fn emit_mic_unavailable(&mut self);
+    fn trigger_mic_recovery(&mut self, reason: String);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+struct IsolationReopenRequest<'a> {
+    mic_name: &'a str,
+    prev_override: Option<bool>,
+    prev_active: bool,
+    new_override: Option<bool>,
+    new_active: bool,
+    pref: MicIsolationPreference,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn run_isolation_toggle_with_reopen<H, F, Fut>(
+    host: &mut H,
+    req: IsolationReopenRequest<'_>,
+    mut open_stream: F,
+) -> Result<MicIsolationState, String>
+where
+    H: IsolationReopenHost,
+    F: FnMut(String, bool) -> Fut,
+    Fut: std::future::Future<Output = Result<H::Stream, String>>,
+{
+    // 1. Stop the outgoing mic stream strictly BEFORE flipping shared isolation flags so queued
+    //    old-generation audio keeps its original policy.
+    if let Some(old_stream) = host.take_mic_stream() {
+        host.stop_mic_stream(old_stream);
+    }
+
+    // 2. Apply the requested isolation state and attempt to reopen with the new category.
+    let Some(new_state) = host.apply_isolation_state(req.new_override, req.new_active) else {
+        return Ok(MicIsolationState {
+            active: false,
+            override_enabled: None,
+        });
+    };
+
+    match open_stream(req.mic_name.to_string(), new_state.active).await {
+        Ok(new_stream) => {
+            if host.install_mic_stream(new_stream, req.mic_name) {
+                host.emit_isolation_changed(&new_state);
+            }
+            Ok(new_state)
+        }
+        Err(reopen_err) => {
+            warn!(
+                "[MIC_ISOLATION] Failed to reopen '{}' with isolated={} ({}); restoring previous stream (isolated={})",
+                req.mic_name, new_state.active, reopen_err, req.prev_active
+            );
+
+            // 3. Roll back override + isolation flag and attempt to restore the previous stream.
+            let Some(restored_state) =
+                host.apply_isolation_state(req.prev_override, req.prev_active)
+            else {
+                return Err(format!(
+                    "Failed to reopen microphone '{}' after toggling voice isolation: {}",
+                    req.mic_name, reopen_err
+                ));
+            };
+
+            match open_stream(req.mic_name.to_string(), restored_state.active).await {
+                Ok(prev_stream) => {
+                    if host.install_mic_stream(prev_stream, req.mic_name) {
+                        host.emit_isolation_changed(&restored_state);
+                    }
+                    Err(format!(
+                        "Failed to switch voice isolation on '{}': {} (restored previous microphone stream)",
+                        req.mic_name, reopen_err
+                    ))
+                }
+                Err(restore_err) => {
+                    error!(
+                        "[MIC_ISOLATION] Failed to restore previous stream on '{}' ({}); entering automatic microphone recovery",
+                        req.mic_name, restore_err
+                    );
+                    if let Some(cleared_state) =
+                        host.clear_mic_and_refresh_isolation(req.prev_override, req.pref)
+                    {
+                        host.emit_isolation_changed(&cleared_state);
+                    }
+                    host.emit_mic_unavailable();
+                    host.trigger_mic_recovery(format!(
+                        "Voice isolation reopen failed on '{}': {}; restore failed: {}",
+                        req.mic_name, reopen_err, restore_err
+                    ));
+                    Err(format!(
+                        "Failed to reopen microphone '{}' after toggling voice isolation ({}) and could not restore previous stream ({}); attempting automatic recovery",
+                        req.mic_name, reopen_err, restore_err
+                    ))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct LiveIsolationReopenHost<'a, R: Runtime> {
+    app: &'a AppHandle<R>,
+    session: Arc<super::RecordingState>,
+    mic_error_sender: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+#[cfg(windows)]
+impl<R: Runtime> IsolationReopenHost for LiveIsolationReopenHost<'_, R> {
+    type Stream = super::stream::AudioStream;
+
+    fn take_mic_stream(&mut self) -> Option<Self::Stream> {
+        lock_manager()
+            .as_mut()
+            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))
+            .and_then(|m| m.take_mic_stream_for_swap())
+    }
+
+    fn stop_mic_stream(&mut self, stream: Self::Stream) {
+        if let Err(e) = stream.stop() {
+            warn!(
+                "[MIC_ISOLATION] Failed to stop old mic stream before category reopen: {}",
+                e
+            );
+        }
+    }
+
+    fn apply_isolation_state(
+        &mut self,
+        override_enabled: Option<bool>,
+        active: bool,
+    ) -> Option<MicIsolationState> {
+        let mut guard = lock_manager();
+        let manager = guard
+            .as_mut()
+            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))?;
+        let active = manager.restore_mic_isolation_state(override_enabled, active);
+        Some(MicIsolationState {
+            active,
+            override_enabled: manager.mic_isolation_override(),
+        })
+    }
+
+    fn install_mic_stream(&mut self, stream: Self::Stream, mic_name: &str) -> bool {
+        let device = Arc::new(AudioDevice::new(mic_name.to_string(), DeviceType::Input));
+        let mut guard = lock_manager();
+        if let Some(manager) = guard
+            .as_mut()
+            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))
+        {
+            manager.set_mic_stream_after_swap(stream, device, None);
+            true
+        } else {
+            drop(guard);
+            let _ = stream.stop();
+            false
+        }
+    }
+
+    fn clear_mic_and_refresh_isolation(
+        &mut self,
+        override_enabled: Option<bool>,
+        pref: MicIsolationPreference,
+    ) -> Option<MicIsolationState> {
+        let mut guard = lock_manager();
+        let manager = guard
+            .as_mut()
+            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))?;
+        manager.clear_mic_in_monitor(None);
+        let active = manager.set_mic_isolation_override(override_enabled, pref);
+        Some(MicIsolationState {
+            active,
+            override_enabled: manager.mic_isolation_override(),
+        })
+    }
+
+    fn emit_isolation_changed(&mut self, state: &MicIsolationState) {
+        let _ = self.app.emit("mic-isolation-changed", state);
+    }
+
+    fn emit_mic_unavailable(&mut self) {
+        let _ = self.app.emit("mic-unavailable", serde_json::json!({}));
+    }
+
+    fn trigger_mic_recovery(&mut self, reason: String) {
+        let _ = self.mic_error_sender.send(reason);
+    }
+}
+
+#[cfg(windows)]
+async fn reopen_windows_mic_stream(
+    mic_name: String,
+    session: Arc<super::RecordingState>,
+    mic_error_sender: tokio::sync::mpsc::UnboundedSender<String>,
+) -> Result<super::stream::AudioStream, String> {
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    let device = Arc::new(AudioDevice::new(mic_name.clone(), DeviceType::Input));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        super::stream::AudioStream::create_with_error(
+            device,
+            session,
+            super::recording_state::DeviceType::Microphone,
+            Some(mic_error_sender),
+        ),
+    )
+    .await
+    .map_err(|_| format!("Timed out creating mic stream for '{}'", mic_name))?
+    .map_err(|e| format!("Failed to create mic stream: {}", e))
+}
+
 /// Toggle or reset voice isolation live for the active recording session.
 ///
-/// Updates the lock-free DSP processor immediately (<10 ms) and, on Windows, re-opens the
-/// WASAPI mic stream with the matching `AudioCategory_Communications` / `AudioCategory_Other`
-/// category so Windows 11 Voice Clarity tracks the toggle as well.
+/// Updates the DSP processor immediately (<10 ms) and, on Windows, re-opens the WASAPI mic
+/// stream with the matching `AudioCategory_Communications` / `AudioCategory_Other` category so
+/// Windows 11 Voice Clarity tracks the toggle as well. If reopening fails, restores the previous
+/// stream and override or enters explicit microphone recovery and returns an error to the UI.
 #[tauri::command]
 pub async fn set_recording_mic_isolation(
     app: AppHandle,
@@ -1321,7 +1690,74 @@ pub async fn set_recording_mic_isolation(
 ) -> Result<MicIsolationState, String> {
     let _lifecycle = LIFECYCLE_LOCK.lock().await;
     let pref = super::recording_preferences::load_recording_preferences(&app).mic_isolation;
-    let update = {
+    let snapshot = {
+        let guard = lock_manager();
+        let Some(manager) = guard.as_ref().filter(|m| m.is_recording()) else {
+            return Ok(MicIsolationState {
+                active: false,
+                override_enabled: None,
+            });
+        };
+        let prev_active = manager.mic_isolation_active();
+        let prev_override = manager.mic_isolation_override();
+        let active_mic = manager.active_mic_name();
+        let next_active =
+            manager.resolve_mic_isolation_for(pref, active_mic.as_deref(), override_enabled);
+        (
+            prev_active,
+            prev_override,
+            next_active,
+            active_mic,
+            manager.get_state().clone(),
+            manager.mic_error_sender(),
+        )
+    };
+    let (prev_active, prev_override, next_active, active_mic, session, mic_error_sender) = snapshot;
+
+    #[cfg(windows)]
+    if prev_active != next_active {
+        if let Some(mic_name) = active_mic {
+            let mut host = LiveIsolationReopenHost {
+                app: &app,
+                session: session.clone(),
+                mic_error_sender: mic_error_sender.clone(),
+            };
+            let result = run_isolation_toggle_with_reopen(
+                &mut host,
+                IsolationReopenRequest {
+                    mic_name: &mic_name,
+                    prev_override,
+                    prev_active,
+                    new_override: override_enabled,
+                    new_active: next_active,
+                    pref,
+                },
+                |name, _active| {
+                    reopen_windows_mic_stream(name, session.clone(), mic_error_sender.clone())
+                },
+            )
+            .await;
+            if let Ok(ref state) = result {
+                info!(
+                    "Live microphone voice isolation updated: active={} override={:?}",
+                    state.active, state.override_enabled
+                );
+            }
+            return result;
+        }
+    }
+
+    #[cfg(not(windows))]
+    let _ = (
+        prev_active,
+        prev_override,
+        next_active,
+        active_mic,
+        session,
+        mic_error_sender,
+    );
+
+    let state = {
         let mut guard = lock_manager();
         let Some(manager) = guard.as_mut().filter(|m| m.is_recording()) else {
             return Ok(MicIsolationState {
@@ -1329,42 +1765,17 @@ pub async fn set_recording_mic_isolation(
                 override_enabled: None,
             });
         };
-        let prev = manager.mic_isolation_active();
         let active = manager.set_mic_isolation_override(override_enabled, pref);
-        let state = MicIsolationState {
+        MicIsolationState {
             active,
             override_enabled: manager.mic_isolation_override(),
-        };
-        (
-            state,
-            prev != active,
-            manager.active_mic_name(),
-            manager.get_state().clone(),
-            manager.mic_error_sender(),
-        )
+        }
     };
-    let (state, changed, active_mic, session, mic_error_sender) = update;
     let _ = app.emit("mic-isolation-changed", &state);
     info!(
         "Live microphone voice isolation updated: active={} override={:?}",
         state.active, state.override_enabled
     );
-
-    #[cfg(windows)]
-    if changed {
-        if let Some(mic_name) = active_mic {
-            if let Err(err) = do_mic_swap(&app, &mic_name, &session, &mic_error_sender, None).await
-            {
-                warn!(
-                    "[MIC_ISOLATION] Could not refresh WASAPI stream category on '{}' ({}); DSP gate stays active={}",
-                    mic_name, err, state.active
-                );
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = (changed, active_mic, session, mic_error_sender);
-
     Ok(state)
 }
 
@@ -1375,7 +1786,7 @@ pub(crate) async fn apply_saved_mic_isolation_preference<R: Runtime>(
     preference: MicIsolationPreference,
 ) {
     let _lifecycle = LIFECYCLE_LOCK.lock().await;
-    let update = {
+    let snapshot = {
         let guard = lock_manager();
         let Some(manager) = guard.as_ref().filter(|m| m.is_recording()) else {
             return;
@@ -1383,34 +1794,298 @@ pub(crate) async fn apply_saved_mic_isolation_preference<R: Runtime>(
         if manager.mic_isolation_override().is_some() {
             return;
         }
-        let prev = manager.mic_isolation_active();
+        let prev_active = manager.mic_isolation_active();
         let mic_name = manager.active_mic_name();
-        let active = manager.refresh_mic_isolation(preference, mic_name.as_deref());
+        let next_active = manager.resolve_mic_isolation_for(preference, mic_name.as_deref(), None);
         (
-            MicIsolationState {
-                active,
-                override_enabled: None,
-            },
-            prev != active,
+            prev_active,
+            next_active,
             mic_name,
             manager.get_state().clone(),
             manager.mic_error_sender(),
         )
     };
-    let (state, changed, active_mic, session, mic_error_sender) = update;
-    let _ = app.emit("mic-isolation-changed", &state);
+    let (prev_active, next_active, active_mic, session, mic_error_sender) = snapshot;
 
     #[cfg(windows)]
-    if changed {
+    if prev_active != next_active {
         if let Some(mic_name) = active_mic {
-            if let Err(err) = do_mic_swap(app, &mic_name, &session, &mic_error_sender, None).await {
+            let mut host = LiveIsolationReopenHost {
+                app,
+                session: session.clone(),
+                mic_error_sender: mic_error_sender.clone(),
+            };
+            if let Err(err) = run_isolation_toggle_with_reopen(
+                &mut host,
+                IsolationReopenRequest {
+                    mic_name: &mic_name,
+                    prev_override: None,
+                    prev_active,
+                    new_override: None,
+                    new_active: next_active,
+                    pref: preference,
+                },
+                |name, _active| {
+                    reopen_windows_mic_stream(name, session.clone(), mic_error_sender.clone())
+                },
+            )
+            .await
+            {
                 warn!(
-                    "[MIC_ISOLATION] Could not refresh WASAPI stream category after preference change ({}); DSP stays active={}",
-                    err, state.active
+                    "[MIC_ISOLATION] Preference-triggered WASAPI reopen failed: {}",
+                    err
                 );
+            }
+            return;
+        }
+    }
+
+    #[cfg(not(windows))]
+    let _ = (
+        prev_active,
+        next_active,
+        active_mic,
+        session,
+        mic_error_sender,
+    );
+
+    let state = {
+        let guard = lock_manager();
+        let Some(manager) = guard.as_ref().filter(|m| m.is_recording()) else {
+            return;
+        };
+        if manager.mic_isolation_override().is_some() {
+            return;
+        }
+        let mic_name = manager.active_mic_name();
+        let active = manager.refresh_mic_isolation(preference, mic_name.as_deref());
+        MicIsolationState {
+            active,
+            override_enabled: None,
+        }
+    };
+    let _ = app.emit("mic-isolation-changed", &state);
+}
+
+#[cfg(test)]
+mod isolation_reopen_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct MockHost {
+        has_stream: bool,
+        active_mic_name: Option<String>,
+        override_enabled: Option<bool>,
+        isolated_active: bool,
+        events: Vec<String>,
+        recovery_reasons: Vec<String>,
+        emitted_states: Vec<MicIsolationState>,
+        emitted_unavailable: usize,
+    }
+
+    impl MockHost {
+        fn new(mic_name: &str, isolated: bool, override_enabled: Option<bool>) -> Self {
+            Self {
+                has_stream: true,
+                active_mic_name: Some(mic_name.to_string()),
+                override_enabled,
+                isolated_active: isolated,
+                ..Default::default()
             }
         }
     }
-    #[cfg(not(windows))]
-    let _ = (changed, active_mic, session, mic_error_sender);
+
+    impl IsolationReopenHost for MockHost {
+        type Stream = String;
+
+        fn take_mic_stream(&mut self) -> Option<Self::Stream> {
+            self.events.push("take_mic".into());
+            if self.has_stream {
+                self.has_stream = false;
+                self.active_mic_name.clone()
+            } else {
+                None
+            }
+        }
+
+        fn stop_mic_stream(&mut self, stream: Self::Stream) {
+            self.events.push(format!("stop:{stream}"));
+        }
+
+        fn apply_isolation_state(
+            &mut self,
+            override_enabled: Option<bool>,
+            active: bool,
+        ) -> Option<MicIsolationState> {
+            self.events
+                .push(format!("apply:{active}:{override_enabled:?}"));
+            self.override_enabled = override_enabled;
+            self.isolated_active = active;
+            Some(MicIsolationState {
+                active,
+                override_enabled,
+            })
+        }
+
+        fn install_mic_stream(&mut self, stream: Self::Stream, mic_name: &str) -> bool {
+            self.events.push(format!("install:{mic_name}:{stream}"));
+            self.has_stream = true;
+            self.active_mic_name = Some(mic_name.to_string());
+            true
+        }
+
+        fn clear_mic_and_refresh_isolation(
+            &mut self,
+            override_enabled: Option<bool>,
+            pref: MicIsolationPreference,
+        ) -> Option<MicIsolationState> {
+            self.events.push("clear_mic".into());
+            self.has_stream = false;
+            self.active_mic_name = None;
+            self.override_enabled = override_enabled;
+            let active = super::super::mic_processing::resolve_mic_isolation(
+                pref,
+                None,
+                RecordingMode::Online,
+                override_enabled,
+            );
+            self.isolated_active = active;
+            Some(MicIsolationState {
+                active,
+                override_enabled,
+            })
+        }
+
+        fn emit_isolation_changed(&mut self, state: &MicIsolationState) {
+            self.emitted_states.push(state.clone());
+        }
+
+        fn emit_mic_unavailable(&mut self) {
+            self.emitted_unavailable += 1;
+        }
+
+        fn trigger_mic_recovery(&mut self, reason: String) {
+            self.recovery_reasons.push(reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn stops_old_stream_before_flipping_isolation_and_installs_replacement() {
+        let mut host = MockHost::new("Headset (Jabra Evolve 65 SE)", true, None);
+        let result = run_isolation_toggle_with_reopen(
+            &mut host,
+            IsolationReopenRequest {
+                mic_name: "Headset (Jabra Evolve 65 SE)",
+                prev_override: None,
+                prev_active: true,
+                new_override: Some(false),
+                new_active: false,
+                pref: MicIsolationPreference::Auto,
+            },
+            |name, active| async move { Ok(format!("{name}:isolated={active}")) },
+        )
+        .await
+        .expect("reopen should succeed");
+
+        assert!(!result.active);
+        assert_eq!(result.override_enabled, Some(false));
+        assert!(host.has_stream);
+        assert_eq!(
+            host.active_mic_name.as_deref(),
+            Some("Headset (Jabra Evolve 65 SE)")
+        );
+        // Critical privacy ordering: old stream MUST stop before isolation flag flips!
+        let stop_idx = host
+            .events
+            .iter()
+            .position(|e| e.starts_with("stop:"))
+            .unwrap();
+        let apply_idx = host
+            .events
+            .iter()
+            .position(|e| e.starts_with("apply:"))
+            .unwrap();
+        assert!(
+            stop_idx < apply_idx,
+            "old stream must stop before mutating isolation state: {:?}",
+            host.events
+        );
+        assert_eq!(host.emitted_unavailable, 0);
+        assert!(host.recovery_reasons.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_reopen_restores_previous_stream_and_override_and_returns_error() {
+        let mut host = MockHost::new("Headset (Jabra Evolve 65 SE)", true, None);
+        let err = run_isolation_toggle_with_reopen(
+            &mut host,
+            IsolationReopenRequest {
+                mic_name: "Headset (Jabra Evolve 65 SE)",
+                prev_override: None,
+                prev_active: true,
+                new_override: Some(false),
+                new_active: false,
+                pref: MicIsolationPreference::Auto,
+            },
+            |name, active| async move {
+                if !active {
+                    Err("WASAPI AUDCLNT_E_DEVICE_IN_USE".into())
+                } else {
+                    Ok(format!("{name}:restored"))
+                }
+            },
+        )
+        .await
+        .expect_err("failed toggle must surface error to UI");
+
+        assert!(err.contains("restored previous microphone stream"));
+        assert!(host.has_stream, "previous stream must be reinstalled");
+        assert!(host.isolated_active, "previous isolation active restored");
+        assert_eq!(host.override_enabled, None, "previous override restored");
+        assert_eq!(
+            host.active_mic_name.as_deref(),
+            Some("Headset (Jabra Evolve 65 SE)")
+        );
+        assert_eq!(host.emitted_unavailable, 0);
+        assert!(host.recovery_reasons.is_empty());
+        assert!(host.emitted_states.last().unwrap().active);
+        assert_eq!(host.emitted_states.last().unwrap().override_enabled, None);
+    }
+
+    #[tokio::test]
+    async fn double_failure_clears_active_mic_emits_unavailable_triggers_recovery_and_errors() {
+        let mut host = MockHost::new("Headset (Jabra Evolve 65 SE)", true, None);
+        let err = run_isolation_toggle_with_reopen(
+            &mut host,
+            IsolationReopenRequest {
+                mic_name: "Headset (Jabra Evolve 65 SE)",
+                prev_override: None,
+                prev_active: true,
+                new_override: Some(false),
+                new_active: false,
+                pref: MicIsolationPreference::Auto,
+            },
+            |_name, _active| async move { Err("WASAPI device unplugged".into()) },
+        )
+        .await
+        .expect_err("double failure must return Err to frontend");
+
+        assert!(err.contains("could not restore previous stream"));
+        assert!(!host.has_stream);
+        assert_eq!(
+            host.active_mic_name, None,
+            "stale active_mic_name must be cleared to None"
+        );
+        assert_eq!(
+            host.emitted_unavailable, 1,
+            "must emit mic-unavailable event"
+        );
+        assert_eq!(
+            host.recovery_reasons.len(),
+            1,
+            "must enter explicit automatic mic recovery"
+        );
+        assert!(!host.isolated_active);
+        assert_eq!(host.override_enabled, None);
+    }
 }

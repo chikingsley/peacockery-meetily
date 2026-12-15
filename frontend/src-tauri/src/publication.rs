@@ -821,6 +821,7 @@ mod tests {
                 data: vec![0.1; 480],
                 device_type: crate::audio::recording_state::DeviceType::Microphone,
                 generation: 0,
+                mic_policy: None,
             })
             .unwrap();
         journal.close().unwrap();

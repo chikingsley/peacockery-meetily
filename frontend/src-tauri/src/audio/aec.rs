@@ -63,25 +63,36 @@ pub struct PipelineEchoCanceller {
     sample_rate: u32,
     frame_samples: usize,
     causal_delay_samples: usize,
+    apm_latency_samples: usize,
     total_latency_samples: usize,
-    apm: AudioProcessing,
+    apm: Box<AudioProcessing>,
     bypass: bool,
     in_mic_buffer: Vec<f32>,
     in_sys_buffer: Vec<f32>,
     mic_delay_queue: VecDeque<f32>,
+    /// Shadow `SONORA_AEC3_LATENCY_SAMPLES` delay ring tracking `frame_mic` so a capture-error
+    /// fallback (or freshly reset APM prime) emits raw mic audio at the exact same latency as
+    /// Sonora's normal output with zero phase jump.
+    fallback_mic_delay: VecDeque<f32>,
     sys_out_queue: VecDeque<f32>,
     warmup_remaining: usize,
+    /// Remaining cold-start samples immediately after an in-stream APM error reset during which
+    /// `fallback_scratch` bridges Sonora's empty delay buffer without a 430-sample silence hole.
+    apm_prime_remaining: usize,
     total_in: u64,
     total_out: u64,
     frame_mic: Vec<f32>,
     frame_sys: Vec<f32>,
     render_scratch: Vec<f32>,
     capture_scratch: Vec<f32>,
+    fallback_scratch: Vec<f32>,
     frames_processed: u64,
     resets: u64,
     render_errors: u64,
     capture_errors: u64,
     consecutive_errors: u32,
+    #[cfg(test)]
+    inject_capture_errors: u32,
 }
 
 impl PipelineEchoCanceller {
@@ -106,48 +117,56 @@ impl PipelineEchoCanceller {
             sample_rate,
             frame_samples,
             causal_delay_samples,
+            apm_latency_samples,
             total_latency_samples,
             apm,
             bypass: false,
             in_mic_buffer: Vec::with_capacity(frame_samples * 12),
             in_sys_buffer: Vec::with_capacity(frame_samples * 12),
             mic_delay_queue: VecDeque::from(vec![0.0; causal_delay_samples]),
+            fallback_mic_delay: VecDeque::from(vec![0.0; apm_latency_samples]),
             sys_out_queue: VecDeque::with_capacity(total_latency_samples + frame_samples * 12),
             warmup_remaining: total_latency_samples,
+            apm_prime_remaining: 0,
             total_in: 0,
             total_out: 0,
             frame_mic: vec![0.0; frame_samples],
             frame_sys: vec![0.0; frame_samples],
             render_scratch: vec![0.0; frame_samples],
             capture_scratch: vec![0.0; frame_samples],
+            fallback_scratch: vec![0.0; frame_samples],
             frames_processed: 0,
             resets: 0,
             render_errors: 0,
             capture_errors: 0,
             consecutive_errors: 0,
+            #[cfg(test)]
+            inject_capture_errors: 0,
         }
     }
 
-    fn build_apm(sample_rate: u32) -> AudioProcessing {
+    fn build_apm(sample_rate: u32) -> Box<AudioProcessing> {
         let stream_cfg = StreamConfig::new(sample_rate, 1);
-        AudioProcessing::builder()
-            .config(Config {
-                pipeline: Pipeline {
-                    maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
-                    multi_channel_render: false,
-                    multi_channel_capture: false,
-                    ..Pipeline::default()
-                },
-                echo_canceller: Some(EchoCanceller {
-                    // MicProcessor runs a single full-band 80 Hz HPF downstream; avoid double HPF.
-                    enforce_high_pass_filtering: false,
-                    transparent_mode: TransparentModeType::Hmm,
-                }),
-                ..Config::default()
-            })
-            .render_config(stream_cfg)
-            .capture_config(stream_cfg)
-            .build()
+        Box::new(
+            AudioProcessing::builder()
+                .config(Config {
+                    pipeline: Pipeline {
+                        maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
+                        multi_channel_render: false,
+                        multi_channel_capture: false,
+                        ..Pipeline::default()
+                    },
+                    echo_canceller: Some(EchoCanceller {
+                        // MicProcessor runs a single full-band 80 Hz HPF downstream; avoid double HPF.
+                        enforce_high_pass_filtering: false,
+                        transparent_mode: TransparentModeType::Hmm,
+                    }),
+                    ..Config::default()
+                })
+                .render_config(stream_cfg)
+                .capture_config(stream_cfg)
+                .build(),
+        )
     }
 
     /// Whether AEC3 is currently bypassed (e.g. isolated personal headset).
@@ -203,8 +222,12 @@ impl PipelineEchoCanceller {
         self.in_sys_buffer.clear();
         self.mic_delay_queue.clear();
         self.mic_delay_queue.resize(self.causal_delay_samples, 0.0);
+        self.fallback_mic_delay.clear();
+        self.fallback_mic_delay
+            .resize(self.apm_latency_samples, 0.0);
         self.sys_out_queue.clear();
         self.warmup_remaining = self.total_latency_samples;
+        self.apm_prime_remaining = 0;
         self.total_in = 0;
         self.total_out = 0;
         self.consecutive_errors = 0;
@@ -320,7 +343,11 @@ impl PipelineEchoCanceller {
         self.sys_out_queue.clear();
         self.mic_delay_queue.clear();
         self.mic_delay_queue.resize(self.causal_delay_samples, 0.0);
+        self.fallback_mic_delay.clear();
+        self.fallback_mic_delay
+            .resize(self.apm_latency_samples, 0.0);
         self.warmup_remaining = self.total_latency_samples;
+        self.apm_prime_remaining = 0;
         self.total_in = 0;
         self.total_out = 0;
 
@@ -336,6 +363,7 @@ impl PipelineEchoCanceller {
                     self.consecutive_errors
                 );
                 self.apm = Self::build_apm(self.sample_rate);
+                self.apm_prime_remaining = self.apm_latency_samples;
                 self.consecutive_errors = 0;
                 self.resets += 1;
             }
@@ -368,6 +396,13 @@ impl PipelineEchoCanceller {
             for dst in &mut self.frame_mic {
                 *dst = self.mic_delay_queue.pop_front().unwrap_or(0.0);
             }
+            // Shadow-delay `frame_mic` by `SONORA_AEC3_LATENCY_SAMPLES` (430 samples) so any
+            // capture-error fallback or post-reset prime emits exact phase-aligned raw mic audio.
+            self.fallback_mic_delay
+                .extend(self.frame_mic.iter().copied());
+            for dst in &mut self.fallback_scratch {
+                *dst = self.fallback_mic_delay.pop_front().unwrap_or(0.0);
+            }
 
             let mut frame_had_error = false;
             if let Err(e) = self
@@ -384,10 +419,21 @@ impl PipelineEchoCanceller {
                 }
             }
 
-            let capture_ok = match self
+            #[cfg(test)]
+            let capture_res: Result<(), String> = if self.inject_capture_errors > 0 {
+                self.inject_capture_errors -= 1;
+                Err("injected APM capture error".to_string())
+            } else {
+                self.apm
+                    .process_capture_f32(&[&self.frame_mic], &mut [&mut self.capture_scratch])
+                    .map_err(|e| e.to_string())
+            };
+            #[cfg(not(test))]
+            let capture_res = self
                 .apm
-                .process_capture_f32(&[&self.frame_mic], &mut [&mut self.capture_scratch])
-            {
+                .process_capture_f32(&[&self.frame_mic], &mut [&mut self.capture_scratch]);
+
+            let capture_ok = match capture_res {
                 Ok(()) => true,
                 Err(e) => {
                     self.capture_errors += 1;
@@ -405,9 +451,15 @@ impl PipelineEchoCanceller {
             self.frames_processed += 1;
 
             let produced: &[f32] = if capture_ok {
+                if self.apm_prime_remaining > 0 {
+                    let bridge = self.apm_prime_remaining.min(self.capture_scratch.len());
+                    self.capture_scratch[..bridge]
+                        .copy_from_slice(&self.fallback_scratch[..bridge]);
+                    self.apm_prime_remaining -= bridge;
+                }
                 &self.capture_scratch
             } else {
-                &self.frame_mic
+                &self.fallback_scratch
             };
 
             let skip = self.warmup_remaining.min(produced.len());
@@ -1089,5 +1141,107 @@ mod tests {
         }
         assert_eq!(aec.telemetry().resets, 1);
         assert_eq!(aec.consecutive_errors, 0);
+    }
+
+    #[test]
+    fn capture_error_fallback_and_ten_error_reset_preserve_waveform_continuity() {
+        // Feed a smooth 400 Hz sine wave (`sys = 0`) and inject:
+        //   1. A single isolated capture error mid-stream (must emit 430-sample-aligned fallback
+        //      with zero phase jump and zero resets).
+        //   2. 10 consecutive capture errors triggering an automatic APM reset (must stay
+        //      phase-continuous through the 10 error frames AND bridge the 430-sample cold start
+        //      of the freshly rebuilt APM without a silence hole!).
+        let total = 30 * WINDOW_SAMPLES; // 3.0 s
+        let freq = 400.0f32;
+        let mic: Vec<f32> = (0..total)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                (std::f32::consts::TAU * freq * t).sin() * 0.25
+            })
+            .collect();
+        let sys = vec![0.0f32; total];
+
+        let mut aec = PipelineEchoCanceller::new(PIPELINE_SAMPLE_RATE);
+        let mut clean_all = Vec::with_capacity(total);
+        let mut sys_all = Vec::with_capacity(total);
+
+        for (win_idx, (m, s)) in mic
+            .chunks(WINDOW_SAMPLES)
+            .zip(sys.chunks(WINDOW_SAMPLES))
+            .enumerate()
+        {
+            if win_idx == 8 {
+                // Single capture error during window 8.
+                aec.inject_capture_errors = 1;
+            } else if win_idx == 14 {
+                // 10 consecutive capture errors across window 14 -> triggers APM reset!
+                aec.inject_capture_errors = MAX_CONSECUTIVE_APM_ERRORS;
+            }
+            let (cm, cs) = aec.process_window(m, s);
+            clean_all.extend_from_slice(&cm);
+            sys_all.extend_from_slice(&cs);
+        }
+        let (tm, ts) = aec.process_final_window(&[], &[]);
+        clean_all.extend_from_slice(&tm);
+        sys_all.extend_from_slice(&ts);
+
+        assert_eq!(clean_all.len(), total);
+        assert_eq!(sys_all.len(), total);
+        let tel = aec.telemetry();
+        assert_eq!(
+            tel.capture_errors,
+            1 + u64::from(MAX_CONSECUTIVE_APM_ERRORS)
+        );
+        assert_eq!(tel.resets, 1);
+
+        // Verify zero phase jump and zero silence hole across BOTH the single-error window
+        // (~0.70..0.95 s) and the 10-error reset window (~1.30..1.70 s)!
+        for (label, range) in [
+            ("single_error", (7 * WINDOW_SAMPLES)..(10 * WINDOW_SAMPLES)),
+            (
+                "ten_error_reset",
+                (13 * WINDOW_SAMPLES)..(18 * WINDOW_SAMPLES),
+            ),
+        ] {
+            let out_slice = &clean_all[range.clone()];
+            let ref_slice = &mic[range.clone()];
+            // Exact 0-lag normalized correlation against original sine (no 430-sample jump!).
+            let mut dot = 0.0f64;
+            let mut ea = 0.0f64;
+            let mut eb = 0.0f64;
+            for (&a, &b) in out_slice.iter().zip(ref_slice.iter()) {
+                dot += f64::from(a) * f64::from(b);
+                ea += f64::from(a) * f64::from(a);
+                eb += f64::from(b) * f64::from(b);
+            }
+            let zero_lag_corr = dot / (ea * eb).sqrt().max(1e-12);
+            // Check no 10 ms sub-block drops to silence (would catch a 430-sample reset hole!).
+            let min_frame_rms = out_slice
+                .chunks(AEC_FRAME_SAMPLES)
+                .map(rms)
+                .fold(f32::INFINITY, f32::min);
+            // Check max sample-to-sample step is smooth (for 400 Hz @ 48 kHz amp 0.25, max ideal
+            // step is 2*pi*400/48000*0.25 = 0.0131; an unaligned 430-sample jump causes > 0.25!).
+            let max_step = out_slice
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "[AEC fallback continuity {}] zero_lag_corr={:.4} min_frame_rms={:.4} max_step={:.4}",
+                label, zero_lag_corr, min_frame_rms, max_step
+            );
+            assert!(
+                zero_lag_corr > 0.98,
+                "{label}: phase jump detected (zero_lag_corr={zero_lag_corr:.4}, expected > 0.98)"
+            );
+            assert!(
+                min_frame_rms > 0.12,
+                "{label}: silence hole detected (min_frame_rms={min_frame_rms:.4})"
+            );
+            assert!(
+                max_step < 0.06,
+                "{label}: waveform discontinuity detected (max_step={max_step:.4})"
+            );
+        }
     }
 }

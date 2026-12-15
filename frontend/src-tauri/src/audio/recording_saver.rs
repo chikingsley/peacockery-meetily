@@ -142,6 +142,7 @@ mod tests {
             data: vec![0.1; (value * f64::from(PIPELINE_SAMPLE_RATE)) as usize],
             device_type: DeviceType::Microphone,
             generation: 0,
+            mic_policy: None,
         }
     }
 

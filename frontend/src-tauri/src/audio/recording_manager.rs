@@ -330,6 +330,16 @@ impl RecordingManager {
         self.mic_isolation_override
     }
 
+    /// Computes what voice isolation state would be active without mutating shared capture state.
+    pub fn resolve_mic_isolation_for(
+        &self,
+        preference: MicIsolationPreference,
+        mic_name: Option<&str>,
+        override_enabled: Option<bool>,
+    ) -> bool {
+        resolve_mic_isolation(preference, mic_name, self.recording_mode, override_enabled)
+    }
+
     pub fn set_mic_isolation_override(
         &mut self,
         override_enabled: Option<bool>,
@@ -343,6 +353,22 @@ impl RecordingManager {
             self.recording_mode,
             self.mic_isolation_override,
         );
+        self.state.set_mic_isolation(active);
+        if active != prev {
+            self.state.request_aec_dsp_reset();
+        }
+        active
+    }
+
+    /// Directly restores a previously active isolation state and override flag (used when a
+    /// live Windows WASAPI stream category reopen fails and rolls back to the previous stream).
+    pub fn restore_mic_isolation_state(
+        &mut self,
+        override_enabled: Option<bool>,
+        active: bool,
+    ) -> bool {
+        let prev = self.state.is_mic_isolation_active();
+        self.mic_isolation_override = override_enabled;
         self.state.set_mic_isolation(active);
         if active != prev {
             self.state.request_aec_dsp_reset();

@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use super::audio_processing::audio_to_mono;
 use super::devices::AudioDevice;
+use super::mic_processing::is_headset_mic;
 use super::pipeline::PIPELINE_SAMPLE_RATE;
-use super::recording_state::{AudioChunk, AudioError, DeviceType, RecordingState};
+use super::recording_state::{AudioChunk, AudioError, DeviceType, MicChunkPolicy, RecordingState};
 
 /// Fixed input block for the persistent capture resampler.
 const RESAMPLER_CHUNK_SIZE: usize = 512;
@@ -85,6 +86,9 @@ pub struct AudioCapture {
     chunk_counter: Arc<AtomicU64>,
     device_type: DeviceType,
     generation: u64,
+    /// Immutable headset classification for this microphone stream (captured at stream open so
+    /// a later swap to a webcam never retroactively re-classifies queued headset chunks).
+    is_headset: bool,
     needs_resampling: bool,
     /// Persistent resampler (one per stream) so energy is preserved across chunks.
     resampler: Arc<Mutex<Option<SincFixedIn<f32>>>>,
@@ -103,6 +107,7 @@ impl AudioCapture {
     ) -> Self {
         let needs_resampling = sample_rate != PIPELINE_SAMPLE_RATE;
         let generation = state.next_stream_generation(&device_type);
+        let is_headset = device_type == DeviceType::Microphone && is_headset_mic(&device.name);
         info!(
             "[{:?} gen={}] '{}' captures at {} Hz, {} ch{}",
             device_type,
@@ -134,6 +139,7 @@ impl AudioCapture {
             chunk_counter: Arc::new(AtomicU64::new(0)),
             device_type,
             generation,
+            is_headset,
             needs_resampling,
             resampler: Arc::new(Mutex::new(resampler)),
             resampler_input_buffer: Arc::new(Mutex::new(Vec::with_capacity(
@@ -283,10 +289,15 @@ impl AudioCapture {
         };
 
         let chunk_id = self.chunk_counter.fetch_add(1, Ordering::SeqCst);
+        let mic_policy = (self.device_type == DeviceType::Microphone).then(|| MicChunkPolicy {
+            isolated: self.state.is_mic_isolation_active(),
+            is_headset: self.is_headset,
+        });
         let audio_chunk = AudioChunk {
             data: mono,
             device_type: self.device_type.clone(),
             generation: self.generation,
+            mic_policy,
         };
 
         if let Err(e) = self.state.send_audio_chunk(audio_chunk) {

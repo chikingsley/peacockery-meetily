@@ -35,45 +35,136 @@ struct Tap {
     resampler: Option<FftFixedInOut<f32>>,
     input: Vec<f32>,
     output: Vec<f32>,
+    /// Initial resampler filter-delay samples (16 kHz) to discard so output sample 0 aligns
+    /// with input sample 0 at 0-sample lag.
+    pending_trim: usize,
+    /// Total real 48 kHz input samples pushed so far.
+    total_in_samples: u64,
+    /// Exact 16 kHz output sample cursor emitted so far (used for exact frame end timestamps).
+    emitted_samples: u64,
     sender: mpsc::Sender<LiveFrame>,
     dropped: u64,
-    last_end: f64,
     /// Shared with the live manager: a dropped frame leaves a gap in the live transcript.
     incomplete: Arc<AtomicBool>,
 }
 
+#[allow(clippy::manual_is_multiple_of)]
+fn samples_to_seconds(samples: u64) -> f64 {
+    const SAMPLES_PER_DECISECOND: u64 = peacockery_voice::SAMPLE_RATE as u64 / 10;
+    if samples % SAMPLES_PER_DECISECOND == 0 {
+        (samples / SAMPLES_PER_DECISECOND) as f64 / 10.0
+    } else {
+        samples as f64 / f64::from(peacockery_voice::SAMPLE_RATE)
+    }
+}
+
 impl Tap {
-    fn push(&mut self, samples: &[f32], end: f64) {
-        self.last_end = end;
-        self.input.extend_from_slice(samples);
+    fn push_resampled_output(&mut self, samples: &[f32]) {
+        let skip = self.pending_trim.min(samples.len());
+        self.pending_trim -= skip;
+        if skip < samples.len() {
+            self.output.extend_from_slice(&samples[skip..]);
+        }
+    }
+
+    fn process_input_blocks(&mut self) -> bool {
         match self.resampler.as_mut() {
             Some(resampler) => {
+                let mut produced_any = false;
                 while self.input.len() >= resampler.input_frames_next() {
-                    let block: Vec<f32> =
-                        self.input.drain(..resampler.input_frames_next()).collect();
+                    let needed = resampler.input_frames_next();
+                    let block: Vec<f32> = self.input.drain(..needed).collect();
                     match resampler.process(&[block], None) {
-                        Ok(mut out) => self.output.append(&mut out[0]),
+                        Ok(out) => {
+                            let skip = self.pending_trim.min(out[0].len());
+                            self.pending_trim -= skip;
+                            if skip < out[0].len() {
+                                self.output.extend_from_slice(&out[0][skip..]);
+                            }
+                            produced_any = true;
+                        }
                         Err(e) => {
                             warn!("Live resampler ({:?}) failed: {}", self.channel, e);
-                            break;
+                            return false;
                         }
                     }
                 }
+                produced_any
             }
             None => {
                 // Decimate by 3 with a 3-tap average when rubato could not be built.
                 let usable = self.input.len() / 3 * 3;
-                self.output.extend(
-                    self.input
-                        .drain(..usable)
-                        .collect::<Vec<_>>()
-                        .chunks(3)
-                        .map(|c| c.iter().sum::<f32>() / 3.0),
-                );
+                if usable == 0 {
+                    return false;
+                }
+                let decimated: Vec<f32> = self
+                    .input
+                    .drain(..usable)
+                    .collect::<Vec<_>>()
+                    .chunks(3)
+                    .map(|c| c.iter().sum::<f32>() / 3.0)
+                    .collect();
+                self.push_resampled_output(&decimated);
+                true
             }
         }
+    }
+
+    fn drain_full_frames(&mut self) {
         while self.output.len() >= FRAME_SAMPLES {
             let frame: Vec<i16> = self.output.drain(..FRAME_SAMPLES).map(to_i16).collect();
+            self.emitted_samples += FRAME_SAMPLES as u64;
+            let end = samples_to_seconds(self.emitted_samples);
+            self.send(LiveFrame {
+                samples: frame,
+                end,
+            });
+        }
+    }
+
+    fn push(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        self.total_in_samples += samples.len() as u64;
+        self.input.extend_from_slice(samples);
+        self.process_input_blocks();
+        self.drain_full_frames();
+    }
+
+    fn flush_and_close(&mut self) {
+        if self.total_in_samples == 0 {
+            return;
+        }
+        let expected_out = (self.total_in_samples * u64::from(peacockery_voice::SAMPLE_RATE))
+            .div_ceil(u64::from(PIPELINE_SAMPLE_RATE));
+
+        if let Some(resampler) = self.resampler.as_ref() {
+            let block_len = resampler.input_frames_next();
+            while self.emitted_samples + (self.output.len() as u64) < expected_out {
+                let rem = self.input.len() % block_len;
+                let pad = if rem == 0 { block_len } else { block_len - rem };
+                self.input.resize(self.input.len() + pad, 0.0);
+                if !self.process_input_blocks() {
+                    break;
+                }
+            }
+        } else if !self.input.is_empty() {
+            let avg = self.input.iter().sum::<f32>() / self.input.len() as f32;
+            self.input.clear();
+            self.push_resampled_output(&[avg]);
+        }
+
+        let allowed_remaining = expected_out.saturating_sub(self.emitted_samples) as usize;
+        if self.output.len() > allowed_remaining {
+            self.output.truncate(allowed_remaining);
+        }
+
+        self.drain_full_frames();
+        if !self.output.is_empty() {
+            let frame: Vec<i16> = self.output.drain(..).map(to_i16).collect();
+            self.emitted_samples += frame.len() as u64;
+            let end = samples_to_seconds(self.emitted_samples);
             self.send(LiveFrame {
                 samples: frame,
                 end,
@@ -130,14 +221,17 @@ impl LiveTaps {
                 )
                 .map_err(|e| warn!("Live resampler unavailable, using plain decimation: {}", e))
                 .ok();
+                let pending_trim = resampler.as_ref().map_or(0, Resampler::output_delay);
                 Tap {
                     channel,
                     resampler,
                     input: Vec::with_capacity(RESAMPLER_INPUT * 2),
                     output: Vec::with_capacity(FRAME_SAMPLES * 2),
+                    pending_trim,
+                    total_in_samples: 0,
+                    emitted_samples: 0,
                     sender,
                     dropped: 0,
-                    last_end: 0.0,
                     incomplete: incomplete.clone(),
                 }
             })
@@ -145,30 +239,25 @@ impl LiveTaps {
         Self { taps }
     }
 
-    /// One aligned 48 kHz window; `end` is its recording-clock end time.
-    pub fn push(&mut self, mic: &[f32], sys: &[f32], mixed: &[f32], end: f64) {
+    /// One aligned 48 kHz window; `_end` is ignored in favor of the tap's exact emitted output
+    /// sample cursor so every 100 ms live frame carries its true timeline end timestamp even
+    /// across irregular post-DSP window sizes.
+    pub fn push(&mut self, mic: &[f32], sys: &[f32], mixed: &[f32], _end: f64) {
         for tap in &mut self.taps {
             let samples = match tap.channel {
                 Channel::Mic => mic,
                 Channel::System => sys,
                 Channel::Mixed => mixed,
             };
-            tap.push(samples, end);
+            tap.push(samples);
         }
     }
 
-    /// End of audio: flush what the resamplers hold and close every session's input.
+    /// End of audio: flush what the resamplers hold (including filter delay) and close every
+    /// session's input.
     pub fn close(mut self) {
         for tap in &mut self.taps {
-            if let Some(resampler) = tap.resampler.as_ref() {
-                let pad = resampler
-                    .input_frames_next()
-                    .saturating_sub(tap.input.len() % resampler.input_frames_next());
-                if !tap.input.is_empty() {
-                    let end = tap.last_end;
-                    tap.push(&vec![0.0; pad], end);
-                }
-            }
+            tap.flush_and_close();
             if tap.dropped > 0 {
                 info!(
                     "Live {:?} tap closed; {} frames dropped in total",
@@ -256,6 +345,72 @@ mod tests {
         assert!(
             incomplete.load(Ordering::SeqCst),
             "a dropped frame marks the live transcript incomplete"
+        );
+    }
+
+    #[test]
+    fn irregular_chunks_emit_exact_100ms_timestamps_and_close_flushes_tail_impulse() {
+        // 1. Irregular post-DSP chunk boundaries (`5280 + 4800 + 4800 + 4320` = 400 ms, which
+        //    previously stamped `[0.11, 0.21, 0.31, 0.40]`) MUST emit exact `[0.1, 0.2, 0.3, 0.4]`,
+        //    AND an impulse placed 400 samples before `close()` MUST survive in the flushed 16 kHz
+        //    output instead of being trapped inside rubato's overlap-add delay buffer!
+        let total = 4 * RESAMPLER_INPUT; // 19,200 samples = 400 ms at 48 kHz
+        let impulse_48k = total - 400; // 400 samples before stop (18,800 -> ~6,267 at 16 kHz)
+        let mut signal = vec![0.0f32; total];
+        signal[impulse_48k] = 0.9;
+
+        let (tx, mut rx) = mpsc::channel(TAP_CHANNEL_FRAMES);
+        let mut taps = LiveTaps::new(vec![(Channel::Mic, tx)], Arc::default());
+        let slices = [
+            (&signal[0..5280], 0.11),
+            (&signal[5280..10_080], 0.21),
+            (&signal[10_080..14_880], 0.31),
+            (&signal[14_880..19_200], 0.40),
+        ];
+        for (chunk, end) in slices {
+            taps.push(chunk, chunk, chunk, end);
+        }
+        taps.close();
+
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            frames.push(frame);
+        }
+        let ends: Vec<f64> = frames.iter().map(|f| f.end).collect();
+        eprintln!("[LiveTaps timestamps] ends={:?}", ends);
+        assert_eq!(ends, vec![0.1, 0.2, 0.3, 0.4]);
+        assert!(frames.iter().all(|f| f.samples.len() == FRAME_SAMPLES));
+
+        let all_samples: Vec<i16> = frames
+            .iter()
+            .flat_map(|f| f.samples.iter().copied())
+            .collect();
+        assert_eq!(all_samples.len(), 4 * FRAME_SAMPLES);
+
+        let (peak_idx, peak_val) = all_samples
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, s)| s.unsigned_abs())
+            .map(|(i, &v)| (i, v))
+            .unwrap();
+        let expected_16k = impulse_48k / 3;
+        eprintln!(
+            "[LiveTaps tail impulse] expected_16k={} peak_idx={} err={} samples peak={}",
+            expected_16k,
+            peak_idx,
+            peak_idx.abs_diff(expected_16k),
+            peak_val
+        );
+        assert!(
+            peak_val.unsigned_abs() > 5000,
+            "impulse 400 samples before close() was lost (peak={peak_val})"
+        );
+        assert!(
+            peak_idx.abs_diff(expected_16k) <= 4,
+            "flushed impulse landed at {} instead of ~{} (err={} samples)",
+            peak_idx,
+            expected_16k,
+            peak_idx.abs_diff(expected_16k)
         );
     }
 }
