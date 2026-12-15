@@ -1,5 +1,6 @@
 import { processCallChanges } from "./lib/call-changes.mjs";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 // GMK operator command. Deliver only the selected CICA calendar to Simon's CICA PC.
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -7,6 +8,10 @@ import { join } from "node:path";
 
 import {
   assignedCalls,
+  buildDefaultEventBrief,
+  isSkippableMeeting,
+  loadMirrorCompanyIndex,
+  matchMirrorCompany,
   recordingCommand,
   stageReviewedTranscripts,
   syncVoiceprintGallery,
@@ -84,6 +89,7 @@ const events = source.events
     invitees: (e.raw.Attendees ?? [])
       .filter((a) => a.Type !== "Resource")
       .map(person),
+    _notes: e.notes ?? "",
   }));
 const cacheDir = join(homedir(), ".cache/cica-portal");
 const cacheFile = join(cacheDir, "meetily-calls-chi.json");
@@ -119,6 +125,48 @@ if (!process.argv[2] || !cached || Date.now() - cached.observed > 300000) {
   }
 }
 const defaultBriefs = {};
+const seededEventHashes = {};
+if (!process.argv[2]) {
+  const mirrorIndex = loadMirrorCompanyIndex();
+  const nowMs = Date.now();
+  for (const ev of events) {
+    const endMs = Date.parse(ev.end);
+    if (Number.isFinite(endMs) && endMs < nowMs) continue;
+    if (
+      isSkippableMeeting({
+        title: ev.title,
+        invitees: ev.invitees,
+        organizer: ev.organizer,
+        ownerEmail: calendar.owner,
+      })
+    ) {
+      continue;
+    }
+    const companyState = matchMirrorCompany(mirrorIndex, {
+      title: ev.title,
+      invitees: ev.invitees,
+      organizer: ev.organizer,
+    });
+    const brief = buildDefaultEventBrief({
+      title: ev.title,
+      notes: ev._notes,
+      location: ev.location,
+      online: ev.online,
+      organizer: ev.organizer,
+      invitees: ev.invitees,
+      companyState,
+      ownerEmail: calendar.owner,
+    });
+    if (brief) {
+      const itemKey = "event:" + ev.id;
+      defaultBriefs[itemKey] = brief;
+      seededEventHashes[itemKey] = createHash("sha256")
+        .update(brief, "utf8")
+        .digest("hex");
+    }
+  }
+}
+const cleanEvents = events.map(({ _notes, ...rest }) => rest);
 const cleanCalls = (calls ?? []).map(({ _defaultBrief, ...rest }) => {
   if (!rest.completed && _defaultBrief) {
     defaultBriefs[`task:${rest.id}`] = _defaultBrief;
@@ -130,7 +178,7 @@ const packet = {
   snapshot: {
     account: calendar.owner,
     observed: source.observed,
-    events,
+    events: cleanEvents,
     calls: cleanCalls,
     calls_stale: callsStale,
   },
@@ -270,6 +318,42 @@ if (result.status !== 0) {
     "CICA agenda delivery failed: " +
       (result.error?.code ?? result.signal ?? result.status)
   );
+}
+if (Object.keys(seededEventHashes).length > 0) {
+  const seededFile = join(cacheDir, "meetily-seeded-events.json");
+  const prevSeeded = await readFile(seededFile, "utf8")
+    .then(JSON.parse)
+    .catch(() => ({}));
+  const nowIso = new Date().toISOString();
+  const cutoffMs = Date.now() - 30 * 86_400_000;
+  const nextSeeded = {};
+  for (const [k, entry] of Object.entries(prevSeeded ?? {})) {
+    const updatedMs = Date.parse(entry?.updated_at ?? "");
+    if (!Number.isFinite(updatedMs) || updatedMs >= cutoffMs) {
+      const hashes = Array.isArray(entry?.hashes)
+        ? entry.hashes.filter((h) => typeof h === "string" && h)
+        : typeof entry?.sha256 === "string" && entry.sha256
+          ? [entry.sha256]
+          : [];
+      if (hashes.length) {
+        nextSeeded[k] = {
+          hashes: hashes.slice(-10),
+          updated_at: entry?.updated_at ?? nowIso,
+        };
+      }
+    }
+  }
+  for (const [k, hash] of Object.entries(seededEventHashes)) {
+    const existingHashes = nextSeeded[k]?.hashes ?? [];
+    const merged = [...new Set([...existingHashes, hash])].slice(-10);
+    nextSeeded[k] = { hashes: merged, updated_at: nowIso };
+  }
+  await mkdir(cacheDir, { recursive: true });
+  const seededTmp = seededFile + "." + process.pid;
+  await writeFile(seededTmp, JSON.stringify(nextSeeded, null, 2) + "\n", {
+    mode: 0o600,
+  });
+  await rename(seededTmp, seededFile);
 }
 await stageReviewedTranscripts("cica");
 try {

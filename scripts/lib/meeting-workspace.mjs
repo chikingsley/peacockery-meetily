@@ -4,6 +4,409 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+const INTERNAL_DOMAINS = new Set(["cicahuntek.us", "cicahuntek.com.tw"]);
+const GENERIC_EMAIL_DOMAINS = new Set([
+  "cicahuntek.us",
+  "cicahuntek.com.tw",
+  "gmail.com",
+  "googlemail.com",
+  "outlook.com",
+  "hotmail.com",
+  "yahoo.com",
+  "icloud.com",
+  "me.com",
+  "live.com",
+  "msn.com",
+  "proton.me",
+  "protonmail.com",
+  "rainfocusconsulting.com",
+]);
+const SKIPPABLE_EXACT_TITLE_RE =
+  /^\s*(?:lunch|busy|hold|focus(?:\s+time)?|ooo|out\s+of\s+office|blocked|pto|vacation)\s*$/i;
+const SKIPPABLE_SOCIAL_TITLE_RE =
+  /\b(?:holiday\s+lunch|sparkle\s*&\s*shine|birthday|happy\s+hour)\b/i;
+const LUNCH_LEARN_RE = /lunch\s*(?:&|and)\s*learn/i;
+
+function sanitizeNoEmDash(text) {
+  return String(text ?? "").replaceAll("\u2014", "-");
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function isSkippableMeeting({
+  title = "",
+  invitees = [],
+  organizer = null,
+  ownerEmail = "chi.ejimofor.00018@cicahuntek.us",
+} = {}) {
+  const owner = String(ownerEmail ?? "").trim().toLowerCase();
+  const otherEmails = new Set();
+  for (const person of [...(invitees ?? []), ...(organizer ? [organizer] : [])]) {
+    const email = String(person?.email ?? "").trim().toLowerCase();
+    if (email && email !== owner) {
+      otherEmails.add(email);
+    }
+  }
+  if (otherEmails.size === 0) return true;
+  const cleanTitle = String(title ?? "").trim();
+  if (LUNCH_LEARN_RE.test(cleanTitle)) return false;
+  if (SKIPPABLE_EXACT_TITLE_RE.test(cleanTitle)) return true;
+  if (SKIPPABLE_SOCIAL_TITLE_RE.test(cleanTitle)) return true;
+  return false;
+}
+
+export function cleanEventNotes(notes = "") {
+  let text = sanitizeNoEmDash(notes)
+    .replaceAll("\r\n", "\n")
+    .replaceAll("\r", "")
+    .replaceAll("\u00a0", " ");
+  if (!text.trim()) return "";
+
+  if (
+    /You have been invited by .+ to attend an event named/is.test(text) &&
+    /\nWhen\n/i.test(text) &&
+    /\nSent by\nGoogle Calendar/i.test(text)
+  ) {
+    const descMatch = /\nDescription\n([\s\S]*?)(?:\n(?:When|Location|Guests|Reply for)\n)/i.exec(
+      text
+    );
+    text = descMatch ? descMatch[1] : "";
+    if (!text.trim()) return "";
+  }
+
+  const cutoffPatterns = [
+    /^\s*_{10,}\s*$/m,
+    /^\s*-{10,}\s*$/m,
+    /^\s*Microsoft Teams(?:\s+meeting|\s+Need help\?)\b/im,
+    /^\s*Join Zoom Meeting\b/im,
+    /^\s*Join Webex Meeting\b/im,
+    /^\s*-::~:~::~:~:/m,
+    /^\s*From:\s+.+\n\s*Sent:\s+/im,
+    /^\s*本電子郵件及其所有附件/m,
+    /^\s*This email\/attachment contains\b/im,
+  ];
+  let cutoff = text.length;
+  for (const re of cutoffPatterns) {
+    const match = re.exec(text);
+    if (match && match.index < cutoff) {
+      cutoff = match.index;
+    }
+  }
+  text = text.slice(0, cutoff);
+
+  text = text.replace(
+    /\n(?:Best(?:\s+regards)?|Warm\s+regards|Regards|Thanks|Thank you|Sincerely),?\s*\n[\s\S]*$/i,
+    ""
+  );
+  text = text.replace(/\n--\s*\n[\s\S]*$/m, "");
+
+  const lines = text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line, index, arr) => {
+      if (!line) return true;
+      if (
+        index === 0 &&
+        /^(?:All|Hi(?:\s+[^,\n]{1,40})?|Hello(?:\s+[^,\n]{1,40})?),?$/i.test(line)
+      ) {
+        return false;
+      }
+      if (
+        index >= arr.length - 2 &&
+        /^Let me know if this time doesn'?t work(?:\s+for\s+anyone)?\.?$/i.test(line)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+  const collapsed = lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (collapsed.length <= 450) return collapsed;
+  const slice = collapsed.slice(0, 447);
+  const lastBreak = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf(" "));
+  return (lastBreak > 280 ? slice.slice(0, lastBreak) : slice).trimEnd() + "...";
+}
+
+export function loadMirrorCompanyIndex(
+  dbPath = join(homedir(), ".local/state/cica-delta/mirror.sqlite")
+) {
+  if (!dbPath || !existsSync(dbPath)) return null;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db
+      .prepare(
+        "SELECT slug, canonical_name, aliases_json, domains_json, state_json FROM companies"
+      )
+      .all();
+    const byDomain = new Map();
+    const entries = [];
+    for (const row of rows) {
+      let aliases = [];
+      let domains = [];
+      try {
+        aliases = JSON.parse(row.aliases_json || "[]");
+      } catch {
+        aliases = [];
+      }
+      try {
+        domains = JSON.parse(row.domains_json || "[]");
+      } catch {
+        domains = [];
+      }
+      const entry = {
+        slug: row.slug,
+        canonicalName: row.canonical_name,
+        aliases: Array.isArray(aliases) ? aliases : [],
+        domains: Array.isArray(domains)
+          ? domains.map((d) => String(d).trim().toLowerCase()).filter(Boolean)
+          : [],
+        stateJson: row.state_json,
+        parsedState: null,
+      };
+      entries.push(entry);
+      for (const domain of entry.domains) {
+        if (!byDomain.has(domain)) {
+          byDomain.set(domain, entry);
+        }
+      }
+    }
+    return { byDomain, entries };
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close error
+    }
+  }
+}
+
+function hydrateCompanyEntry(entry) {
+  if (!entry) return null;
+  if (!entry.parsedState) {
+    try {
+      entry.parsedState = JSON.parse(entry.stateJson);
+    } catch {
+      return null;
+    }
+  }
+  return entry.parsedState;
+}
+
+export function matchMirrorCompany(
+  index,
+  { title = "", invitees = [], organizer = null } = {}
+) {
+  if (!index) return null;
+  const people = [...(invitees ?? []), ...(organizer ? [organizer] : [])];
+  for (const person of people) {
+    const email = String(person?.email ?? "").trim().toLowerCase();
+    const at = email.lastIndexOf("@");
+    if (at === -1) continue;
+    const domain = email.slice(at + 1);
+    if (!domain || GENERIC_EMAIL_DOMAINS.has(domain)) continue;
+    const hit = index.byDomain.get(domain);
+    if (hit) return hydrateCompanyEntry(hit);
+  }
+
+  const cleanTitle = String(title ?? "").trim();
+  if (!cleanTitle) return null;
+  const candidates = [];
+  for (const entry of index.entries) {
+    for (const term of [entry.canonicalName, ...(entry.aliases ?? [])]) {
+      const cleaned = String(term ?? "").trim();
+      if (cleaned.length >= 4) {
+        candidates.push({ term: cleaned, entry });
+      }
+    }
+  }
+  candidates.sort((a, b) => b.term.length - a.term.length);
+  for (const { term, entry } of candidates) {
+    const re = new RegExp(
+      `(?:^|[^A-Za-z0-9])${escapeRegExp(term)}(?:$|[^A-Za-z0-9])`,
+      "i"
+    );
+    if (re.test(cleanTitle)) {
+      return hydrateCompanyEntry(entry);
+    }
+  }
+  return null;
+}
+
+function formatDisplayName(person) {
+  const rawName = String(person?.name ?? "").trim();
+  const email = String(person?.email ?? "").trim();
+  const cleanName = rawName.replace(/\s*\(Cicahuntek\)\s*$/i, "").trim();
+  if (cleanName && email && cleanName.toLowerCase() !== email.toLowerCase()) {
+    return `${cleanName} (${email})`;
+  }
+  return cleanName || email;
+}
+
+function formatShortInternalName(person) {
+  const rawName = String(person?.name ?? "").trim();
+  const cleanName = rawName.replace(/\s*\(Cicahuntek\)\s*$/i, "").trim();
+  if (cleanName && !cleanName.includes("@")) return cleanName;
+  const email = String(person?.email ?? "").trim();
+  if (!email) return "";
+  const local = email.split("@")[0].replace(/\.\d+$/, "");
+  return local
+    .split(/[._-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+export function buildDefaultEventBrief({
+  title = "",
+  notes = "",
+  location = "",
+  online = false,
+  organizer = null,
+  invitees = [],
+  companyState = null,
+  ownerEmail = "chi.ejimofor.00018@cicahuntek.us",
+} = {}) {
+  const owner = String(ownerEmail ?? "").trim().toLowerCase();
+  const seenEmails = new Set();
+  const external = [];
+  const internal = [];
+
+  for (const person of [...(invitees ?? []), ...(organizer ? [organizer] : [])]) {
+    const email = String(person?.email ?? "").trim().toLowerCase();
+    const name = String(person?.name ?? "").trim();
+    if (!email && !name) continue;
+    if (email === owner) continue;
+    const dedupeKey = email || name.toLowerCase();
+    if (seenEmails.has(dedupeKey)) continue;
+    seenEmails.add(dedupeKey);
+    const domain = email.includes("@") ? email.slice(email.lastIndexOf("@") + 1) : "";
+    if (INTERNAL_DOMAINS.has(domain)) {
+      internal.push(person);
+    } else {
+      external.push(person);
+    }
+  }
+
+  const sections = [];
+  const bom = companyState?.bom_rows?.[0] ?? null;
+  const crm = companyState?.crm_companies?.[0] ?? null;
+  const nda = companyState?.nda_rows?.[0] ?? null;
+  const activeCard =
+    companyState?.trello_cards?.find((c) => !c.is_completed_list) ??
+    companyState?.trello_cards?.[0] ??
+    null;
+
+  if (companyState) {
+    const roleLabel = bom?.role || crm?.supplier_role || "";
+    const roleSuffix = roleLabel ? ` (${roleLabel})` : "";
+    const statusBits = [];
+    if (bom?.status) statusBits.push(`Status: ${bom.status}`);
+    if (bom?.pricing_status) statusBits.push(`Pricing: ${bom.pricing_status}`);
+    const ndaStatus = bom?.nda_status || nda?.nda_status;
+    if (ndaStatus) statusBits.push(`NDA: ${ndaStatus}`);
+    const firstLine = `${companyState.canonical_name}${roleSuffix}.`;
+    const body = statusBits.length
+      ? `${firstLine} ${statusBits.join(" | ")}.`
+      : firstLine;
+    sections.push(`What they do:\n${body}`);
+  }
+
+  const whoLines = [];
+  for (const person of external.slice(0, 6)) {
+    const label = formatDisplayName(person);
+    if (label) whoLines.push(`- ${label}`);
+  }
+  const internalNames = internal.map(formatShortInternalName).filter(Boolean);
+  if (internalNames.length) {
+    whoLines.push(`- Internal: ${internalNames.slice(0, 8).join(", ")}`);
+  }
+  if (whoLines.length) {
+    sections.push(`Who is on the call:\n${whoLines.join("\n")}`);
+  }
+
+  const contextLines = [];
+  const cleanLocation = String(location ?? "").trim();
+  if (
+    cleanLocation &&
+    !/^(?:Microsoft Teams Meeting|Teams Meeting|Online)$/i.test(cleanLocation) &&
+    !/^https?:\/\//i.test(cleanLocation)
+  ) {
+    contextLines.push(`Location: ${cleanLocation}${online ? " (online link also included)" : ""}`);
+  }
+  const cleanedNotes = cleanEventNotes(notes);
+  if (cleanedNotes) {
+    contextLines.push(cleanedNotes);
+  }
+  if (bom?.note) {
+    const bomNoteLines = String(bom.note)
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/^https?:\/\/\S+$/i.test(l))
+      .slice(0, 2);
+    if (bomNoteLines.length) {
+      contextLines.push(...bomNoteLines);
+    }
+  }
+  if (activeCard?.open_items?.length) {
+    for (const item of activeCard.open_items.slice(0, 4)) {
+      const itemText = String(item?.name ?? "").trim();
+      if (itemText) contextLines.push(`- Open: ${itemText}`);
+    }
+  }
+  if (contextLines.length) {
+    sections.push(`Context:\n${contextLines.join("\n")}`);
+  }
+
+  if (external.length > 0 || companyState) {
+    sections.push(
+      [
+        "Basics to cover:",
+        "- Confirm exact product lines/capabilities and manufacturing or supply origin",
+        "- Clarify US/Arizona ordering route (direct vs distributor/rep), lead times, and MOQs",
+        "- Confirm whether a mutual NDA is needed before sharing BOM/drawings and agree next steps",
+      ].join("\n")
+    );
+  } else if (internal.length > 0 || String(title ?? "").trim()) {
+    sections.push(
+      [
+        "Basics to cover:",
+        "- Review open action items, blockers, owners, and target dates",
+      ].join("\n")
+    );
+  }
+
+  const emails = (companyState?.emails ?? [])
+    .filter((em) => !em?.is_automated)
+    .slice()
+    .sort((a, b) => String(b?.date_iso ?? "").localeCompare(String(a?.date_iso ?? "")))
+    .slice(0, 2);
+  if (emails.length) {
+    const touchLines = emails.map((em) => {
+      const dateStr = String(em.date_iso ?? "").slice(0, 10) || "Unknown date";
+      const dir =
+        em.direction === "outbound"
+          ? "out"
+          : em.direction === "inbound"
+            ? "in"
+            : em.direction || "mail";
+      const subject = String(em.subject ?? "").trim() || "(no subject)";
+      return `- ${dateStr} (${dir}): ${subject}`;
+    });
+    sections.push(`Prior touch:\n${touchLines.join("\n")}`);
+  }
+
+  const body = sanitizeNoEmDash(sections.join("\n\n").trim());
+  if (!body) return "";
+  const cardUrl = String(activeCard?.url ?? "").trim();
+  return cardUrl ? `${body}\n\n${cardUrl}` : body;
+}
 
 function cleanCardMarkdown(text) {
   return String(text ?? "")
