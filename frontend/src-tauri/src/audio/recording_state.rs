@@ -85,6 +85,8 @@ pub struct RecordingState {
     total_pause_duration: Mutex<Duration>,
     /// Live lock-free toggle for close-mic voice isolation on the active microphone processor.
     mic_isolation: Arc<AtomicBool>,
+    /// Signals `AudioPipeline` to resync alignment and reset WebRTC AEC3 after a device swap.
+    aec_reset: Arc<AtomicBool>,
 }
 
 impl RecordingState {
@@ -102,6 +104,14 @@ impl RecordingState {
 
     pub fn set_mic_isolation(&self, isolated: bool) {
         self.mic_isolation.store(isolated, Ordering::Relaxed);
+    }
+
+    pub fn aec_reset_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.aec_reset)
+    }
+
+    pub fn request_aec_reset(&self) {
+        self.aec_reset.store(true, Ordering::Release);
     }
 
     pub fn start_recording(&self) -> Result<()> {
@@ -150,6 +160,7 @@ impl RecordingState {
             );
         }
         self.capture_epoch.fetch_add(1, Ordering::SeqCst);
+        self.request_aec_reset();
         *lock(&self.last_system_packet) = Some(Instant::now());
         self.is_paused.store(false, Ordering::SeqCst);
         Ok(())
@@ -291,6 +302,7 @@ impl RecordingState {
         *lock(&self.total_pause_duration) = Duration::ZERO;
         self.error_count.store(0, Ordering::SeqCst);
         self.recoverable_error_count.store(0, Ordering::SeqCst);
+        self.aec_reset.store(false, Ordering::Relaxed);
     }
 }
 

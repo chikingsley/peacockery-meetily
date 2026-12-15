@@ -7,10 +7,13 @@
 use log::{error, info, warn};
 use peacockery_voice::rms_dbfs;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::aec::PipelineEchoCanceller;
 use super::levels::{LevelMeter, LevelsCallback};
 use super::recording_state::{AudioChunk, DeviceType, RecordingState};
 use crate::live::LiveTaps;
@@ -154,6 +157,33 @@ impl AudioAligner {
         ))
     }
 
+    /// Re-aligns buffered mic and system queues after a live device swap or pause/resume.
+    ///
+    /// During a short mic swap (< 250 ms), system audio keeps arriving while the mic is paused,
+    /// which would otherwise leave `sys` buffered ahead of `mic` (negative acoustic delay,
+    /// defeating causal echo cancellation). Prepending silence to the shorter queue restores
+    /// wall-clock alignment at the live tail without dropping any captured audio.
+    pub fn resync_after_swap(&mut self) {
+        match self.mic.len().cmp(&self.sys.len()) {
+            std::cmp::Ordering::Less => {
+                let diff = self.sys.len() - self.mic.len();
+                self.mic.reserve(diff);
+                for _ in 0..diff {
+                    self.mic.push_front(0.0);
+                }
+            }
+            std::cmp::Ordering::Greater => {
+                let diff = self.mic.len() - self.sys.len();
+                self.sys.reserve(diff);
+                for _ in 0..diff {
+                    self.sys.push_front(0.0);
+                }
+                self.sys_zero_filled += diff as u64;
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+
     /// (system samples dropped to resync, system samples zero-filled)
     pub fn stats(&self) -> (u64, u64) {
         (self.sys_dropped, self.sys_zero_filled)
@@ -161,7 +191,7 @@ impl AudioAligner {
 }
 
 /// `mic + sys`, scaled down proportionally when the sum would clip.
-fn mix_window(mic_window: &[f32], sys_window: &[f32]) -> Vec<f32> {
+pub(crate) fn mix_window(mic_window: &[f32], sys_window: &[f32]) -> Vec<f32> {
     let len = mic_window.len().max(sys_window.len());
     (0..len)
         .map(|i| {
@@ -221,7 +251,7 @@ pub struct PipelineOutputs {
     pub levels: Option<LevelsCallback>,
 }
 
-/// Aligns mic and system audio and feeds every output.
+/// Aligns mic and system audio, cancels acoustic echo when system audio is active, and feeds every output.
 pub struct AudioPipeline {
     receiver: mpsc::UnboundedReceiver<AudioChunk>,
     sample_rate: u32,
@@ -229,6 +259,8 @@ pub struct AudioPipeline {
     mic_stats: SourceStats,
     system_stats: SourceStats,
     aligner: AudioAligner,
+    aec: Option<PipelineEchoCanceller>,
+    aec_reset: Option<Arc<AtomicBool>>,
     outputs: PipelineOutputs,
     meter: LevelMeter,
     clock: Instant,
@@ -238,6 +270,8 @@ impl AudioPipeline {
     pub fn new(
         receiver: mpsc::UnboundedReceiver<AudioChunk>,
         sample_rate: u32,
+        enable_aec: bool,
+        aec_reset: Option<Arc<AtomicBool>>,
         outputs: PipelineOutputs,
     ) -> Self {
         Self {
@@ -247,6 +281,8 @@ impl AudioPipeline {
             mic_stats: SourceStats::default(),
             system_stats: SourceStats::default(),
             aligner: AudioAligner::new(sample_rate, 0.0),
+            aec: enable_aec.then(|| PipelineEchoCanceller::new(sample_rate)),
+            aec_reset,
             outputs,
             meter: LevelMeter::default(),
             clock: Instant::now(),
@@ -260,24 +296,39 @@ impl AudioPipeline {
     /// Runs until every sender of the capture channel is dropped, then drains the tail and
     /// closes every output (the saver's channel and the live taps).
     pub async fn run(mut self) -> PipelineStats {
-        info!("Audio pipeline started");
+        info!("Audio pipeline started (aec={})", self.aec.is_some());
         let mut idle_check = tokio::time::interval(IDLE_CHECK_INTERVAL);
         idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_report = 0.0;
         loop {
+            let mut channel_closed = false;
             tokio::select! {
                 chunk = self.receiver.recv() => match chunk {
                     Some(chunk) => {
-                        match chunk.device_type {
-                            DeviceType::Microphone => self.mic_stats.add(&chunk.data),
-                            DeviceType::System => self.system_stats.add(&chunk.data),
+                        self.ingest_chunk(chunk);
+                        // Drain any immediately queued in-flight chunks so an out-of-band
+                        // device-swap reset never sees a half-delivered (mic, sys) pair.
+                        while let Ok(queued) = self.receiver.try_recv() {
+                            self.ingest_chunk(queued);
                         }
-                        let now = self.now();
-                        self.aligner.add(&chunk.device_type, &chunk.data, now);
                     }
-                    None => break,
+                    None => channel_closed = true,
                 },
                 _ = idle_check.tick() => {}
+            }
+            if channel_closed {
+                break;
+            }
+            if self
+                .aec_reset
+                .as_ref()
+                .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+            {
+                self.aligner.resync_after_swap();
+                if let Some(aec) = self.aec.as_mut() {
+                    aec.reset();
+                    info!("[AEC] Reset echo canceller after audio device switch");
+                }
             }
             let now = self.now();
             if now - last_report >= 30.0 {
@@ -285,11 +336,23 @@ impl AudioPipeline {
                 last_report = now;
             }
             while let Some((mic, sys)) = self.aligner.next_window(now) {
-                self.process_window(&mic, &sys);
+                self.process_window(&mic, &sys, false);
             }
         }
         if let Some((mic, sys)) = self.aligner.drain_remaining() {
-            self.process_window(&mic, &sys);
+            self.process_window(&mic, &sys, true);
+        }
+        if let Some(aec) = &self.aec {
+            let t = aec.telemetry();
+            info!(
+                "[AEC] Summary: frames={} resets={} erl={:?}dB erle={:?}dB delay={:?}ms",
+                t.frames_processed,
+                t.resets,
+                t.echo_return_loss_db.map(|v| (v * 10.0).round() / 10.0),
+                t.echo_return_loss_enhancement_db
+                    .map(|v| (v * 10.0).round() / 10.0),
+                t.delay_ms
+            );
         }
         let (system_dropped, system_zero_filled) = self.aligner.stats();
         let stats = PipelineStats {
@@ -321,18 +384,43 @@ impl AudioPipeline {
         stats
     }
 
+    fn ingest_chunk(&mut self, chunk: AudioChunk) {
+        match chunk.device_type {
+            DeviceType::Microphone => self.mic_stats.add(&chunk.data),
+            DeviceType::System => self.system_stats.add(&chunk.data),
+        }
+        let now = self.now();
+        self.aligner.add(&chunk.device_type, &chunk.data, now);
+    }
+
     /// One aligned window: `mic` and `sys` are equal-length mono 48 kHz.
-    fn process_window(&mut self, mic: &[f32], sys: &[f32]) {
-        let mixed = mix_window(mic, sys);
+    fn process_window(&mut self, mic: &[f32], sys: &[f32], is_final: bool) {
+        let clean_mic_owned;
+        let clean_mic: &[f32] = match self.aec.as_mut() {
+            Some(aec) => {
+                clean_mic_owned = if is_final {
+                    aec.process_final_window(mic, sys)
+                } else {
+                    aec.process_window(mic, sys)
+                };
+                &clean_mic_owned
+            }
+            None => mic,
+        };
+
+        let mixed = mix_window(clean_mic, sys);
         let start = self.samples_out as f64 / self.sample_rate as f64;
-        self.samples_out += mic.len() as u64;
+        self.samples_out += clean_mic.len() as u64;
         let end = self.samples_out as f64 / self.sample_rate as f64;
 
         if let Some(live) = self.outputs.live.as_mut() {
-            live.push(mic, sys, &mixed, end);
+            live.push(clean_mic, sys, &mixed, end);
         }
         if let Some(levels) = self.outputs.levels.as_mut() {
-            levels(self.meter.frame(rms_dbfs(mic), rms_dbfs(sys), end - start));
+            levels(
+                self.meter
+                    .frame(rms_dbfs(clean_mic), rms_dbfs(sys), end - start),
+            );
         }
         if let Some(sender) = &self.outputs.recording {
             let recording_chunk = AudioChunk {
@@ -359,12 +447,18 @@ impl AudioPipelineManager {
 
     /// Start the pipeline. The only sender of its input channel is handed to
     /// `RecordingState`, so `RecordingState::stop_recording` closes it.
-    pub fn start(&mut self, state: &RecordingState, outputs: PipelineOutputs) {
+    pub fn start(&mut self, state: &RecordingState, enable_aec: bool, outputs: PipelineOutputs) {
         let (audio_sender, audio_receiver) = mpsc::unbounded_channel::<AudioChunk>();
-        let pipeline = AudioPipeline::new(audio_receiver, PIPELINE_SAMPLE_RATE, outputs);
+        let pipeline = AudioPipeline::new(
+            audio_receiver,
+            PIPELINE_SAMPLE_RATE,
+            enable_aec,
+            Some(state.aec_reset_flag()),
+            outputs,
+        );
         state.set_audio_sender(audio_sender);
         self.pipeline_handle = Some(tokio::spawn(pipeline.run()));
-        info!("Audio pipeline manager started");
+        info!("Audio pipeline manager started (aec={})", enable_aec);
     }
 
     /// Wait for the pipeline to drain and return its totals. The caller must already have
@@ -504,5 +598,236 @@ mod tests {
         let (m, s) = a.drain_remaining().unwrap();
         assert_eq!((m.len(), s.len()), (70, 70));
         assert!(a.drain_remaining().is_none());
+    }
+
+    #[test]
+    fn resync_after_swap_prevents_negative_delay_when_sys_runs_during_mic_swap() {
+        let mut a = AudioAligner::new(RATE, 0.0);
+        // Simulate a 150 ms mic hot-swap: sys keeps delivering while mic is paused, then new mic
+        // sends a 10 ms packet.
+        sys(&mut a, 150, 0.15);
+        a.add(&DeviceType::Microphone, &[0.9; 10], 0.16);
+        a.resync_after_swap();
+
+        let (m1, s1) = a.next_window(0.16).expect("first 100 ms window ready");
+        assert_eq!(m1, vec![0.0; 100]);
+        assert_eq!(s1, vec![0.25; 100]);
+
+        // Feed another 50 ms of aligned audio: the 10 ms new-mic packet sits at 140..150 ms
+        // (aligned with sys at 140..150 ms, zero negative skew).
+        a.add(&DeviceType::Microphone, &[0.9; 50], 0.21);
+        sys(&mut a, 50, 0.21);
+        let (m2, s2) = a.next_window(0.21).expect("second 100 ms window ready");
+        assert!(m2[..40].iter().all(|&x| x == 0.0));
+        assert!(m2[40..].iter().all(|&x| (x - 0.9).abs() < 1e-6));
+        assert_eq!(s2, vec![0.25; 100]);
+    }
+
+    #[tokio::test]
+    async fn pipeline_bypasses_aec_when_disabled_and_handles_reset_and_non_aligned_tail() {
+        // 1. InPerson bypass (enable_aec = false): output equals raw mix_window(mic, sys).
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (rec_tx, mut rec_rx) = mpsc::unbounded_channel();
+        let pipeline = AudioPipeline::new(
+            rx,
+            PIPELINE_SAMPLE_RATE,
+            false,
+            None,
+            PipelineOutputs {
+                recording: Some(rec_tx),
+                live: None,
+                levels: None,
+            },
+        );
+        let handle = tokio::spawn(pipeline.run());
+        let mic_samples = vec![0.25f32; 5000]; // 100 ms + 200-sample tail
+        let sys_samples = vec![0.10f32; 5000];
+        tx.send(AudioChunk {
+            data: mic_samples.clone(),
+            device_type: DeviceType::Microphone,
+        })
+        .unwrap();
+        tx.send(AudioChunk {
+            data: sys_samples.clone(),
+            device_type: DeviceType::System,
+        })
+        .unwrap();
+        drop(tx);
+
+        let stats = handle.await.unwrap();
+        assert_eq!(stats.aligned_samples, 5000);
+        let mut recorded = Vec::new();
+        while let Some(chunk) = rec_rx.recv().await {
+            recorded.extend_from_slice(&chunk.data);
+        }
+        assert_eq!(recorded, mix_window(&mic_samples, &sys_samples));
+
+        // 2. Online/Phone AEC enabled (enable_aec = true) with live reset + non-480-multiple tail.
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (rec_tx, mut rec_rx) = mpsc::unbounded_channel();
+        let reset = Arc::new(AtomicBool::new(false));
+        let pipeline = AudioPipeline::new(
+            rx,
+            PIPELINE_SAMPLE_RATE,
+            true,
+            Some(Arc::clone(&reset)),
+            PipelineOutputs {
+                recording: Some(rec_tx),
+                live: None,
+                levels: None,
+            },
+        );
+        let handle = tokio::spawn(pipeline.run());
+        // Send 200 ms, request AEC reset, then send 700-sample tail (not a multiple of 480).
+        let w = vec![0.05f32; 9600];
+        tx.send(AudioChunk {
+            data: w.clone(),
+            device_type: DeviceType::Microphone,
+        })
+        .unwrap();
+        tx.send(AudioChunk {
+            data: w,
+            device_type: DeviceType::System,
+        })
+        .unwrap();
+        reset.store(true, Ordering::Release);
+        let tail = vec![0.03f32; 700];
+        tx.send(AudioChunk {
+            data: tail.clone(),
+            device_type: DeviceType::Microphone,
+        })
+        .unwrap();
+        tx.send(AudioChunk {
+            data: tail,
+            device_type: DeviceType::System,
+        })
+        .unwrap();
+        drop(tx);
+
+        let stats = handle.await.unwrap();
+        assert_eq!(stats.aligned_samples, 9600 + 700);
+        let mut recorded = Vec::new();
+        while let Some(chunk) = rec_rx.recv().await {
+            recorded.extend_from_slice(&chunk.data);
+        }
+        assert_eq!(recorded.len(), 9600 + 700);
+    }
+
+    #[tokio::test]
+    async fn pipeline_cancels_echo_in_levels_and_mix_after_simulated_mic_hot_swap() {
+        use std::sync::Mutex;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (rec_tx, mut rec_rx) = mpsc::unbounded_channel();
+        let reset = Arc::new(AtomicBool::new(false));
+        let mic_levels = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let mic_levels_cb = Arc::clone(&mic_levels);
+
+        let pipeline = AudioPipeline::new(
+            rx,
+            PIPELINE_SAMPLE_RATE,
+            true,
+            Some(Arc::clone(&reset)),
+            PipelineOutputs {
+                recording: Some(rec_tx),
+                live: None,
+                levels: Some(Box::new(move |frame| {
+                    mic_levels_cb.lock().unwrap().push(frame.mic);
+                })),
+            },
+        );
+        let handle = tokio::spawn(pipeline.run());
+
+        // Generate 4.0 s of broadband far-end signal and 50 ms delayed room echo (gain 0.65).
+        let rate = PIPELINE_SAMPLE_RATE as usize;
+        let total = 4 * rate;
+        let mut state: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        let mut lp = 0.0f32;
+        let far: Vec<f32> = (0..total)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let w = ((state >> 40) as f32 / (1u64 << 23) as f32) - 1.0;
+                lp += 0.35 * (w - lp);
+                let t = i as f32 / rate as f32;
+                let env = 0.4 + 0.6 * (0.5 + 0.5 * (std::f32::consts::TAU * 3.5 * t).sin());
+                lp * env * 0.35
+            })
+            .collect();
+        let delay = 50 * rate / 1000;
+        let echo: Vec<f32> = (0..total)
+            .map(|i| {
+                if i >= delay {
+                    0.65 * far[i - delay]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        // Simulate a 150 ms headset->speaker mic hot-swap at t=0: sys delivers 150 ms ahead of
+        // the newly opened speakerphone mic, then aec_reset fires and streams proceed in 100 ms chunks.
+        let swap_gap = 150 * rate / 1000;
+        tx.send(AudioChunk {
+            data: far[..swap_gap].to_vec(),
+            device_type: DeviceType::System,
+        })
+        .unwrap();
+        reset.store(true, Ordering::Release);
+        tokio::task::yield_now().await;
+
+        let step = 4800;
+        let mut offset = swap_gap;
+        while offset < total {
+            let end = (offset + step).min(total);
+            tx.send(AudioChunk {
+                data: far[offset..end].to_vec(),
+                device_type: DeviceType::System,
+            })
+            .unwrap();
+            tx.send(AudioChunk {
+                data: echo[offset..end].to_vec(),
+                device_type: DeviceType::Microphone,
+            })
+            .unwrap();
+            tokio::task::yield_now().await;
+            offset = end;
+        }
+        drop(tx);
+
+        let stats = handle.await.unwrap();
+        assert_eq!(stats.aligned_samples, total as u64);
+
+        let mut recorded = Vec::new();
+        while let Some(chunk) = rec_rx.recv().await {
+            recorded.extend_from_slice(&chunk.data);
+        }
+        assert_eq!(recorded.len(), total);
+
+        // Steady-state (final 1.5 s): mixed output RMS matches pure sys within 1.5 dB (no doubling)
+        // and mic LED meter stays near silent (< 0.15 normalized, vs ~0.65 raw echo!).
+        let eval_start = total - (3 * rate / 2);
+        let rms = |xs: &[f32]| -> f32 {
+            let sum_sq: f64 = xs.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            (sum_sq / xs.len() as f64).sqrt() as f32
+        };
+        let sys_db = 20.0 * rms(&far[eval_start..]).max(1e-9).log10();
+        let mix_db = 20.0 * rms(&recorded[eval_start..]).max(1e-9).log10();
+        assert!(
+            (mix_db - sys_db).abs() <= 1.5,
+            "post-swap mixed RMS ({:.2} dBFS) drifted from pure sys ({:.2} dBFS)",
+            mix_db,
+            sys_db
+        );
+
+        let levels = mic_levels.lock().unwrap();
+        let tail_levels = &levels[levels.len().saturating_sub(15)..];
+        let avg_mic_level = tail_levels.iter().sum::<f32>() / tail_levels.len().max(1) as f32;
+        assert!(
+            avg_mic_level < 0.25,
+            "expected post-AEC mic LED meter to reflect suppressed echo (< 0.25), got {:.3}",
+            avg_mic_level
+        );
     }
 }

@@ -1,4 +1,5 @@
 // src/audio/mod.rs
+pub mod aec;
 pub mod audio_processing;
 pub mod audio_save;
 pub mod capture;

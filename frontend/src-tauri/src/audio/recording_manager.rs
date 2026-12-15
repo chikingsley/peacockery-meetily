@@ -154,9 +154,11 @@ impl RecordingManager {
             None => (None, None),
         };
 
+        let enable_aec = recording_mode.expects_system_audio();
         let mut pipeline_manager = AudioPipelineManager::new();
         pipeline_manager.start(
             &state,
+            enable_aec,
             PipelineOutputs {
                 recording: Some(recording_sender),
                 live: taps,
@@ -330,6 +332,7 @@ impl RecordingManager {
         override_enabled: Option<bool>,
         preference: MicIsolationPreference,
     ) -> bool {
+        let prev = self.state.is_mic_isolation_active();
         self.mic_isolation_override = override_enabled;
         let active = resolve_mic_isolation(
             preference,
@@ -338,6 +341,9 @@ impl RecordingManager {
             self.mic_isolation_override,
         );
         self.state.set_mic_isolation(active);
+        if active != prev {
+            self.state.request_aec_reset();
+        }
         active
     }
 
@@ -388,6 +394,7 @@ impl RecordingManager {
     ) {
         self.active_mic_name = Some(device.name.clone());
         self.stream_manager.set_mic_stream(stream);
+        self.state.request_aec_reset();
         self.device_monitor
             .notify_mic_swapped(Some(device.name.clone()), follow_default);
     }
@@ -406,6 +413,7 @@ impl RecordingManager {
     /// Install the replacement system stream after recovery.
     pub fn set_system_stream_after_swap(&mut self, stream: SystemStream) {
         self.stream_manager.set_system_stream(stream);
+        self.state.request_aec_reset();
     }
 
     pub fn get_state(&self) -> &Arc<RecordingState> {
