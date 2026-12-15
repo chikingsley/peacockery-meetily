@@ -251,10 +251,11 @@ export function RecordingStateProvider({
       );
       keep(
         await voiceService.onMicIsolationChanged(
-          ({ active, override_enabled }) => {
+          ({ active, expected_active, override_enabled }) => {
             setState((prev) => ({
               ...prev,
               micIsolationActive: active,
+              micIsolationExpectedActive: expected_active ?? active,
               micIsolationOverride: override_enabled,
             }));
           }

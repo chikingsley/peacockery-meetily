@@ -330,7 +330,7 @@ pub const CHROME_NOT_RUNNING: &str = "Google Chrome is not running - open Google
 const CHROME_UNSUPPORTED: &str = "Google Chrome app audio needs Windows 10 build 20348 or newer";
 
 /// Where system audio comes from.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemSource {
     /// System-wide process loopback excluding Meetily's own process tree.
     AllSystemAudio,
@@ -404,6 +404,7 @@ impl SystemStream {
                     super::devices::DeviceType::Output,
                 ));
                 let topology_flag = state.aec_dsp_reset_flag();
+                let active_epoch_flag = state.active_capture_epoch_flag();
                 let mut capture = AudioCapture::new(
                     device,
                     state,
@@ -420,6 +421,7 @@ impl SystemStream {
                     app_loopback::AppLoopbackCapture::start_system_excluding(
                         pid,
                         Some(topology_flag),
+                        Some(active_epoch_flag),
                         move |samples| capture.process_audio_data(samples),
                         move |message| on_error.report_source_ended(&message),
                     )
@@ -456,13 +458,16 @@ impl SystemStream {
                     CHROME_APP_DEVICE.to_string(),
                     super::devices::DeviceType::Output,
                 ));
-                let capture = AudioCapture::new(
+                let mut capture = AudioCapture::new(
                     device,
                     state,
                     app_loopback::SAMPLE_RATE,
                     1,
                     DeviceType::System,
                 );
+                if let Some(tx) = on_system_error {
+                    capture.set_error_sender(tx);
+                }
                 let flush_handle = capture.clone();
                 let on_error = capture.clone();
                 // Activation blocks up to 10 s: keep it off the async runtime.

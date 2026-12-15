@@ -48,29 +48,43 @@ pub enum AudioError {
     AppAudioEnded,
 }
 
-/// Runtime stream error tagged with the originating stream's immutable generation.
+static NEXT_EMPTY_SLOT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Identifies the origin of a [`StreamErrorEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorProvenance {
+    /// Runtime error emitted by a specific capture stream generation.
+    StreamGeneration(u64),
+    /// Explicit empty-slot recovery trigger with a globally unique monotonic request ID so
+    /// distinct failed switches or reopens never coalesce or erase each other.
+    EmptySlotRequest(u64),
+}
+
+/// Runtime stream error tagged with its provenance (`StreamGeneration` or unique
+/// `EmptySlotRequest`).
 ///
-/// `stream_generation: Some(gen)` binds the error to the stream that emitted it so a queued error
-/// from an outgoing/replaced stream never tears down a healthy replacement.
-/// `stream_generation: None` is an explicit empty-slot recovery trigger (used when a manual swap
-/// or reopen failed rollback and left the stream slot empty).
+/// `ErrorProvenance::StreamGeneration(gen)` binds the error to the stream that emitted it so a
+/// queued error from an outgoing/replaced stream never tears down a healthy replacement.
+/// `ErrorProvenance::EmptySlotRequest(id)` is a unique empty-slot recovery trigger (used when a
+/// manual swap or reopen failed rollback and left the stream slot empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamErrorEvent {
-    pub stream_generation: Option<u64>,
+    pub provenance: ErrorProvenance,
     pub message: String,
 }
 
 impl StreamErrorEvent {
     pub fn for_stream(stream_generation: u64, message: impl Into<String>) -> Self {
         Self {
-            stream_generation: Some(stream_generation),
+            provenance: ErrorProvenance::StreamGeneration(stream_generation),
             message: message.into(),
         }
     }
 
     pub fn empty_slot(message: impl Into<String>) -> Self {
+        let request_id = NEXT_EMPTY_SLOT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
         Self {
-            stream_generation: None,
+            provenance: ErrorProvenance::EmptySlotRequest(request_id),
             message: message.into(),
         }
     }
@@ -123,6 +137,11 @@ pub struct RecordingState {
     /// True once `begin_discarding()` starts so teardown never flushes buffered tails.
     is_discarding: AtomicBool,
     capture_epoch: AtomicU32,
+    /// Shared active capture epoch exposed to upstream capture threads (such as Windows
+    /// multi-endpoint loopback): `0` whenever `!is_recording || is_paused || !admitting_capture`
+    /// (before start, while paused, while stopping/discarding, or after stop), and positive
+    /// monotonic (`1, 2, ...`) strictly while actively admitting capture.
+    active_capture_epoch: Arc<AtomicU32>,
     mic_gap_ms: AtomicU64,
     system_expected: AtomicBool,
     last_system_packet: Mutex<Option<Instant>>,
@@ -187,6 +206,17 @@ impl RecordingState {
         self.aec_dsp_reset.store(true, Ordering::Release);
     }
 
+    /// Returns the shared active capture epoch flag (`0` when inactive/paused/stopping, positive
+    /// monotonic epoch strictly while admitting active capture).
+    pub fn active_capture_epoch_flag(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.active_capture_epoch)
+    }
+
+    fn sync_active_capture_epoch(&self) {
+        let epoch = self.capture_epoch();
+        self.active_capture_epoch.store(epoch, Ordering::SeqCst);
+    }
+
     /// Allocates the next monotonic stream generation for a newly opened capture stream.
     pub fn next_stream_generation(&self, device_type: &DeviceType) -> u64 {
         match device_type {
@@ -199,6 +229,7 @@ impl RecordingState {
         self.is_discarding.store(false, Ordering::SeqCst);
         self.is_recording.store(true, Ordering::SeqCst);
         self.admitting_capture.store(true, Ordering::SeqCst);
+        self.sync_active_capture_epoch();
         *lock(&self.recording_start) = Some(Instant::now());
         self.error_count.store(0, Ordering::SeqCst);
         self.recoverable_error_count.store(0, Ordering::SeqCst);
@@ -210,6 +241,7 @@ impl RecordingState {
     /// keeping `audio_sender` open solely for already-admitted pre-stop active-epoch tail flushes.
     pub fn begin_stopping_save(&self) {
         self.admitting_capture.store(false, Ordering::SeqCst);
+        self.active_capture_epoch.store(0, Ordering::SeqCst);
     }
 
     /// Mark the session as discarding, freeze new capture admission, and immediately close
@@ -217,6 +249,7 @@ impl RecordingState {
     pub fn begin_discarding(&self) {
         self.is_discarding.store(true, Ordering::SeqCst);
         self.admitting_capture.store(false, Ordering::SeqCst);
+        self.active_capture_epoch.store(0, Ordering::SeqCst);
         self.stop_recording();
     }
 
@@ -225,6 +258,7 @@ impl RecordingState {
         self.admitting_capture.store(false, Ordering::SeqCst);
         self.is_recording.store(false, Ordering::SeqCst);
         self.is_paused.store(false, Ordering::SeqCst);
+        self.active_capture_epoch.store(0, Ordering::SeqCst);
         *lock(&self.pause_start) = None;
         *lock(&self.audio_sender) = None;
     }
@@ -237,6 +271,7 @@ impl RecordingState {
             return Err(anyhow::anyhow!("Recording is already paused"));
         }
         self.is_paused.store(true, Ordering::SeqCst);
+        self.active_capture_epoch.store(0, Ordering::SeqCst);
         *lock(&self.pause_start) = Some(Instant::now());
         log::info!("Recording paused");
         Ok(())
@@ -261,6 +296,7 @@ impl RecordingState {
         self.request_aec_dsp_reset();
         *lock(&self.last_system_packet) = Some(Instant::now());
         self.is_paused.store(false, Ordering::SeqCst);
+        self.sync_active_capture_epoch();
         Ok(())
     }
 
@@ -292,6 +328,7 @@ impl RecordingState {
         *lock(&self.audio_sender) = Some(sender);
         *lock(&self.recording_start) = Some(Instant::now());
         self.capture_epoch.fetch_add(1, Ordering::SeqCst);
+        self.sync_active_capture_epoch();
     }
 
     pub fn capture_epoch(&self) -> u32 {
@@ -569,8 +606,58 @@ mod tests {
         state_discard.begin_discarding();
         assert!(state_discard.is_discarding());
         assert!(!state_discard.is_admitting_capture());
+        assert_eq!(
+            state_discard
+                .active_capture_epoch_flag()
+                .load(Ordering::Acquire),
+            0
+        );
         assert!(state_discard.send_flushed_tail_chunk(chunk()).is_err());
         assert!(rx_d.try_recv().is_err());
         assert!(rx_d.is_closed());
+    }
+
+    #[test]
+    fn active_capture_epoch_flag_tracks_admitting_lifecycle_and_empty_slot_ids_are_unique() {
+        let state = RecordingState::new();
+        let epoch_flag = state.active_capture_epoch_flag();
+        assert_eq!(epoch_flag.load(Ordering::Acquire), 0);
+
+        state.start_recording().unwrap();
+        assert_eq!(epoch_flag.load(Ordering::Acquire), 0);
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        state.set_audio_sender(tx);
+        let ep1 = epoch_flag.load(Ordering::Acquire);
+        assert_eq!(ep1, 1);
+        assert_eq!(state.capture_epoch(), 1);
+
+        state.pause_recording().unwrap();
+        assert_eq!(epoch_flag.load(Ordering::Acquire), 0);
+        assert_eq!(state.capture_epoch(), 0);
+
+        state.resume_recording().unwrap();
+        let ep2 = epoch_flag.load(Ordering::Acquire);
+        assert_eq!(ep2, 2);
+        assert_eq!(state.capture_epoch(), 2);
+
+        state.begin_stopping_save();
+        assert_eq!(epoch_flag.load(Ordering::Acquire), 0);
+        assert_eq!(state.capture_epoch(), 0);
+
+        state.stop_recording();
+        assert_eq!(epoch_flag.load(Ordering::Acquire), 0);
+
+        let e1 = StreamErrorEvent::empty_slot("first failed switch");
+        let e2 = StreamErrorEvent::empty_slot("second failed switch");
+        assert_ne!(e1.provenance, e2.provenance);
+        assert!(matches!(
+            e1.provenance,
+            ErrorProvenance::EmptySlotRequest(_)
+        ));
+        assert!(matches!(
+            e2.provenance,
+            ErrorProvenance::EmptySlotRequest(_)
+        ));
     }
 }

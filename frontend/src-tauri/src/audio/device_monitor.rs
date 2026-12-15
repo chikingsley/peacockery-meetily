@@ -16,9 +16,16 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MicEvent {
     /// Current mic disappeared from the input device list.
-    Disconnected { device_name: String },
+    Disconnected {
+        device_name: String,
+        monitored_generation: Option<u64>,
+    },
     /// Windows default input device changed while following the default mic.
-    DefaultChanged { from: String, to: String },
+    DefaultChanged {
+        from: String,
+        to: String,
+        monitored_generation: Option<u64>,
+    },
     /// Recording had no mic and an input device is now available.
     Available { device_name: String },
 }
@@ -27,16 +34,18 @@ pub enum MicEvent {
 #[derive(Debug, Clone)]
 struct MonitoredMic {
     name: String,
+    generation: Option<u64>,
     consecutive_missing: u32,
     is_bluetooth: bool,
 }
 
 impl MonitoredMic {
-    fn new(name: String) -> Self {
+    fn new(name: String, generation: Option<u64>) -> Self {
         // Heuristic: Bluetooth and wireless headsets drop out briefly, so they get more grace.
         let is_bluetooth = super::mic_processing::is_headset_mic(&name);
         Self {
             name,
+            generation,
             consecutive_missing: 0,
             is_bluetooth,
         }
@@ -74,8 +83,9 @@ impl MonitoredMic {
     }
 }
 
-/// Optional update pushed into the monitor loop: `(new_mic_name, optional_follow_default)`.
-type MicUpdate = (Option<String>, Option<bool>);
+/// Optional update pushed into the monitor loop:
+/// `(new_mic_name, monitored_generation, optional_follow_default)`.
+type MicUpdate = (Option<String>, Option<u64>, Option<bool>);
 type MicUpdateMailbox = Arc<std::sync::Mutex<Option<MicUpdate>>>;
 
 /// Polls input devices and tracks disconnects, Windows default switches, and returning mics.
@@ -99,22 +109,32 @@ impl AudioDeviceMonitor {
     }
 
     /// Notify the monitor after a live mic swap, recovery, or loss of all mics.
-    pub fn notify_mic_swapped(&self, new_mic_name: Option<String>, follow_default: Option<bool>) {
+    pub fn notify_mic_swapped(
+        &self,
+        new_mic_name: Option<String>,
+        monitored_generation: Option<u64>,
+        follow_default: Option<bool>,
+    ) {
         if let Ok(mut mailbox) = self.mic_update_mailbox.lock() {
-            *mailbox = Some((new_mic_name, follow_default));
+            *mailbox = Some((new_mic_name, monitored_generation, follow_default));
         }
     }
 
-    pub fn start_monitoring(&mut self, microphone: Option<Arc<AudioDevice>>, follow_default: bool) {
+    pub fn start_monitoring(
+        &mut self,
+        microphone: Option<Arc<AudioDevice>>,
+        monitored_generation: Option<u64>,
+        follow_default: bool,
+    ) {
         if self.monitor_handle.is_some() {
             warn!("Device monitor already running");
             return;
         }
-        let mic = microphone.map(|m| MonitoredMic::new(m.name.clone()));
+        let mic = microphone.map(|m| MonitoredMic::new(m.name.clone(), monitored_generation));
         match &mic {
             Some(m) => info!(
-                "Monitoring microphone: '{}' (Bluetooth: {}, follow_default: {})",
-                m.name, m.is_bluetooth, follow_default
+                "Monitoring microphone: '{}' (gen={:?}, Bluetooth: {}, follow_default: {})",
+                m.name, m.generation, m.is_bluetooth, follow_default
             ),
             None => info!(
                 "Monitoring for an available microphone (follow_default: {})",
@@ -169,15 +189,18 @@ impl AudioDeviceMonitor {
                 }
             };
 
-            if let Some((next_mic, next_follow)) = mailbox.lock().ok().and_then(|mut m| m.take()) {
+            if let Some((next_mic, next_gen, next_follow)) =
+                mailbox.lock().ok().and_then(|mut m| m.take())
+            {
                 if let Some(follow) = next_follow {
                     follow_default = follow;
                 }
-                mic = next_mic.map(MonitoredMic::new);
+                mic = next_mic.map(|name| MonitoredMic::new(name, next_gen));
                 last_target = None;
                 info!(
-                    "[DEVICE_MONITOR] Updated tracked mic: {:?} (follow_default={})",
+                    "[DEVICE_MONITOR] Updated tracked mic: {:?} (gen={:?}, follow_default={})",
                     mic.as_ref().map(|m| &m.name),
+                    mic.as_ref().and_then(|m| m.generation),
                     follow_default
                 );
             }
@@ -205,9 +228,13 @@ impl AudioDeviceMonitor {
 
             let present = current_devices.iter().any(|d| d.name == active.name);
             if active.observe(present) {
-                warn!("Microphone '{}' disconnected", active.name);
+                warn!(
+                    "Microphone '{}' (gen={:?}) disconnected",
+                    active.name, active.generation
+                );
                 let _ = event_sender.send(MicEvent::Disconnected {
                     device_name: active.name.clone(),
+                    monitored_generation: active.generation,
                 });
                 continue;
             }
@@ -220,12 +247,13 @@ impl AudioDeviceMonitor {
                     {
                         last_target = Some(def.name.clone());
                         info!(
-                            "[DEVICE_MONITOR] Windows default mic changed: '{}' -> '{}'",
-                            active.name, def.name
+                            "[DEVICE_MONITOR] Windows default mic changed: '{}' -> '{}' (gen={:?})",
+                            active.name, def.name, active.generation
                         );
                         let _ = event_sender.send(MicEvent::DefaultChanged {
                             from: active.name.clone(),
                             to: def.name,
+                            monitored_generation: active.generation,
                         });
                     }
                 }
@@ -249,22 +277,22 @@ mod tests {
 
     #[test]
     fn bluetooth_mics_get_more_grace() {
-        let airpods = MonitoredMic::new("John's AirPods Pro".to_string());
+        let airpods = MonitoredMic::new("John's AirPods Pro".to_string(), Some(1));
         assert!(airpods.is_bluetooth);
         assert_eq!(airpods.disconnect_threshold(), 2);
 
-        let jabra = MonitoredMic::new("Headset (Jabra Evolve 65 SE)".to_string());
+        let jabra = MonitoredMic::new("Headset (Jabra Evolve 65 SE)".to_string(), Some(2));
         assert!(jabra.is_bluetooth);
         assert_eq!(jabra.disconnect_threshold(), 2);
 
-        let builtin = MonitoredMic::new("Built-in Microphone".to_string());
+        let builtin = MonitoredMic::new("Built-in Microphone".to_string(), Some(3));
         assert!(!builtin.is_bluetooth);
         assert_eq!(builtin.disconnect_threshold(), 1);
     }
 
     #[test]
     fn a_missing_mic_is_reported_at_its_threshold_and_again_while_missing() {
-        let mut mic = MonitoredMic::new("Headset (Jabra)".to_string());
+        let mut mic = MonitoredMic::new("Headset (Jabra)".to_string(), Some(1));
         assert!(!mic.observe(true));
         assert!(!mic.observe(false));
         assert!(mic.observe(false), "reported after two missing polls");
@@ -274,7 +302,7 @@ mod tests {
         assert_eq!(mic.consecutive_missing, 0);
         assert!(!mic.observe(false), "a returned mic starts counting again");
 
-        let mut wired = MonitoredMic::new("USB Microphone".to_string());
+        let mut wired = MonitoredMic::new("USB Microphone".to_string(), Some(2));
         assert!(wired.observe(false), "wired mic reports on first miss");
     }
 
@@ -292,7 +320,7 @@ mod tests {
             let list_a = list_a.clone();
             let dev_b = dev_b.clone();
             AudioDeviceMonitor::monitor_loop(
-                Some(MonitoredMic::new("Mic A".into())),
+                Some(MonitoredMic::new("Mic A".into(), Some(1))),
                 false,
                 tx,
                 mailbox,
@@ -308,14 +336,14 @@ mod tests {
         handle.abort();
         assert!(rx.try_recv().is_err());
 
-        // follow_default = true emits DefaultChanged once for the new default
+        // follow_default = true emits DefaultChanged once for the new default tagged with gen
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mailbox: MicUpdateMailbox = Arc::default();
         let switched = Arc::new(AtomicBool::new(false));
         let handle = tokio::spawn({
             let switched = switched.clone();
             AudioDeviceMonitor::monitor_loop(
-                Some(MonitoredMic::new("Mic A".into())),
+                Some(MonitoredMic::new("Mic A".into(), Some(1))),
                 true,
                 tx,
                 mailbox,
@@ -339,6 +367,7 @@ mod tests {
             MicEvent::DefaultChanged {
                 from: "Mic A".into(),
                 to: "Mic B".into(),
+                monitored_generation: Some(1),
             }
         );
         handle.abort();
@@ -382,7 +411,7 @@ mod tests {
         let (mut monitor, _events) = AudioDeviceMonitor::new();
         let (started, mut scanning) = mpsc::unbounded_channel();
         monitor.monitor_handle = Some(tokio::spawn(AudioDeviceMonitor::monitor_loop(
-            Some(MonitoredMic::new("USB".into())),
+            Some(MonitoredMic::new("USB".into(), Some(1))),
             false,
             monitor.event_sender.clone(),
             monitor.mic_update_mailbox.clone(),
@@ -404,5 +433,50 @@ mod tests {
         let (mut monitor, _receiver) = AudioDeviceMonitor::new();
         assert!(monitor.monitor_handle.is_none());
         monitor.stop_monitoring().await;
+    }
+
+    #[tokio::test]
+    async fn mailbox_update_updates_monitored_generation_and_follow_default() {
+        let dev_a = AudioDevice::new("Headset".into(), DeviceType::Input);
+        let dev_b = AudioDevice::new("Webcam".into(), DeviceType::Input);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mailbox: MicUpdateMailbox = Arc::default();
+        let mailbox_writer = mailbox.clone();
+
+        // Start monitoring Headset at gen 1 with follow_default = false, then update via mailbox
+        // to Headset at gen 2 with follow_default = true -> DefaultChanged must carry gen 2!
+        let list = vec![dev_a.clone(), dev_b.clone()];
+        let handle = tokio::spawn({
+            let dev_b = dev_b.clone();
+            AudioDeviceMonitor::monitor_loop(
+                Some(MonitoredMic::new("Headset".into(), Some(1))),
+                false,
+                tx,
+                mailbox,
+                Duration::from_millis(5),
+                move || {
+                    let l = list.clone();
+                    async move { Ok(l) }
+                },
+                move || Ok(dev_b.clone()),
+            )
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(rx.try_recv().is_err());
+
+        *mailbox_writer.lock().unwrap() = Some((Some("Headset".into()), Some(2), Some(true)));
+        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event,
+            MicEvent::DefaultChanged {
+                from: "Headset".into(),
+                to: "Webcam".into(),
+                monitored_generation: Some(2),
+            }
+        );
+        handle.abort();
     }
 }

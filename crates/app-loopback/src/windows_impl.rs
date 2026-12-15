@@ -4,7 +4,7 @@
 //!   WASAPI `AUDCLNT_STREAMFLAGS_LOOPBACK` mixed on a 20 ms clock with hot-plug recovery.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -29,8 +29,8 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::{
-    decode_to_mono_f32, decode_to_mono_f32_limited, downmix_stereo_f32le, mix_endpoint_queues,
-    resample_linear, signal_topology_change, AppLoopbackError, MicStreamInfo, PcmFormat,
+    decode_to_mono_f32, decode_to_mono_f32_limited, downmix_stereo_f32le, resample_linear,
+    signal_topology_change, AppLoopbackError, EpochQueueGuard, MicStreamInfo, PcmFormat,
     ProcessEntry, SAMPLE_RATE,
 };
 
@@ -114,10 +114,16 @@ impl Capture {
     pub(crate) fn start_system_excluding(
         _pid: u32,
         on_topology_change: Option<Arc<AtomicBool>>,
+        active_capture_epoch: Option<Arc<AtomicU32>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
-        Self::start_all_endpoints(on_topology_change, on_samples, on_error)
+        Self::start_all_endpoints(
+            on_topology_change,
+            active_capture_epoch,
+            on_samples,
+            on_error,
+        )
     }
 
     pub(crate) fn start_microphone(
@@ -200,6 +206,7 @@ impl Capture {
 
     fn start_all_endpoints(
         on_topology_change: Option<Arc<AtomicBool>>,
+        active_capture_epoch: Option<Arc<AtomicU32>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
@@ -217,6 +224,7 @@ impl Capture {
                     thread_stop,
                     ready_tx,
                     on_topology_change,
+                    active_capture_epoch,
                     on_samples,
                     on_error,
                 )
@@ -378,6 +386,7 @@ fn all_endpoints_thread(
     stop_event: Arc<OwnedHandle>,
     ready_tx: mpsc::SyncSender<Result<(), AppLoopbackError>>,
     on_topology_change: Option<Arc<AtomicBool>>,
+    active_capture_epoch: Option<Arc<AtomicU32>>,
     mut on_samples: impl FnMut(&[f32]),
     mut on_error: impl FnMut(String),
 ) {
@@ -411,6 +420,7 @@ fn all_endpoints_thread(
             &mut active,
             &stop_event,
             on_topology_change.as_ref(),
+            active_capture_epoch.as_ref(),
             &mut on_samples,
         ) {
             on_error(message);
@@ -562,6 +572,7 @@ fn drain_endpoint(
     bytes: &mut Vec<u8>,
     mono: &mut Vec<f32>,
     resampled: &mut Vec<f32>,
+    admit_samples: bool,
 ) -> Result<(), String> {
     if ep.block_align == 0 {
         return Ok(());
@@ -586,7 +597,7 @@ fn drain_endpoint(
         if read == 0 {
             return Ok(());
         }
-        if info.flags.silent {
+        if !admit_samples || info.flags.silent {
             continue;
         }
         let byte_len = read as usize * ep.block_align;
@@ -601,6 +612,7 @@ fn run_all_endpoints_loop(
     active: &mut HashMap<String, EndpointStream>,
     stop_event: &OwnedHandle,
     on_topology_change: Option<&Arc<AtomicBool>>,
+    active_capture_epoch: Option<&Arc<AtomicU32>>,
     on_samples: &mut impl FnMut(&[f32]),
 ) -> Result<(), String> {
     const TICK_MS: u32 = 20;
@@ -614,6 +626,8 @@ fn run_all_endpoints_loop(
     let mut mono = Vec::new();
     let mut resampled = Vec::new();
     let mut mixed = Vec::new();
+    let mut epoch_guard =
+        EpochQueueGuard::new(active_capture_epoch.map_or(1, |flag| flag.load(Ordering::Acquire)));
 
     loop {
         // SAFETY: `stop_event` stays valid for the lifetime of this thread.
@@ -639,9 +653,18 @@ fn run_all_endpoints_loop(
             next_scan = now + SCAN_INTERVAL;
         }
 
+        let epoch_before = active_capture_epoch.map_or(1, |flag| flag.load(Ordering::Acquire));
+        let admit_samples = {
+            let mut queues: Vec<&mut VecDeque<f32>> =
+                active.values_mut().map(|ep| &mut ep.queue).collect();
+            epoch_guard.prepare_for_ingest(epoch_before, &mut queues)
+        };
+
         let mut failed_ids = Vec::new();
         for (id, ep) in active.iter_mut() {
-            if let Err(err) = drain_endpoint(ep, &mut bytes, &mut mono, &mut resampled) {
+            if let Err(err) =
+                drain_endpoint(ep, &mut bytes, &mut mono, &mut resampled, admit_samples)
+            {
                 log::warn!(
                     "[AllSystem] Render endpoint '{}' disconnected or reconfigured ({}); scheduling reconnect",
                     ep.name,
@@ -660,14 +683,19 @@ fn run_all_endpoints_loop(
             next_scan = next_scan.min(now + RECONNECT_DELAY);
         }
 
+        let epoch_after = active_capture_epoch.map_or(1, |flag| flag.load(Ordering::Acquire));
         let target = (now.duration_since(start).as_secs_f64() * SAMPLE_RATE as f64) as u64;
         let need = target.saturating_sub(emitted).min(4_800) as usize;
         if need > 0 {
             let mut queues: Vec<&mut VecDeque<f32>> =
                 active.values_mut().map(|ep| &mut ep.queue).collect();
-            mix_endpoint_queues(&mut queues, need, &mut mixed);
+            epoch_guard.mix_for_epoch(epoch_after, &mut queues, need, &mut mixed);
             on_samples(&mixed);
             emitted += need as u64;
+        } else if epoch_after == 0 || epoch_after != epoch_guard.last_epoch() {
+            let mut queues: Vec<&mut VecDeque<f32>> =
+                active.values_mut().map(|ep| &mut ep.queue).collect();
+            epoch_guard.prepare_for_ingest(epoch_after, &mut queues);
         }
     }
 }

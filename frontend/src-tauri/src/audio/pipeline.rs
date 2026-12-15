@@ -12,9 +12,10 @@ use peacockery_voice::rms_dbfs;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::aec::PipelineEchoCanceller;
 use super::levels::{LevelMeter, LevelsCallback};
@@ -1231,6 +1232,7 @@ impl AudioPipeline {
     /// Runs until every sender of the capture channel is dropped, then drains the tail and
     /// closes every output (the saver's channel and the live taps).
     pub async fn run(mut self) -> PipelineStats {
+        self.clock = Instant::now();
         info!(
             "Audio pipeline started (aec={}, aec_bypass={}, mic_processor={})",
             self.aec.is_some(),
@@ -3365,14 +3367,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn back_to_back_generation_swaps_are_scheduler_independent() {
-        // Finding 5 (MEDIUM) regression test:
+        // Finding 5 (MEDIUM) + Finding 8 (deterministic virtual clock) regression test:
         // Exact `gpt-6.3-astra` repro:
         //   `mic1(50ms), sys1(60ms), mic2(100ms), mic3(100ms), sys2(100ms), sys3(100ms)`
         // tested across:
         //   1. Prequeued whole-groups
-        //   2. 5 ms staggered whole-groups
+        //   2. 5 ms staggered whole-groups (deterministic paused Tokio clock)
         //   3. 10 ms fragmented packets (prequeued)
         //   4. 10 ms fragmented packets (staggered)
         //   5. Symmetric `sys`-first `sys1(50ms), mic1(60ms), sys2(100ms), sys3(100ms), mic2(100ms), mic3(100ms)` (prequeued + staggered)
@@ -3410,7 +3412,8 @@ mod tests {
                 tx.send(c).unwrap();
             }
             if stagger_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_millis(stagger_ms)).await;
             }
         }
 
@@ -3746,5 +3749,91 @@ mod tests {
             assert_eq!(recorded.len(), 17_280, "{label}");
             assert_eq!(stats.aec_resets, 3, "{label}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generation_swap_idle_boundary_at_249ms_vs_251ms_is_deterministic() {
+        // Explicit idle-boundary verification under paused virtual time:
+        // Holding `mic2` + `mic3` while waiting for `sys2` stays strictly aligned (`12,480`
+        // samples, 2 AEC resets) at 249 ms (< 250 ms idle threshold) and deterministically trips
+        // idle padding once virtual time crosses 250 ms (`17,280` samples at 251 ms after one
+        // idle boundary, and `22,080` samples when two consecutive 251 ms boundaries fire).
+        let rate = PIPELINE_SAMPLE_RATE as usize;
+        let ms = |n: usize| n * rate / 1000;
+
+        let mut totals = Vec::new();
+        for &(label, steps) in &[
+            ("249ms", &[249u64][..]),
+            ("251ms", &[251u64][..]),
+            ("2x251ms", &[251u64, 251u64][..]),
+        ] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (rec_tx, mut rec_rx) = mpsc::unbounded_channel();
+            let pipeline = AudioPipeline::new(
+                rx,
+                PIPELINE_SAMPLE_RATE,
+                PipelineConfig {
+                    enable_aec: true,
+                    enable_mic_processor: true,
+                    ..PipelineConfig::default()
+                },
+                PipelineOutputs {
+                    recording: Some(rec_tx),
+                    live: None,
+                    levels: None,
+                },
+            );
+            let handle = tokio::spawn(pipeline.run());
+
+            tx.send(mic_chunk(vec![0.0; ms(50)], 1, false, false))
+                .unwrap();
+            tx.send(chunk(vec![0.0; ms(60)], DeviceType::System, 1))
+                .unwrap();
+            tx.send(mic_chunk(vec![0.0; ms(100)], 2, false, false))
+                .unwrap();
+            tx.send(mic_chunk(vec![0.0; ms(100)], 3, false, false))
+                .unwrap();
+
+            // Let pipeline ingest the initial chunks at t=0, then advance virtual clock cleanly.
+            tokio::task::yield_now().await;
+            for &step_ms in steps {
+                tokio::time::advance(Duration::from_millis(step_ms)).await;
+                tokio::task::yield_now().await;
+            }
+
+            tx.send(chunk(vec![0.25; ms(100)], DeviceType::System, 2))
+                .unwrap();
+            tx.send(chunk(vec![0.65; ms(100)], DeviceType::System, 3))
+                .unwrap();
+            drop(tx);
+
+            let stats = handle.await.unwrap();
+            let mut recorded = Vec::new();
+            while let Some(c) = rec_rx.recv().await {
+                recorded.extend_from_slice(&c.data);
+            }
+            eprintln!(
+                "[Idle boundary virtual clock {label}] total={} aligned={} aec_resets={}",
+                recorded.len(),
+                stats.aligned_samples,
+                stats.aec_resets
+            );
+            totals.push((label, recorded.len(), stats.aec_resets));
+        }
+
+        assert_eq!(
+            totals[0],
+            ("249ms", 12_480, 2),
+            "at 249 ms (< 250 ms idle threshold), swap must stay strictly aligned"
+        );
+        assert_eq!(
+            totals[1],
+            ("251ms", 17_280, 3),
+            "at 251 ms (> 250 ms idle threshold), first held boundary must trip idle padding deterministically"
+        );
+        assert_eq!(
+            totals[2].1, 22_080,
+            "across two 251 ms idle boundaries, both held boundaries must pad deterministically"
+        );
     }
 }

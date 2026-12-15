@@ -1,6 +1,6 @@
 //! Non-Windows build: process loopback does not exist.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::Arc;
 
 use crate::{AppLoopbackError, MicStreamInfo, ProcessEntry};
@@ -28,6 +28,7 @@ impl Capture {
     pub(crate) fn start_system_excluding(
         _pid: u32,
         _on_topology_change: Option<Arc<AtomicBool>>,
+        _active_capture_epoch: Option<Arc<AtomicU32>>,
         _on_samples: impl FnMut(&[f32]) + Send + 'static,
         _on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {

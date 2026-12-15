@@ -51,14 +51,19 @@ pub struct RecordingManager {
     system_error_sender: mpsc::UnboundedSender<StreamErrorEvent>,
     system_error_receiver: Option<mpsc::UnboundedReceiver<StreamErrorEvent>>,
     active_mic_name: Option<String>,
+    /// True only while recording should automatically follow Windows default microphone changes.
+    follow_default_mic: bool,
     active_system_source: Option<SystemSource>,
+    /// Intended system audio capture scope (preserved across double-failed manual switches so
+    /// Chrome-only recordings can never widen to `AllSystemAudio` or the default endpoint).
+    desired_system_source: Option<SystemSource>,
     recording_mode: RecordingMode,
     mic_isolation_override: Option<bool>,
     /// Monotonic token allocator for automatic mic/system recovery ownership.
     next_recovery_token: u64,
     /// Active automatic microphone recovery owner, if any. Cleared ONLY when a real mic stream
     /// is installed, cleared, or superseded by a newer recovery (NEVER by policy-only preference
-    /// saves while the mic slot is empty).
+    /// or override mutations).
     mic_recovery_token: Option<u64>,
     /// Active automatic system recovery owner, if any.
     system_recovery_token: Option<u64>,
@@ -181,7 +186,12 @@ impl RecordingManager {
         );
 
         let (mut device_monitor, device_event_receiver) = AudioDeviceMonitor::new();
-        device_monitor.start_monitoring(active_mic, follow_default_mic);
+        device_monitor.start_monitoring(
+            active_mic,
+            stream_manager.active_mic_generation(),
+            follow_default_mic,
+        );
+        let desired_system_source = active_system_source.clone().or(system_source);
 
         info!("Recording manager started");
         Ok(Self {
@@ -197,7 +207,9 @@ impl RecordingManager {
             system_error_sender,
             system_error_receiver: Some(system_error_receiver),
             active_mic_name,
+            follow_default_mic,
             active_system_source,
+            desired_system_source,
             recording_mode,
             mic_isolation_override: None,
             next_recovery_token: 1,
@@ -339,12 +351,20 @@ impl RecordingManager {
         self.active_mic_name.clone()
     }
 
+    pub fn follow_default_mic(&self) -> bool {
+        self.follow_default_mic
+    }
+
     pub fn active_mic_generation(&self) -> Option<u64> {
         self.stream_manager.active_mic_generation()
     }
 
     pub fn active_system_source(&self) -> Option<SystemSource> {
         self.active_system_source.clone()
+    }
+
+    pub fn desired_system_source(&self) -> Option<SystemSource> {
+        self.desired_system_source.clone()
     }
 
     pub fn active_system_generation(&self) -> Option<u64> {
@@ -405,6 +425,16 @@ impl RecordingManager {
         resolve_mic_isolation(preference, mic_name, self.recording_mode, override_enabled)
     }
 
+    /// Computes the expected voice isolation state for the current recording given the saved
+    /// `preference`, active microphone, and any per-recording override.
+    pub fn expected_mic_isolation_active(&self, preference: MicIsolationPreference) -> bool {
+        self.resolve_mic_isolation_for(
+            preference,
+            self.active_mic_name.as_deref(),
+            self.mic_isolation_override,
+        )
+    }
+
     pub fn set_mic_isolation_override(
         &mut self,
         override_enabled: Option<bool>,
@@ -421,12 +451,9 @@ impl RecordingManager {
         self.state.set_mic_isolation(active);
         #[cfg(not(windows))]
         self.stream_manager.set_active_mic_isolated(active);
-        // Only a live toggle acting on an actually installed microphone supersedes a pending
-        // recovery; policy-only updates while the mic slot is empty MUST preserve recovery
-        // ownership so automatic recovery completes with the updated policy.
-        if self.has_microphone() {
-            self.mic_recovery_token = None;
-        }
+        // Policy-only override updates MUST NEVER clear `mic_recovery_token` regardless of
+        // whether a microphone stream is currently installed (for example while `DefaultChanged`
+        // keeps the old stream open during backoff). Only actual stream installs/clears clear it.
         if active != prev {
             self.state.request_aec_dsp_reset();
         }
@@ -506,21 +533,32 @@ impl RecordingManager {
         device: Arc<AudioDevice>,
         follow_default: Option<bool>,
     ) {
+        let generation = stream.generation();
         self.active_mic_name = Some(device.name.clone());
+        if let Some(follow) = follow_default {
+            self.follow_default_mic = follow;
+        }
         self.state
             .set_active_mic_is_headset(is_headset_mic(&device.name));
         self.stream_manager.set_mic_stream(stream);
         self.mic_recovery_token = None;
-        self.device_monitor
-            .notify_mic_swapped(Some(device.name.clone()), follow_default);
+        self.device_monitor.notify_mic_swapped(
+            Some(device.name.clone()),
+            Some(generation),
+            follow_default,
+        );
     }
 
     /// Clear tracked microphone when no input device is available; monitor watches for return.
     pub fn clear_mic_in_monitor(&mut self, follow_default: Option<bool>) {
         self.active_mic_name = None;
+        if let Some(follow) = follow_default {
+            self.follow_default_mic = follow;
+        }
         self.state.set_active_mic_is_headset(false);
         self.mic_recovery_token = None;
-        self.device_monitor.notify_mic_swapped(None, follow_default);
+        self.device_monitor
+            .notify_mic_swapped(None, None, follow_default);
     }
 
     /// Take the system stream out for recovery outside `RECORDING_MANAGER`.
@@ -535,14 +573,34 @@ impl RecordingManager {
         source: Option<SystemSource>,
     ) {
         self.stream_manager.set_system_stream(stream);
-        if source.is_some() {
-            self.active_system_source = source;
+        if let Some(src) = source {
+            self.active_system_source = Some(src.clone());
+            self.desired_system_source = Some(src);
         }
         self.system_recovery_token = None;
     }
 
-    /// Record that the system stream was cleared (manual switch with no output or failed rollback).
+    /// Record that the system stream was explicitly cleared (manual switch to no output),
+    /// clearing both active and desired system sources.
     pub fn clear_system_source(&mut self) {
+        self.active_system_source = None;
+        self.desired_system_source = None;
+        self.system_recovery_token = None;
+    }
+
+    /// Record that the active system stream is currently absent while preserving or updating
+    /// `desired_system_source` (used on double-failed manual switch so recovery stays scoped to
+    /// the intended source, such as Chrome-only capture).
+    pub fn clear_system_source_for_recovery(&mut self, desired_scope: Option<SystemSource>) {
+        self.active_system_source = None;
+        if desired_scope.is_some() {
+            self.desired_system_source = desired_scope;
+        }
+        self.system_recovery_token = None;
+    }
+
+    /// Record that automatic system recovery exhausted without clearing `desired_system_source`.
+    pub fn clear_active_system_source(&mut self) {
         self.active_system_source = None;
         self.system_recovery_token = None;
     }

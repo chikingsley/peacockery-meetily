@@ -103,10 +103,9 @@ pub async fn get_recording_preferences<R: Runtime>(
     Ok(load_recording_preferences(&app))
 }
 
-#[tauri::command]
-pub async fn set_recording_preferences<R: Runtime>(
-    app: AppHandle<R>,
-    preferences: RecordingPreferences,
+fn persist_recording_preferences<R: Runtime>(
+    app: &AppHandle<R>,
+    preferences: &RecordingPreferences,
 ) -> Result<(), String> {
     std::fs::create_dir_all(&preferences.save_folder).map_err(|e| {
         format!(
@@ -118,12 +117,12 @@ pub async fn set_recording_preferences<R: Runtime>(
     let store = app
         .store(STORE_FILE)
         .map_err(|e| format!("Failed to open {}: {}", STORE_FILE, e))?;
-    let value = serde_json::to_value(&preferences).map_err(|e| e.to_string())?;
+    let value = serde_json::to_value(preferences).map_err(|e| e.to_string())?;
     store.set(STORE_KEY, value);
     store
         .save()
         .map_err(|e| format!("Failed to save recording preferences: {}", e))?;
-    allow_recordings_folder(&app);
+    allow_recordings_folder(app);
     info!(
         "Saved recording preferences: save_folder={:?}, mic={:?}, system={:?}, mic_isolation={:?}",
         preferences.save_folder,
@@ -131,12 +130,44 @@ pub async fn set_recording_preferences<R: Runtime>(
         preferences.preferred_system_device,
         preferences.mic_isolation
     );
-    super::recording_commands::apply_saved_mic_isolation_preference(
-        &app,
-        preferences.mic_isolation,
-    )
-    .await?;
     Ok(())
+}
+
+/// Acquires `lifecycle_lock` ONCE across both preference persistence and live application so
+/// concurrent saves can never persist in order `A -> B` and apply live in reverse order `B -> A`.
+pub(crate) async fn save_and_apply_preferences_serialized<PersistFn, ApplyFn, ApplyFut>(
+    lifecycle_lock: &tokio::sync::Mutex<()>,
+    persist: PersistFn,
+    apply_live: ApplyFn,
+) -> Result<(), String>
+where
+    PersistFn: FnOnce() -> Result<(), String>,
+    ApplyFn: FnOnce(super::recording_commands::LifecycleLockWitness) -> ApplyFut,
+    ApplyFut: std::future::Future<Output = Result<(), String>>,
+{
+    let lifecycle = lifecycle_lock.lock().await;
+    let witness = super::recording_commands::LifecycleLockWitness::from_guard(&lifecycle);
+    persist()?;
+    apply_live(witness).await
+}
+
+#[tauri::command]
+pub async fn set_recording_preferences<R: Runtime>(
+    app: AppHandle<R>,
+    preferences: RecordingPreferences,
+) -> Result<(), String> {
+    save_and_apply_preferences_serialized(
+        &super::recording_commands::LIFECYCLE_LOCK,
+        || persist_recording_preferences(&app, &preferences),
+        |witness| {
+            super::recording_commands::apply_saved_mic_isolation_preference_locked(
+                &app,
+                preferences.mic_isolation,
+                witness,
+            )
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -152,4 +183,114 @@ pub async fn get_default_recordings_folder_path<R: Runtime>(
 pub async fn open_recordings_folder<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     let folder = recordings_folder(&app)?;
     crate::utils::open_folder(&folder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn concurrent_preference_saves_serialize_persistence_and_live_application_in_exact_order()
+    {
+        // Finding 7 (MEDIUM) regression test:
+        // Two concurrent preference saves `A` (`On`) and `B` (`Off`) compete across a barrier with
+        // an asymmetric async live-application delay. Under `save_and_apply_preferences_serialized`,
+        // persistence and live application MUST execute strictly serialized in the exact same order
+        // (never persisting `A -> B` and applying live `B -> A`) so `persisted == live_applied`!
+        let mut total_pairs = 0usize;
+        for round in 0..20usize {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            #[derive(Default)]
+            struct State {
+                persisted: Option<MicIsolationPreference>,
+                live_applied: Option<MicIsolationPreference>,
+                persist_order: Vec<&'static str>,
+                apply_order: Vec<&'static str>,
+                timeline: Vec<String>,
+            }
+
+            let state = Arc::new(Mutex::new(State::default()));
+
+            let spawn_save =
+                |label: &'static str, pref: MicIsolationPreference, apply_delay_ms: u64| {
+                    let lock = Arc::clone(&lock);
+                    let barrier = Arc::clone(&barrier);
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        save_and_apply_preferences_serialized(
+                            &lock,
+                            || {
+                                let mut s = state.lock().unwrap();
+                                s.persisted = Some(pref);
+                                s.persist_order.push(label);
+                                s.timeline.push(format!("persist:{label}"));
+                                Ok(())
+                            },
+                            |_guard| {
+                                let state = Arc::clone(&state);
+                                async move {
+                                    state
+                                        .lock()
+                                        .unwrap()
+                                        .timeline
+                                        .push(format!("apply_start:{label}"));
+                                    if apply_delay_ms > 0 {
+                                        tokio::time::sleep(std::time::Duration::from_millis(
+                                            apply_delay_ms,
+                                        ))
+                                        .await;
+                                    }
+                                    let mut s = state.lock().unwrap();
+                                    s.live_applied = Some(pref);
+                                    s.apply_order.push(label);
+                                    s.timeline.push(format!("apply_end:{label}"));
+                                    Ok(())
+                                }
+                            },
+                        )
+                        .await
+                    })
+                };
+
+            let t_a = spawn_save("A", MicIsolationPreference::On, 10);
+            let t_b = spawn_save("B", MicIsolationPreference::Off, 0);
+            t_a.await.unwrap().unwrap();
+            t_b.await.unwrap().unwrap();
+
+            let s = state.lock().unwrap();
+            assert_eq!(
+                s.persist_order, s.apply_order,
+                "round {round}: persist order {:?} diverged from apply order {:?} (timeline={:?})",
+                s.persist_order, s.apply_order, s.timeline
+            );
+            assert_eq!(
+                s.persisted, s.live_applied,
+                "round {round}: final persisted {:?} != final live_applied {:?}",
+                s.persisted, s.live_applied
+            );
+            // Verify strict non-interleaving: first save finishes apply_end BEFORE second persist!
+            let first = s.persist_order[0];
+            let second = s.persist_order[1];
+            assert_eq!(
+                s.timeline,
+                vec![
+                    format!("persist:{first}"),
+                    format!("apply_start:{first}"),
+                    format!("apply_end:{first}"),
+                    format!("persist:{second}"),
+                    format!("apply_start:{second}"),
+                    format!("apply_end:{second}"),
+                ],
+                "round {round}: concurrent preference saves interleaved!"
+            );
+            total_pairs += 1;
+        }
+        eprintln!(
+            "[Preference serialization] verified {total_pairs}/20 concurrent save pairs: 0 reorderings, 100% persisted==live_applied"
+        );
+    }
 }

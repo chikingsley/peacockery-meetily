@@ -175,6 +175,7 @@ function VoiceIsolationPopoverRow({
   isRecording,
   isolationBusy,
   micIsolationActive,
+  micIsolationExpectedActive,
   micIsolationOverride,
   micIsolationPref,
   selectedMicDevice,
@@ -187,6 +188,7 @@ function VoiceIsolationPopoverRow({
   isRecording: boolean;
   isolationBusy: boolean;
   micIsolationActive: boolean;
+  micIsolationExpectedActive: boolean;
   micIsolationOverride: boolean | null;
   micIsolationPref: MicIsolationPreference;
   selectedMicDevice: string | null;
@@ -213,13 +215,17 @@ function VoiceIsolationPopoverRow({
 
   const liveSubtitle =
     micIsolationOverride === null
-      ? micIsolationPref === "auto"
-        ? micIsolationActive
-          ? "Auto · Isolated for headset"
-          : "Auto · Open room"
+      ? micIsolationActive === micIsolationExpectedActive
+        ? micIsolationPref === "auto"
+          ? micIsolationActive
+            ? "Auto · Isolated for headset"
+            : "Auto · Open room"
+          : micIsolationActive
+            ? "Always on"
+            : "Off (open room)"
         : micIsolationActive
-          ? "Always on"
-          : "Off (open room)"
+          ? "Voice isolation on (saved setting not applied)"
+          : "Open room (saved setting not applied)"
       : micIsolationActive
         ? "On for this recording"
         : "Off for this recording (open room)";
@@ -305,6 +311,7 @@ function AudioSourcesPopoverBody({
   loadError,
   micError,
   micIsolationActive,
+  micIsolationExpectedActive,
   micIsolationOverride,
   micIsolationPref,
   popoverMicRef,
@@ -328,6 +335,7 @@ function AudioSourcesPopoverBody({
   loadError: string | null;
   micError: boolean;
   micIsolationActive: boolean;
+  micIsolationExpectedActive: boolean;
   micIsolationOverride: boolean | null;
   micIsolationPref: MicIsolationPreference;
   popoverMicRef: React.RefObject<HTMLDivElement | null>;
@@ -504,6 +512,7 @@ function AudioSourcesPopoverBody({
           isRecording={isRecording}
           isolationBusy={isolationBusy}
           micIsolationActive={micIsolationActive}
+          micIsolationExpectedActive={micIsolationExpectedActive}
           micIsolationOverride={micIsolationOverride}
           micIsolationPref={micIsolationPref}
           selectedMicDevice={selectedDevices.micDevice}
@@ -599,6 +608,7 @@ export function LiveAudioStrip({
   const {
     activeMicName,
     micIsolationActive,
+    micIsolationExpectedActive,
     micIsolationOverride,
     micUnavailable,
   } = useRecordingState();
@@ -858,6 +868,7 @@ export function LiveAudioStrip({
           loadError={loadError}
           micError={micError}
           micIsolationActive={micIsolationActive}
+          micIsolationExpectedActive={micIsolationExpectedActive}
           micIsolationOverride={micIsolationOverride}
           micIsolationPref={micIsolationPref}
           popoverMicRef={popoverMicRef}

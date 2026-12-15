@@ -92,7 +92,8 @@ const saveMicIsolationPrefMock = mock(
 
 const setRecordingMicIsolationMock = mock(async (enabled: boolean | null) => ({
   active: enabled ?? true,
-  override: enabled,
+  expected_active: enabled ?? true,
+  override_enabled: enabled,
 }));
 
 let micIsolationPref: MicIsolationPreference = "auto";
@@ -100,6 +101,7 @@ let micIsolationPref: MicIsolationPreference = "auto";
 const recordingState = {
   activeMicName: "Headset Microphone (Jabra Evolve2 65)" as string | null,
   micIsolationActive: true,
+  micIsolationExpectedActive: true,
   micIsolationOverride: null as boolean | null,
   micUnavailable: false,
 };
@@ -220,6 +222,7 @@ beforeEach(() => {
   popoverOnOpenChange = undefined;
   recordingState.activeMicName = "Headset Microphone (Jabra Evolve2 65)";
   recordingState.micIsolationActive = true;
+  recordingState.micIsolationExpectedActive = true;
   recordingState.micIsolationOverride = null;
   recordingState.micUnavailable = false;
   micIsolationPref = "auto";

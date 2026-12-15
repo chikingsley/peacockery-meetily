@@ -114,6 +114,8 @@ export interface RecordingState {
   mic_isolation_active?: boolean;
   /** Per-recording manual override; null means following the saved preference (Auto/On/Off). */
   mic_isolation_override?: boolean | null;
+  /** Expected voice isolation state for the saved preference, active mic, and override. */
+  mic_isolation_expected_active?: boolean;
   recording_duration: number | null;
   /** Present while a recording is running; absent once its stop has begun. */
   local_progress?: LocalProgress;
@@ -125,6 +127,7 @@ export type MicIsolationPreference = "auto" | "on" | "off";
 export interface MicIsolationState {
   active: boolean;
   override_enabled: boolean | null;
+  expected_active: boolean;
 }
 
 export interface RecordingPreferences {

@@ -7,7 +7,7 @@
 //!
 //! Samples are delivered as mono `f32` at [`SAMPLE_RATE`] Hz from a dedicated capture thread.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 #[cfg(windows)]
@@ -81,14 +81,25 @@ impl AppLoopbackCapture {
     /// When `on_topology_change` is provided, it is set to `true` (`Ordering::Release`) whenever
     /// an active render endpoint is added, removed, or disconnects/reconnects mid-session so
     /// downstream acoustic echo cancellation can reset its adaptive filter cleanly.
+    ///
+    /// When `active_capture_epoch` is provided, its value is `0` while paused/inactive/stopping
+    /// and a positive monotonic epoch while actively capturing; endpoint queues are cleared
+    /// whenever the epoch is `0` or changes so paused or prior-epoch audio never survives resume.
     pub fn start_system_excluding(
         pid: u32,
         on_topology_change: Option<Arc<AtomicBool>>,
+        active_capture_epoch: Option<Arc<AtomicU32>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<AppLoopbackCapture, AppLoopbackError> {
-        imp::Capture::start_system_excluding(pid, on_topology_change, on_samples, on_error)
-            .map(|inner| AppLoopbackCapture { _inner: inner })
+        imp::Capture::start_system_excluding(
+            pid,
+            on_topology_change,
+            active_capture_epoch,
+            on_samples,
+            on_error,
+        )
+        .map(|inner| AppLoopbackCapture { _inner: inner })
     }
 
     /// Stops the stream and joins the capture thread (consuming `self` drops it).
@@ -310,6 +321,82 @@ fn mix_endpoint_queues(
     }
 }
 
+/// Guards multi-endpoint loopback queues against leaking paused (`epoch == 0`) or prior-epoch
+/// (`epoch != last_epoch`) buffered audio across pause/resume boundaries.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Default)]
+pub(crate) struct EpochQueueGuard {
+    last_epoch: u32,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl EpochQueueGuard {
+    pub(crate) fn new(initial_epoch: u32) -> Self {
+        Self {
+            last_epoch: initial_epoch,
+        }
+    }
+
+    pub(crate) fn last_epoch(&self) -> u32 {
+        self.last_epoch
+    }
+
+    /// Synchronizes endpoint queues with `current_epoch` BEFORE draining WASAPI endpoints.
+    ///
+    /// Returns `true` iff newly drained samples may be enqueued (`current_epoch != 0`).
+    /// Hardware packets are still drained when this returns `false` so WASAPI ring buffers
+    /// never stall, while all queued samples are discarded immediately.
+    pub(crate) fn prepare_for_ingest(
+        &mut self,
+        current_epoch: u32,
+        queues: &mut [&mut std::collections::VecDeque<f32>],
+    ) -> bool {
+        if current_epoch == 0 {
+            for queue in queues.iter_mut() {
+                queue.clear();
+            }
+            self.last_epoch = 0;
+            return false;
+        }
+        if current_epoch != self.last_epoch {
+            for queue in queues.iter_mut() {
+                queue.clear();
+            }
+            self.last_epoch = current_epoch;
+        }
+        true
+    }
+
+    /// Mixes up to `frame_count` samples for `current_epoch` into `out`.
+    ///
+    /// Re-validates `current_epoch` after endpoint draining so a pause or epoch transition that
+    /// occurred mid-drain clears every endpoint queue immediately and outputs silence (`0.0`).
+    pub(crate) fn mix_for_epoch(
+        &mut self,
+        current_epoch: u32,
+        queues: &mut [&mut std::collections::VecDeque<f32>],
+        frame_count: usize,
+        out: &mut Vec<f32>,
+    ) {
+        if current_epoch == 0 {
+            for queue in queues.iter_mut() {
+                queue.clear();
+            }
+            self.last_epoch = 0;
+            out.clear();
+            out.resize(frame_count, 0.0);
+            return;
+        }
+        if current_epoch != self.last_epoch {
+            for queue in queues.iter_mut() {
+                queue.clear();
+            }
+            self.last_epoch = current_epoch;
+        }
+        mix_endpoint_queues(queues, frame_count, out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,6 +565,94 @@ mod tests {
         assert!(flag.load(Ordering::Acquire));
     }
 
+    #[test]
+    fn paused_and_prior_epoch_loopback_samples_never_survive_resume() {
+        use std::collections::VecDeque;
+
+        // Probe 1 (exact gpt-6.3-astra repro):
+        // Supply 1,440 paused samples (epoch 0), consume a 960-sample tick, then resume (epoch 2)
+        // with silence -> verify 0 paused samples (peak == 0.0) survive into the resumed block!
+        let mut guard = EpochQueueGuard::new(1);
+        let mut q1: VecDeque<f32> = VecDeque::new();
+        let mut q2: VecDeque<f32> = VecDeque::new();
+        let mut out = Vec::new();
+
+        // Pause starts (epoch 0): `prepare_for_ingest` rejects enqueueing drained samples.
+        let paused_tone: Vec<f32> = (0..1_440)
+            .map(|i| (std::f32::consts::TAU * 800.0 * i as f32 / SAMPLE_RATE as f32).sin() * 0.75)
+            .collect();
+        let admit_paused = {
+            let mut queues = [&mut q1, &mut q2];
+            guard.prepare_for_ingest(0, &mut queues)
+        };
+        assert!(!admit_paused, "epoch 0 must never admit drained samples");
+        if admit_paused {
+            q1.extend(paused_tone.iter().copied());
+        }
+        {
+            let mut queues = [&mut q1, &mut q2];
+            guard.mix_for_epoch(0, &mut queues, 960, &mut out);
+        }
+        assert_eq!(out.len(), 960);
+        assert!(q1.is_empty());
+
+        // Also test the worst-case race where 1,440 samples ALREADY entered `q1` right before
+        // `epoch` flipped to 0 (mid-drain pause) -> `mix_for_epoch(0)` must clear all 1,440
+        // samples so the remaining 480 cannot sit in `q1` and enter resumed epoch 2!
+        let mut guard_race = EpochQueueGuard::new(1);
+        let mut q_race: VecDeque<f32> = VecDeque::new();
+        assert!(guard_race.prepare_for_ingest(1, &mut [&mut q_race]));
+        q_race.extend(paused_tone.iter().copied());
+        assert_eq!(q_race.len(), 1_440);
+        // Pause happens before mix on that tick (epoch becomes 0).
+        guard_race.mix_for_epoch(0, &mut [&mut q_race], 960, &mut out);
+        let paused_tick_peak = out.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert_eq!(paused_tick_peak, 0.0);
+        assert_eq!(
+            q_race.len(),
+            0,
+            "epoch 0 mix must clear leftover 480 samples instead of leaving them queued"
+        );
+        // Now resume at epoch 2 with silence -> peak MUST be exact 0.0!
+        assert!(guard_race.prepare_for_ingest(2, &mut [&mut q_race]));
+        q_race.extend(std::iter::repeat_n(0.0f32, 960));
+        guard_race.mix_for_epoch(2, &mut [&mut q_race], 960, &mut out);
+        let resumed_peak = out.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+
+        // Probe 2 (direct epoch transition 1 -> 2, zero-tick pause):
+        // 1,440 samples enter during epoch 1, 960 are consumed leaving 480 queued, then a rapid
+        // pause+resume advances directly to epoch 2 -> leftover 480 epoch-1 samples are cleared!
+        let mut guard_direct = EpochQueueGuard::new(1);
+        let mut q_direct: VecDeque<f32> = VecDeque::new();
+        assert!(guard_direct.prepare_for_ingest(1, &mut [&mut q_direct]));
+        q_direct.extend(paused_tone.iter().copied());
+        guard_direct.mix_for_epoch(1, &mut [&mut q_direct], 960, &mut out);
+        assert_eq!(q_direct.len(), 480, "expected 480 queued epoch-1 remainder");
+        assert!(guard_direct.prepare_for_ingest(2, &mut [&mut q_direct]));
+        assert_eq!(
+            q_direct.len(),
+            0,
+            "epoch 1 -> 2 transition must clear queued epoch-1 remainder before ingest"
+        );
+        q_direct.extend(std::iter::repeat_n(0.0f32, 960));
+        guard_direct.mix_for_epoch(2, &mut [&mut q_direct], 960, &mut out);
+        let direct_resumed_peak = out.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+
+        // Probe 3 (normal active epoch continuity): samples within the same active epoch mix intact.
+        q_direct.extend(std::iter::repeat_n(0.4f32, 960));
+        guard_direct.mix_for_epoch(2, &mut [&mut q_direct], 960, &mut out);
+        let active_peak = out.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+
+        eprintln!(
+            "[Loopback pause-epoch guard] paused_tick_peak={paused_tick_peak:.8} \
+             resumed_peak={resumed_peak:.8} direct_1_to_2_peak={direct_resumed_peak:.8} \
+             active_peak={active_peak:.4}"
+        );
+        assert_eq!(resumed_peak, 0.0);
+        assert_eq!(direct_resumed_peak, 0.0);
+        assert!((active_peak - 0.4).abs() < 1e-6);
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn stubs_report_unsupported() {
@@ -485,7 +660,7 @@ mod tests {
         assert_eq!(find_process_tree_root("chrome.exe"), None);
         let result = AppLoopbackCapture::start(1, |_| {}, |_| {});
         assert!(matches!(result, Err(AppLoopbackError::Unsupported)));
-        let sys_result = AppLoopbackCapture::start_system_excluding(1, None, |_| {}, |_| {});
+        let sys_result = AppLoopbackCapture::start_system_excluding(1, None, None, |_| {}, |_| {});
         assert!(matches!(sys_result, Err(AppLoopbackError::Unsupported)));
     }
 }

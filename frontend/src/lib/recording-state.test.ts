@@ -105,7 +105,7 @@ describe("reconcileRecordingStateFromBackend", () => {
     expect(next.activeDuration).toBe(18);
   });
 
-  test("reconciles live mic isolation active state and override and clears them on idle", () => {
+  test("reconciles live mic isolation active, expected_active, and override and clears them on idle", () => {
     const isolatedBackend: BackendRecordingState = {
       active_duration: 5,
       active_mic_name: "Headset (Jabra Evolve 65 SE)",
@@ -114,8 +114,9 @@ describe("reconcileRecordingStateFromBackend", () => {
       is_recording: true,
       is_stopping: false,
       meeting_id: "meeting-iso-1",
-      mic_isolation_active: true,
-      mic_isolation_override: false,
+      mic_isolation_active: false,
+      mic_isolation_expected_active: true,
+      mic_isolation_override: null,
       recording_duration: 5,
     };
 
@@ -124,11 +125,13 @@ describe("reconcileRecordingStateFromBackend", () => {
       isolatedBackend
     );
 
-    expect(live.micIsolationActive).toBe(true);
-    expect(live.micIsolationOverride).toBe(false);
+    expect(live.micIsolationActive).toBe(false);
+    expect(live.micIsolationExpectedActive).toBe(true);
+    expect(live.micIsolationOverride).toBeNull();
 
     const idle = reconcileRecordingStateFromBackend(live, IDLE_BACKEND);
     expect(idle.micIsolationActive).toBe(false);
+    expect(idle.micIsolationExpectedActive).toBe(false);
     expect(idle.micIsolationOverride).toBeNull();
   });
 

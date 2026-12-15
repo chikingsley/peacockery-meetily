@@ -49,8 +49,13 @@ const VOICE_ISOLATION_OPTIONS: {
 export function RecordingTab() {
   const { preferences, setPreferences } = useRecordingPreferences();
 
-  const { isRecording, isStopping, micIsolationActive, micIsolationOverride } =
-    useRecordingState();
+  const {
+    isRecording,
+    isStopping,
+    micIsolationActive,
+    micIsolationExpectedActive,
+    micIsolationOverride,
+  } = useRecordingState();
 
   const { switchAudioDevices, switching } = useSwitchAudioDevices();
 
@@ -104,6 +109,7 @@ export function RecordingTab() {
       <VoiceIsolationSetting
         isRecording={isRecording && !isStopping}
         micIsolationActive={micIsolationActive}
+        micIsolationExpectedActive={micIsolationExpectedActive}
         micIsolationOverride={micIsolationOverride}
         disabled={isStopping}
         onSaved={(pref) =>
@@ -129,17 +135,21 @@ export function hasLiveMicIsolationMismatch({
   isRecording,
   micIsolationPref,
   micIsolationActive,
+  micIsolationExpectedActive,
   micIsolationOverride,
-  liveApplyFailed,
 }: {
   isRecording: boolean;
   micIsolationPref: MicIsolationPreference;
   micIsolationActive: boolean;
+  micIsolationExpectedActive: boolean;
   micIsolationOverride: boolean | null;
-  liveApplyFailed: boolean;
 }): boolean {
   if (!isRecording || micIsolationOverride !== null) {
     return false;
+  }
+
+  if (micIsolationActive !== micIsolationExpectedActive) {
+    return true;
   }
 
   if (micIsolationPref === "on" && !micIsolationActive) {
@@ -150,7 +160,7 @@ export function hasLiveMicIsolationMismatch({
     return true;
   }
 
-  return liveApplyFailed;
+  return false;
 }
 
 export function formatLiveMicIsolationStatus({
@@ -178,6 +188,7 @@ export function formatLiveMicIsolationStatus({
 export function VoiceIsolationSetting({
   isRecording,
   micIsolationActive,
+  micIsolationExpectedActive,
   micIsolationOverride,
   disabled,
   onSaved,
@@ -185,6 +196,7 @@ export function VoiceIsolationSetting({
 }: {
   isRecording: boolean;
   micIsolationActive: boolean;
+  micIsolationExpectedActive: boolean;
   micIsolationOverride: boolean | null;
   disabled: boolean;
   onSaved: (pref: MicIsolationPreference) => void;
@@ -192,18 +204,11 @@ export function VoiceIsolationSetting({
 }) {
   const { micIsolationPref, saveMicIsolationPref } = useConfig();
   const [saving, setSaving] = useState(false);
-  const [liveApplyFailed, setLiveApplyFailed] = useState(false);
-
-  useEffect(() => {
-    if (!isRecording || micIsolationOverride !== null) {
-      setLiveApplyFailed(false);
-    }
-  }, [isRecording, micIsolationOverride]);
 
   const liveMismatch = hasLiveMicIsolationMismatch({
     isRecording,
-    liveApplyFailed,
     micIsolationActive,
+    micIsolationExpectedActive,
     micIsolationOverride,
     micIsolationPref,
   });
@@ -217,13 +222,8 @@ export function VoiceIsolationSetting({
 
     try {
       await saveMicIsolationPref(next);
-      setLiveApplyFailed(false);
       onSaved(next);
     } catch (error) {
-      if (isRecording && micIsolationOverride === null) {
-        setLiveApplyFailed(true);
-      }
-
       onSyncPreferences();
       toast.error("Couldn’t update voice isolation", {
         description: errorMessage(error),

@@ -289,7 +289,30 @@ impl CaptureInner {
         (flushed, policy)
     }
 
-    fn process_resampled_and_emit(&self, mono: Vec<f32>) {
+    /// Drains any already-admitted pre-pause/pre-stop active-epoch tail when eligible
+    /// (`is_recording() && !is_discarding() && in_samples_epoch > 0`), then immediately resets
+    /// `rs` so no buffered input or FIR history can cross a pause, stop, or discard boundary.
+    fn drain_if_eligible_and_reset_locked(
+        &self,
+        rs: &mut ResamplerState,
+        deferred_errors: &mut Vec<AudioError>,
+    ) {
+        if self.state.is_recording() && !self.state.is_discarding() && rs.in_samples_epoch > 0 {
+            let (tail, policy) = self.drain_tail_locked(rs);
+            rs.reset(self.sample_rate, self.needs_resampling, 0);
+            if let Some(err) = self.try_send_chunk(tail, policy, true) {
+                deferred_errors.push(err);
+            }
+        } else if rs.has_buffered_state() {
+            rs.reset(self.sample_rate, self.needs_resampling, 0);
+        }
+    }
+
+    fn process_resampled_and_emit_with_hook(
+        &self,
+        mono: Vec<f32>,
+        before_epoch_read: impl FnOnce(),
+    ) {
         let mut deferred_errors: Vec<AudioError> = Vec::new();
         {
             let Ok(mut rs) = self.resampler.lock() else {
@@ -310,24 +333,15 @@ impl CaptureInner {
             // Re-check admission INSIDE the resampler mutex so no callback racing
             // `begin_stopping_save()` or `pause_recording()` can ever sneak samples into `rs`.
             if !self.state.is_admitting_capture() {
-                if self.state.is_recording()
-                    && !self.state.is_discarding()
-                    && rs.in_samples_epoch > 0
-                {
-                    let (tail, policy) = self.drain_tail_locked(&mut rs);
-                    rs.reset(self.sample_rate, self.needs_resampling, 0);
-                    if let Some(err) = self.try_send_chunk(tail, policy, true) {
-                        deferred_errors.push(err);
-                    }
-                } else if rs.has_buffered_state() {
-                    rs.reset(self.sample_rate, self.needs_resampling, 0);
-                }
+                self.drain_if_eligible_and_reset_locked(&mut rs, &mut deferred_errors);
             } else {
+                before_epoch_read();
                 let current_epoch = self.state.capture_epoch();
                 if current_epoch == 0 {
-                    if rs.has_buffered_state() {
-                        rs.reset(self.sample_rate, self.needs_resampling, 0);
-                    }
+                    // Pause or stop raced between `is_admitting_capture()` and `capture_epoch()`:
+                    // drain any already-admitted pre-pause/pre-stop tail BEFORE resetting `rs` so
+                    // buffered speech is never destroyed while `mono` is still rejected cleanly.
+                    self.drain_if_eligible_and_reset_locked(&mut rs, &mut deferred_errors);
                 } else {
                     if rs.epoch != current_epoch {
                         // Zero-callback pause/resume: finalize and flush the outgoing active epoch
@@ -414,30 +428,15 @@ impl CaptureInner {
             return;
         }
 
-        let deferred_error = {
+        let mut deferred_errors = Vec::new();
+        {
             let Ok(mut rs) = self.resampler.lock() else {
                 return;
             };
-            if !self.state.is_recording() || self.state.is_discarding() {
-                if rs.has_buffered_state() {
-                    rs.reset(self.sample_rate, self.needs_resampling, 0);
-                }
-                return;
-            }
-            if rs.in_samples_epoch == 0 {
-                if rs.has_buffered_state() {
-                    rs.reset(self.sample_rate, self.needs_resampling, 0);
-                }
-                return;
-            }
+            self.drain_if_eligible_and_reset_locked(&mut rs, &mut deferred_errors);
+        }
 
-            let (tail, policy) = self.drain_tail_locked(&mut rs);
-            // Clear state so a subsequent flush (or Drop after pause/explicit flush) is a no-op.
-            rs.reset(self.sample_rate, self.needs_resampling, 0);
-            self.try_send_chunk(tail, policy, true)
-        };
-
-        if let Some(err) = deferred_error {
+        for err in deferred_errors {
             self.state.report_error(err);
         }
     }
@@ -645,6 +644,19 @@ impl AudioCapture {
 
     /// Process one capture callback buffer.
     pub fn process_audio_data(&self, data: &[f32]) {
+        self.process_audio_data_internal(data, || {});
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_audio_data_with_before_epoch_hook(
+        &self,
+        data: &[f32],
+        before_epoch_read: impl FnOnce(),
+    ) {
+        self.process_audio_data_internal(data, before_epoch_read);
+    }
+
+    fn process_audio_data_internal(&self, data: &[f32], before_epoch_read: impl FnOnce()) {
         // Reject inactive, paused, or stopping-save callbacks BEFORE downmixing or feeding the
         // resampler so paused or post-stop audio can NEVER enter FIR filter history or the
         // pipeline. Any already-admitted pre-pause/pre-stop active tail flushes with pure
@@ -666,7 +678,8 @@ impl AudioCapture {
         };
 
         if self.inner.needs_resampling {
-            self.inner.process_resampled_and_emit(mono);
+            self.inner
+                .process_resampled_and_emit_with_hook(mono, before_epoch_read);
         } else if let Some(err) = self.inner.try_send_chunk(mono, None, false) {
             self.inner.state.report_error(err);
         }
@@ -1605,5 +1618,164 @@ mod resampler_lifecycle_tests {
                 "{rate}Hz raw multi-pause impulse offset {rel_err} exceeded {max_raw_err}"
             );
         }
+    }
+
+    #[test]
+    fn concurrent_pause_or_stop_between_admission_and_epoch_preserves_buffered_speech() {
+        // Finding 2 (HIGH) regression test:
+        // Deterministically exercises the exact race where a callback passes the inner
+        // `is_admitting_capture()` check inside `resampler` lock and then pause, stop, or discard
+        // mutates `RecordingState` right before `self.state.capture_epoch()` runs (returning `0`).
+        //
+        // Verified at BOTH 16 kHz (965-sample buffered tail) and 44.1 kHz (483-sample tail) for:
+        //   - pause: preserves exact 4,800 samples + pre-pause 95 ms impulse, rejects racing tone
+        //   - stop (`begin_stopping_save`): preserves exact 4,800 samples + pre-stop impulse, rejects racing tone
+        //   - discard (`begin_discarding`): flushes exact 0 tail samples and resets filter state
+        for &rate in &[16_000u32, 44_100] {
+            let pkt = (rate / 100) as usize;
+            let len_100ms = (rate as usize * 100) / 1000;
+            let imp_95ms = (rate as usize * 95) / 1000;
+            let racing_loud_tone: Vec<f32> = (0..pkt)
+                .map(|i| (std::f32::consts::TAU * 900.0 * i as f32 / rate as f32).sin() * 0.9)
+                .collect();
+
+            for &transition in &["pause", "stop", "discard"] {
+                let state = RecordingState::new();
+                state.start_recording().unwrap();
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                state.set_audio_sender(tx);
+
+                let capture = AudioCapture::new_with_isolation(
+                    Arc::new(AudioDevice::new(
+                        "Microphone (USB)".to_string(),
+                        HardwareDeviceType::Input,
+                    )),
+                    Arc::clone(&state),
+                    rate,
+                    1,
+                    DeviceType::Microphone,
+                    Arc::new(AtomicBool::new(false)),
+                );
+
+                // Feed 100 ms (= 4,800 @ 48 kHz) with an impulse at 95 ms sitting inside the
+                // resampler's buffered input/lookahead tail!
+                let mut speech = vec![0.0f32; len_100ms];
+                speech[imp_95ms] = 0.8;
+                for slice in speech.chunks(pkt) {
+                    capture.process_audio_data(slice);
+                }
+
+                // Drain pre-race emitted chunks so we can measure the exact flushed tail on discard
+                // vs total preserved samples on pause/stop.
+                let mut before_race = Vec::new();
+                while let Ok(c) = rx.try_recv() {
+                    before_race.extend_from_slice(&c.data);
+                }
+                let buffered_tail = 4_800usize.saturating_sub(before_race.len());
+                assert!(
+                    buffered_tail > 0,
+                    "{rate}Hz expected non-empty buffered tail before racing callback"
+                );
+
+                // Fire racing callback whose hook triggers pause/stop/discard BETWEEN
+                // `is_admitting_capture()` and `capture_epoch()`!
+                let state_for_hook = Arc::clone(&state);
+                capture.process_audio_data_with_before_epoch_hook(&racing_loud_tone, move || {
+                    match transition {
+                        "pause" => state_for_hook.pause_recording().unwrap(),
+                        "stop" => state_for_hook.begin_stopping_save(),
+                        "discard" => state_for_hook.begin_discarding(),
+                        _ => unreachable!(),
+                    }
+                });
+
+                // Even if drop/flush also runs after the race, total samples must stay exact.
+                if transition == "stop" {
+                    drop(capture);
+                    state.stop_recording();
+                } else {
+                    capture.flush();
+                    drop(capture);
+                }
+
+                let mut flushed_after_race = Vec::new();
+                while let Ok(c) = rx.try_recv() {
+                    flushed_after_race.extend_from_slice(&c.data);
+                }
+                let mut all_samples = before_race;
+                all_samples.extend_from_slice(&flushed_after_race);
+
+                eprintln!(
+                    "[Concurrent {transition} race {rate}Hz] buffered_tail={buffered_tail} \
+                     flushed_after_race={} total_samples={}",
+                    flushed_after_race.len(),
+                    all_samples.len()
+                );
+
+                if transition == "discard" {
+                    assert_eq!(
+                        flushed_after_race.len(),
+                        0,
+                        "{rate}Hz discard race must flush exact 0 tail samples"
+                    );
+                } else {
+                    assert_eq!(
+                        all_samples.len(),
+                        4_800,
+                        "{rate}Hz concurrent {transition} destroyed buffered tail (got {} instead of 4800)",
+                        all_samples.len()
+                    );
+                    let tail_peak = all_samples[4_400..]
+                        .iter()
+                        .map(|s| s.abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        tail_peak > 0.35,
+                        "{rate}Hz concurrent {transition} lost 95 ms speech impulse in tail (peak={tail_peak})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chrome_audio_capture_errors_emit_generation_tagged_stream_error_event() {
+        // Finding 1 (MEDIUM) regression test:
+        // Chrome `AudioCapture` with an attached error sender MUST emit `StreamErrorEvent` tagged
+        // with its immutable `ErrorProvenance::StreamGeneration(gen)` via `report_source_ended`
+        // (matching `SystemStream::open` for `SystemSource::ChromeApp`!).
+        use crate::audio::recording_state::ErrorProvenance;
+        use crate::audio::stream::CHROME_APP_DEVICE;
+
+        let state = RecordingState::new();
+        let (err_tx, mut err_rx) = mpsc::unbounded_channel();
+        let mut capture = AudioCapture::new(
+            Arc::new(AudioDevice::new(
+                CHROME_APP_DEVICE.to_string(),
+                HardwareDeviceType::Output,
+            )),
+            Arc::clone(&state),
+            app_loopback::SAMPLE_RATE,
+            1,
+            DeviceType::System,
+        );
+        let expected_gen = capture.generation();
+        capture.set_error_sender(err_tx);
+        let on_error = capture.clone();
+
+        on_error.report_source_ended("process 4242 exited");
+
+        let event = err_rx
+            .try_recv()
+            .expect("Chrome capture error must route through generation-validated error channel");
+        eprintln!(
+            "[Chrome error provenance] expected_gen={expected_gen} received_provenance={:?} message={:?}",
+            event.provenance, event.message
+        );
+        assert_eq!(
+            event.provenance,
+            ErrorProvenance::StreamGeneration(expected_gen)
+        );
+        assert_eq!(event.message, "process 4242 exited");
     }
 }

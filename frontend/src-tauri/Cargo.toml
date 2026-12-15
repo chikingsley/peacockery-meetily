@@ -68,3 +68,4 @@ keyring = { version = "3.6.3", features = ["linux-native"] }
 
 [dev-dependencies]
 hound = "3.5"
+tokio = { workspace = true, features = ["test-util"] }

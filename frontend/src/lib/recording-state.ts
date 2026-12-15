@@ -25,6 +25,8 @@ export interface RecordingStateSnapshot {
   activeMicName: string | null;
   /** True when close-mic voice isolation is currently active on the live mic stream. */
   micIsolationActive: boolean;
+  /** Expected voice isolation state computed by the backend for the saved preference + active mic + override. */
+  micIsolationExpectedActive: boolean;
   /** Per-recording manual override; null means following the saved preference (Auto/On/Off). */
   micIsolationOverride: boolean | null;
   /** True when capture has no working microphone and is waiting for one to reconnect. */
@@ -47,6 +49,7 @@ export const INITIAL_RECORDING_STATE: RecordingStateSnapshot = {
   isRecording: false,
   meetingId: null,
   micIsolationActive: false,
+  micIsolationExpectedActive: false,
   micIsolationOverride: null,
   micUnavailable: false,
   recordingDuration: null,
@@ -88,6 +91,7 @@ function isSameSnapshot(
     prev.isRecording === next.isRecording &&
     prev.meetingId === next.meetingId &&
     prev.micIsolationActive === next.micIsolationActive &&
+    prev.micIsolationExpectedActive === next.micIsolationExpectedActive &&
     prev.micIsolationOverride === next.micIsolationOverride &&
     prev.micUnavailable === next.micUnavailable &&
     prev.status === next.status &&
@@ -144,6 +148,12 @@ export function reconcileRecordingStateFromBackend(
     ? (backend.mic_isolation_active ?? prev.micIsolationActive)
     : false;
 
+  const nextMicIsolationExpectedActive = backend.is_recording
+    ? (backend.mic_isolation_expected_active ??
+      backend.mic_isolation_active ??
+      prev.micIsolationExpectedActive)
+    : false;
+
   const nextMicIsolationOverride = backend.is_recording
     ? backend.mic_isolation_override === undefined
       ? prev.micIsolationOverride
@@ -160,6 +170,7 @@ export function reconcileRecordingStateFromBackend(
     isRecording: backend.is_recording,
     meetingId: nextMeetingId,
     micIsolationActive: nextMicIsolationActive,
+    micIsolationExpectedActive: nextMicIsolationExpectedActive,
     micIsolationOverride: nextMicIsolationOverride,
     micUnavailable: nextMicUnavailable,
     recordingDuration: backend.recording_duration,
@@ -200,6 +211,7 @@ export function applyRecordingStoppedEvent(
     isRecording: false,
     meetingId: null,
     micIsolationActive: false,
+    micIsolationExpectedActive: false,
     micIsolationOverride: null,
     micUnavailable: false,
     recordingDuration: null,
