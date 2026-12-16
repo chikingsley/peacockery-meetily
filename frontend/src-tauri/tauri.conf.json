@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Peacockery Meetily",
-  "version": "0.6.58",
+  "version": "0.6.59",
   "identifier": "studio.peacockery.meetily",
   "build": {
     "frontendDist": "../out",
