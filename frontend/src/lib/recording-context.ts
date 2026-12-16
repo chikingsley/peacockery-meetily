@@ -5,7 +5,7 @@ import type {
   RecordingMode,
 } from "@/types/voice";
 
-export const PHOENIX_TIME_ZONE = "America/Phoenix";
+const PHOENIX_TIME_ZONE = "America/Phoenix";
 
 export const CALL_OUTCOME_LABELS = {
   conversation: "Spoke with contact",

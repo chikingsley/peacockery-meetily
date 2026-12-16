@@ -16,7 +16,7 @@ import type { StatusByChannel } from "@/lib/live-transcript";
 import { languageLabel, modelLabel } from "@/lib/voice-models";
 import type { LiveTranscriptionStatus, LocalProgress } from "@/types/voice";
 
-export type HealthSeverity = "healthy" | "muted" | "warning" | "error";
+type HealthSeverity = "healthy" | "muted" | "warning" | "error";
 
 export interface RecordingHealthSummary {
   severity: HealthSeverity;

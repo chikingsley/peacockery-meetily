@@ -44,25 +44,6 @@ export interface VoiceprintEntry {
   voiceprint: number[];
 }
 
-export interface SyncedVoiceprintSample {
-  source_id: string;
-  source_kind: string;
-  speaker_label: string;
-  speaker_name: string;
-  speech_seconds: number;
-  updated_at?: string | null;
-  embedding: number[];
-}
-
-export interface SyncedVoiceprintsFile {
-  namespace?: string | null;
-  model: string;
-  updated_at?: string | null;
-  speaker_count: number;
-  sample_count: number;
-  samples: SyncedVoiceprintSample[];
-}
-
 export interface StoredVoiceprintRow {
   speaker_name: string;
   model?: string;
@@ -211,77 +192,6 @@ export function canonicalPersonName(
   }
 
   return cleaned;
-}
-
-/** Validate and normalize a SyncedVoiceprintsFile payload from JSON. */
-export function parseSyncedVoiceprintsFile(raw: unknown): SyncedVoiceprintsFile {
-  if (!raw || typeof raw !== "object") {
-    throw new Error("Voiceprints file must be a JSON object.");
-  }
-  const obj = raw as Record<string, unknown>;
-  if (typeof obj.model !== "string" || !obj.model.trim()) {
-    throw new Error("Voiceprints file is missing a valid model name.");
-  }
-  if (!Array.isArray(obj.samples)) {
-    throw new Error("Voiceprints file is missing a samples array.");
-  }
-
-  const samples: SyncedVoiceprintSample[] = [];
-  for (const item of obj.samples) {
-    if (!item || typeof item !== "object") {
-      continue;
-    }
-    const s = item as Record<string, unknown>;
-    if (
-      typeof s.source_id !== "string" ||
-      typeof s.speaker_name !== "string" ||
-      !Array.isArray(s.embedding) ||
-      s.embedding.length === 0
-    ) {
-      continue;
-    }
-    const embedding = s.embedding.filter(
-      (n): n is number => typeof n === "number" && Number.isFinite(n)
-    );
-    if (embedding.length !== s.embedding.length) {
-      continue;
-    }
-    samples.push({
-      source_id: s.source_id,
-      source_kind:
-        typeof s.source_kind === "string" && s.source_kind
-          ? s.source_kind
-          : "synced",
-      speaker_label:
-        typeof s.speaker_label === "string" && s.speaker_label
-          ? s.speaker_label
-          : s.speaker_name,
-      speaker_name: s.speaker_name.trim(),
-      speech_seconds:
-        typeof s.speech_seconds === "number" && Number.isFinite(s.speech_seconds)
-          ? s.speech_seconds
-          : 0,
-      updated_at: typeof s.updated_at === "string" ? s.updated_at : null,
-      embedding,
-    });
-  }
-
-  const uniqueSpeakers = new Set(
-    samples.map((s) => s.speaker_name.toLowerCase())
-  );
-
-  return {
-    namespace: typeof obj.namespace === "string" ? obj.namespace : null,
-    model: obj.model.trim(),
-    updated_at: typeof obj.updated_at === "string" ? obj.updated_at : null,
-    speaker_count:
-      typeof obj.speaker_count === "number"
-        ? obj.speaker_count
-        : uniqueSpeakers.size,
-    sample_count:
-      typeof obj.sample_count === "number" ? obj.sample_count : samples.length,
-    samples,
-  };
 }
 
 // ---------------------------------------------------------------------------

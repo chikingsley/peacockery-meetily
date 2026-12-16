@@ -43,7 +43,7 @@ function normalizeDraftUrlForComparison(
   }
 }
 
-export function notifyWorkspaceChanged(): void {
+function notifyWorkspaceChanged(): void {
   clearWorkspaceContactsCache();
 
   if (typeof window !== "undefined") {

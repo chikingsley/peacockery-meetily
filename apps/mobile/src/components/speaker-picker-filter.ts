@@ -13,7 +13,7 @@ import type { VoiceprintSummary } from "../db/voiceprint-db";
 import { filterPhoneContacts, type PhoneContact } from "../services/contacts";
 import { filterWorkspaceContacts } from "../services/workspace-sync";
 
-export interface MeetingSpeakerOption {
+interface MeetingSpeakerOption {
   name: string;
   badge: "Suggested" | "You" | "Invitee" | "In meeting";
 }

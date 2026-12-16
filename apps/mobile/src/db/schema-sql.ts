@@ -70,7 +70,7 @@ export function withSerializedTransaction<T>(
   });
 }
 
-export const VOICEPRINTS_TABLE_SQL = `
+const VOICEPRINTS_TABLE_SQL = `
   CREATE TABLE IF NOT EXISTS voiceprints (
     id TEXT PRIMARY KEY NOT NULL,
     speaker_name TEXT NOT NULL,
@@ -94,7 +94,7 @@ export const VOICEPRINTS_TABLE_SQL = `
   );
 `;
 
-export const VOICEPRINTS_INDEXES_SQL = `
+const VOICEPRINTS_INDEXES_SQL = `
   CREATE INDEX IF NOT EXISTS idx_voiceprints_speaker
     ON voiceprints (speaker_name);
   CREATE INDEX IF NOT EXISTS idx_voiceprints_namespace
@@ -109,7 +109,7 @@ export const VOICEPRINTS_INDEXES_SQL = `
     ON voiceprints (owner_scope, namespace, pending_upload);
 `;
 
-export const VOICEPRINT_CLOUD_TABLES_SQL = `
+const VOICEPRINT_CLOUD_TABLES_SQL = `
   CREATE TABLE IF NOT EXISTS voiceprint_speakers (
     owner_scope TEXT NOT NULL DEFAULT '',
     id TEXT NOT NULL,
@@ -171,7 +171,7 @@ export const VOICEPRINT_CLOUD_TABLES_SQL = `
   );
 `;
 
-export const TRANSCRIPTS_RAW_SPEAKER_BACKFILL_SQL =
+const TRANSCRIPTS_RAW_SPEAKER_BACKFILL_SQL =
   "UPDATE transcripts SET raw_speaker = speaker WHERE raw_speaker IS NULL";
 
 const REQUIRED_VOICEPRINT_COLUMNS = [
@@ -204,7 +204,7 @@ const EXPECTED_VOICEPRINT_UNIQUE_COLS = [
   "speaker_label",
 ] as const;
 
-export async function ensureTableColumns(
+async function ensureTableColumns(
   db: SqliteDatabaseLike,
   tableName: string,
   columns: readonly { name: string; definition: string }[]
@@ -468,7 +468,7 @@ async function migrateVoiceprintSyncStateTable(
   }
 }
 
-export const INITIAL_TABLES_SQL = `
+const INITIAL_TABLES_SQL = `
   PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
 
@@ -518,7 +518,7 @@ export const INITIAL_TABLES_SQL = `
   );
 `;
 
-export const TRANSCRIPTS_INDEXES_SQL = `
+const TRANSCRIPTS_INDEXES_SQL = `
   CREATE INDEX IF NOT EXISTS idx_transcripts_meeting_order
     ON transcripts (meeting_id, source, audio_start_time, sequence);
 `;

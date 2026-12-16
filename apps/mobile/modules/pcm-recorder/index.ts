@@ -80,5 +80,3 @@ export async function packSpeakerSegmentsWavBase64(
     totalSeconds: res.totalSeconds,
   };
 }
-
-export { base64ToUint8Array } from "./base64";

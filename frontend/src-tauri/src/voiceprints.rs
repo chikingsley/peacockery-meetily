@@ -40,7 +40,6 @@ pub const VOICEPRINT_MODEL: &str = "wespeaker-samresnet100-vb2";
 pub const DEFAULT_VOICEPRINT_NAMESPACE: &str = "default";
 pub const EVIDENCE_PREFIX: &str = "Voiceprint match";
 pub const EVENT_SPEAKER_NAMES_UPDATED: &str = "speaker-names-updated";
-pub const SYNCED_VOICEPRINTS_FILE: &str = "synced-voiceprints.json";
 
 const CLOUD_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const CLOUD_SYNC_RETRY_INTERVAL: Duration = Duration::from_secs(60);
@@ -134,34 +133,6 @@ pub struct EnrolledSpeakerSummary {
     pub name: String,
     pub meetings: usize,
     pub total_speech_seconds: f64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SyncedVoiceprintsFile {
-    #[serde(default)]
-    pub namespace: Option<String>,
-    pub model: String,
-    #[serde(default)]
-    pub updated_at: Option<String>,
-    #[serde(default)]
-    pub speaker_count: usize,
-    #[serde(default)]
-    pub sample_count: usize,
-    #[serde(default)]
-    pub samples: Vec<SyncedVoiceprintSample>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SyncedVoiceprintSample {
-    pub source_id: String,
-    pub source_kind: String,
-    pub speaker_label: String,
-    pub speaker_name: String,
-    #[serde(default)]
-    pub speech_seconds: f64,
-    #[serde(default)]
-    pub updated_at: Option<String>,
-    pub embedding: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -812,43 +783,15 @@ fn pack_speakers_to_wav_b64(
 // Synced gallery helpers & database helpers (gallery, samples, suggestions, meeting turns)
 // ---------------------------------------------------------------------------
 
-pub fn synced_voiceprints_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_data_dir()
-        .ok()
-        .map(|dir| dir.join(SYNCED_VOICEPRINTS_FILE))
-}
-
-fn read_legacy_synced_namespace(path: &Path) -> Option<String> {
-    #[derive(Deserialize)]
-    struct LegacyNamespace {
-        #[serde(default)]
-        namespace: Option<String>,
-    }
-    let bytes = std::fs::read(path).ok()?;
-    let parsed: LegacyNamespace = serde_json::from_slice(&bytes).ok()?;
-    parsed
-        .namespace
-        .map(|s| s.trim().to_string())
-        .filter(|s| crate::voice::settings::is_valid_voiceprint_namespace(s))
-}
-
 /// Resolve the active voiceprint namespace:
 /// 1. Explicit `VoiceSettings.voiceprint_namespace` when set and valid.
-/// 2. Legacy `synced-voiceprints.json` `namespace` field if present on disk.
-/// 3. Generic `"default"`.
-pub fn resolve_voiceprint_namespace(
-    configured: Option<&str>,
-    synced_path: Option<&Path>,
-) -> String {
+/// 2. Generic `"default"`.
+pub fn resolve_voiceprint_namespace(configured: Option<&str>) -> String {
     if let Some(ns) = configured
         .map(str::trim)
         .filter(|s| crate::voice::settings::is_valid_voiceprint_namespace(s))
     {
         return ns.to_string();
-    }
-    if let Some(legacy_ns) = synced_path.and_then(read_legacy_synced_namespace) {
-        return legacy_ns;
     }
     DEFAULT_VOICEPRINT_NAMESPACE.to_string()
 }
@@ -895,8 +838,7 @@ fn active_owner_scope(app: &AppHandle) -> String {
 
 fn active_namespace(app: &AppHandle) -> String {
     let configured = app.state::<VoiceService>().settings().voiceprint_namespace;
-    let synced_path = synced_voiceprints_path(app);
-    resolve_voiceprint_namespace(configured.as_deref(), synced_path.as_deref())
+    resolve_voiceprint_namespace(configured.as_deref())
 }
 
 fn map_local_to_cloud_source_kind(source: &str) -> &str {
@@ -909,52 +851,6 @@ fn map_local_to_cloud_source_kind(source: &str) -> &str {
 
 fn parse_aliases_json(raw: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
-}
-
-fn load_synced_voiceprints(path: &Path, expected_namespace: &str) -> Option<SyncedVoiceprintsFile> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            log::warn!(
-                "Unable to read synced voiceprints at {}: {e}",
-                path.display()
-            );
-            return None;
-        }
-    };
-    match serde_json::from_slice::<SyncedVoiceprintsFile>(&bytes) {
-        Ok(parsed) if parsed.model != VOICEPRINT_MODEL => {
-            log::debug!(
-                "Ignoring synced voiceprints with model '{}' (expected '{VOICEPRINT_MODEL}')",
-                parsed.model
-            );
-            None
-        }
-        Ok(parsed) => {
-            let file_ns = parsed
-                .namespace
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if file_ns != Some(expected_namespace) {
-                log::debug!(
-                    "Ignoring legacy synced voiceprints for namespace {:?} (active namespace is '{}')",
-                    file_ns,
-                    expected_namespace
-                );
-                return None;
-            }
-            Some(parsed)
-        }
-        Err(e) => {
-            log::warn!(
-                "Unable to parse synced voiceprints at {}: {e}",
-                path.display()
-            );
-            None
-        }
-    }
 }
 
 fn map_synced_source_kind(source_kind: &str) -> (&str, bool) {
@@ -1030,18 +926,10 @@ pub async fn build_enrolled_gallery(
     pool: &SqlitePool,
     self_canonical: Option<&str>,
     exclude_meeting_id: Option<&str>,
-    synced_path: Option<&Path>,
 ) -> Result<Vec<VoiceprintEntry>, String> {
-    let namespace = resolve_voiceprint_namespace(None, synced_path);
-    build_enrolled_gallery_for_namespace(
-        pool,
-        "",
-        &namespace,
-        self_canonical,
-        exclude_meeting_id,
-        synced_path,
-    )
-    .await
+    let namespace = resolve_voiceprint_namespace(None);
+    build_enrolled_gallery_for_namespace(pool, "", &namespace, self_canonical, exclude_meeting_id)
+        .await
 }
 
 pub async fn build_enrolled_gallery_for_namespace(
@@ -1050,7 +938,6 @@ pub async fn build_enrolled_gallery_for_namespace(
     namespace: &str,
     self_canonical: Option<&str>,
     exclude_meeting_id: Option<&str>,
-    synced_path: Option<&Path>,
 ) -> Result<Vec<VoiceprintEntry>, String> {
     let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT meeting_id, source, speaker_label, speaker_name, embedding_json
@@ -1130,69 +1017,29 @@ pub async fn build_enrolled_gallery_for_namespace(
     .await
     .map_err(|e| e.to_string())?;
 
-    let synced_with_cloud = has_cloud_sync_state(pool, owner_scope, namespace).await?;
-
-    if !cloud_rows.is_empty() {
-        for (source_id, source_kind, speaker_label, speaker_name, emb_json) in cloud_rows {
-            let (mapped_source, is_final) = map_synced_source_kind(&source_kind);
-            if local_keys.contains(&(source_id.clone(), mapped_source.to_string(), speaker_label)) {
-                continue;
-            }
-            if mapped_source == "live"
-                && local_meeting_sources.contains(&(source_id.clone(), "final".to_string()))
-            {
-                continue;
-            }
-            if exclude_meeting_id.is_some_and(|ex| ex == source_id) {
-                continue;
-            }
-            let Some(name) = canonical_person_name(&speaker_name, self_canonical) else {
-                continue;
-            };
-            let Ok(vec) = serde_json::from_str::<Vec<f32>>(&emb_json) else {
-                continue;
-            };
-            if !is_valid_embedding(&vec) {
-                continue;
-            }
-            insert_sample(&mut by_person, name, source_id, is_final, vec);
+    for (source_id, source_kind, speaker_label, speaker_name, emb_json) in cloud_rows {
+        let (mapped_source, is_final) = map_synced_source_kind(&source_kind);
+        if local_keys.contains(&(source_id.clone(), mapped_source.to_string(), speaker_label)) {
+            continue;
         }
-    } else if !synced_with_cloud {
-        if let Some(synced) = synced_path.and_then(|p| load_synced_voiceprints(p, namespace)) {
-            // Legacy fallback only before cloud sync has initialized this namespace and only when file.namespace matches.
-            for sample in synced.samples {
-                let (mapped_source, is_final) = map_synced_source_kind(&sample.source_kind);
-                if local_keys.contains(&(
-                    sample.source_id.clone(),
-                    mapped_source.to_string(),
-                    sample.speaker_label.clone(),
-                )) {
-                    continue;
-                }
-                if mapped_source == "live"
-                    && local_meeting_sources
-                        .contains(&(sample.source_id.clone(), "final".to_string()))
-                {
-                    continue;
-                }
-                if exclude_meeting_id.is_some_and(|ex| ex == sample.source_id) {
-                    continue;
-                }
-                let Some(name) = canonical_person_name(&sample.speaker_name, self_canonical) else {
-                    continue;
-                };
-                if !is_valid_embedding(&sample.embedding) {
-                    continue;
-                }
-                insert_sample(
-                    &mut by_person,
-                    name,
-                    sample.source_id,
-                    is_final,
-                    sample.embedding,
-                );
-            }
+        if mapped_source == "live"
+            && local_meeting_sources.contains(&(source_id.clone(), "final".to_string()))
+        {
+            continue;
         }
+        if exclude_meeting_id.is_some_and(|ex| ex == source_id) {
+            continue;
+        }
+        let Some(name) = canonical_person_name(&speaker_name, self_canonical) else {
+            continue;
+        };
+        let Ok(vec) = serde_json::from_str::<Vec<f32>>(&emb_json) else {
+            continue;
+        };
+        if !is_valid_embedding(&vec) {
+            continue;
+        }
+        insert_sample(&mut by_person, name, source_id, is_final, vec);
     }
 
     let mut gallery = Vec::new();
@@ -2180,11 +2027,10 @@ async fn push_pending_local_samples(
     push_pending_rows(pool, client, owner_scope, namespace, pending).await
 }
 
-/// Pull cloud voiceprint deltas via snapshot-pinned `page_token` / `next_page_token` pagination
-/// (with legacy `next_revision` fallback when `next_page_token` is absent), bounded HTTP 409
-/// restart on concurrent gallery mutations, atomic post-walk SQLite commit with final-page cursor
-/// advance and full-sync pruning, and upload of durable `sync_state = 'pending'` local samples in
-/// chunks <= 100.
+/// Pull cloud voiceprint deltas via snapshot-pinned `page_token` / `next_page_token` pagination,
+/// bounded HTTP 409 restart on concurrent gallery mutations, atomic post-walk SQLite commit with
+/// final-page cursor advance and full-sync pruning, and upload of durable `sync_state = 'pending'`
+/// local samples in chunks <= 100.
 pub async fn sync_cloud_voiceprints(
     pool: &SqlitePool,
     client: &VoiceClient,
@@ -2226,7 +2072,6 @@ pub async fn sync_cloud_voiceprints(
     let mut terminal_cursor_revision = initial_since_revision.unwrap_or(0);
 
     for attempt in 0..MAX_SNAPSHOT_RESTARTS {
-        let mut page_since_revision = initial_since_revision;
         let mut page_token: Option<String> = None;
         let mut seen_page_tokens: HashSet<String> = HashSet::new();
         let mut collected_pages: Vec<peacockery_voice::VoiceprintGalleryResponse> = Vec::new();
@@ -2239,7 +2084,7 @@ pub async fn sync_cloud_voiceprints(
                 .get_gallery(&GalleryQuery {
                     namespace: Some(namespace.to_string()),
                     since: None,
-                    since_revision: page_since_revision,
+                    since_revision: initial_since_revision,
                     page_token: page_token.clone(),
                     limit: Some(CLOUD_SYNC_PAGE_LIMIT),
                     include_deleted: Some(include_deleted),
@@ -2324,7 +2169,6 @@ pub async fn sync_cloud_voiceprints(
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(str::to_string);
-            let next_revision = gallery.next_revision;
             let page_cursor_revision = gallery.cursor_revision;
 
             collected_pages.push(gallery);
@@ -2366,32 +2210,19 @@ pub async fn sync_cloud_voiceprints(
                 break;
             }
 
-            if let Some(token) = next_page_token {
-                if !seen_page_tokens.insert(token.clone()) {
-                    return Err(
-                        "Voiceprint gallery pagination returned a duplicate next_page_token."
-                            .to_string(),
-                    );
-                }
-                page_token = Some(token);
-                continue;
-            }
-
-            let Some(next_rev) = next_revision else {
+            let Some(token) = next_page_token else {
                 return Err(
-                    "Voiceprint gallery pagination failed to advance (missing next_page_token and next_revision)."
+                    "Voiceprint gallery pagination failed to advance (missing next_page_token)."
                         .to_string(),
                 );
             };
-            if let Some(prev) = page_since_revision {
-                if next_rev <= prev {
-                    return Err(format!(
-                        "Voiceprint gallery pagination failed to advance at revision {next_rev}."
-                    ));
-                }
+            if !seen_page_tokens.insert(token.clone()) {
+                return Err(
+                    "Voiceprint gallery pagination returned a duplicate next_page_token."
+                        .to_string(),
+                );
             }
-            page_since_revision = Some(next_rev);
-            page_token = None;
+            page_token = Some(token);
         }
 
         if should_restart_for_snapshot_conflict {
@@ -2537,7 +2368,6 @@ pub async fn list_merged_voiceprint_speakers(
     owner_scope: &str,
     namespace: &str,
     self_canonical: Option<&str>,
-    synced_path: Option<&Path>,
 ) -> Result<Vec<VoiceprintSpeakerItem>, String> {
     type CloudSpeakerRow = (
         String,
@@ -2579,9 +2409,6 @@ pub async fn list_merged_voiceprint_speakers(
     .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let synced_with_cloud = has_cloud_sync_state(pool, owner_scope, namespace).await?;
-    let has_cloud_cache =
-        !cloud_speakers.is_empty() || !cloud_slots_rows.is_empty() || synced_with_cloud;
     let cloud_slots: HashSet<(String, String, String)> = cloud_slots_rows.into_iter().collect();
 
     let mut items: Vec<VoiceprintSpeakerItem> = Vec::new();
@@ -2644,9 +2471,7 @@ pub async fn list_merged_voiceprint_speakers(
     .await
     .map_err(|e| e.to_string())?;
 
-    let mut local_keys: HashSet<(String, String, String)> = HashSet::new();
     for (mid, source, speaker_label, raw_name, secs, updated_at) in local_rows {
-        local_keys.insert((mid.clone(), source.clone(), speaker_label.clone()));
         let Some(name) = canonical_person_name(&raw_name, self_canonical) else {
             continue;
         };
@@ -2689,53 +2514,6 @@ pub async fn list_merged_voiceprint_speakers(
                 source: "local".to_string(),
                 updated_at: Some(updated_at),
             });
-        }
-    }
-
-    if !has_cloud_cache {
-        if let Some(synced) = synced_path.and_then(|p| load_synced_voiceprints(p, namespace)) {
-            for sample in synced.samples {
-                if !is_valid_embedding(&sample.embedding) {
-                    continue;
-                }
-                let Some(name) = canonical_person_name(&sample.speaker_name, self_canonical) else {
-                    continue;
-                };
-                let (mapped_source, _) = map_synced_source_kind(&sample.source_kind);
-                if local_keys.contains(&(
-                    sample.source_id,
-                    mapped_source.to_string(),
-                    sample.speaker_label,
-                )) {
-                    continue;
-                }
-                let key = name.to_lowercase();
-                if let Some(&idx) = name_to_idx.get(&key) {
-                    let item = &mut items[idx];
-                    item.sample_count += 1;
-                    item.speech_seconds =
-                        ((item.speech_seconds + sample.speech_seconds) * 10.0).round() / 10.0;
-                } else {
-                    let idx = items.len();
-                    name_to_idx.insert(key, idx);
-                    items.push(VoiceprintSpeakerItem {
-                        id: None,
-                        display_name: name,
-                        aliases: Vec::new(),
-                        email: None,
-                        company: None,
-                        phone: None,
-                        contact_ref: None,
-                        notes: None,
-                        revision: 0,
-                        sample_count: 1,
-                        speech_seconds: (sample.speech_seconds * 10.0).round() / 10.0,
-                        namespace: namespace.to_string(),
-                        source: "legacy".to_string(),
-                        updated_at: sample.updated_at.or_else(|| synced.updated_at.clone()),
-                    });
-                }
-            }
         }
     }
 
@@ -3615,7 +3393,6 @@ pub async fn handle_speaker_renamed_slot(
 }
 
 /// Identify unnamed speakers in `meeting_id` for `source` ('live' or 'final').
-#[allow(clippy::too_many_arguments)]
 pub async fn identify_meeting(
     pool: &SqlitePool,
     client: &VoiceClient,
@@ -3623,7 +3400,6 @@ pub async fn identify_meeting(
     source: &str,
     self_canonical: Option<&str>,
     namespace: &str,
-    synced_path: Option<&Path>,
     is_live_probe: bool,
 ) -> Result<IdentifySummary, String> {
     let Some(meeting) = MeetingsRepository::get(pool, meeting_id)
@@ -3746,7 +3522,6 @@ pub async fn identify_meeting(
             namespace,
             self_canonical,
             Some(meeting_id),
-            synced_path,
         )
         .await?;
         let available_gallery: Vec<VoiceprintEntry> = full_gallery
@@ -4014,7 +3789,6 @@ pub fn spawn_on_speaker_renamed(
         }
 
         // Re-check unnamed speakers in the same meeting (unlocks 2-speaker elimination & newly enrolled voices).
-        let synced_path = synced_voiceprints_path(&app);
         for src in ["final", "live"] {
             if let Ok(summary) = identify_meeting(
                 &pool,
@@ -4023,7 +3797,6 @@ pub fn spawn_on_speaker_renamed(
                 src,
                 self_name.as_deref(),
                 &namespace,
-                synced_path.as_deref(),
                 false,
             )
             .await
@@ -4044,7 +3817,6 @@ pub async fn identify_after_final(app: &AppHandle, pool: &SqlitePool, meeting_id
     let Ok(client) = voice.client() else {
         return;
     };
-    let synced_path = synced_voiceprints_path(app);
     match identify_meeting(
         pool,
         &client,
@@ -4052,7 +3824,6 @@ pub async fn identify_after_final(app: &AppHandle, pool: &SqlitePool, meeting_id
         "final",
         self_name.as_deref(),
         &namespace,
-        synced_path.as_deref(),
         false,
     )
     .await
@@ -4205,7 +3976,6 @@ pub fn start(app: &AppHandle) {
                 .fetch_optional(&pool)
                 .await
                 {
-                    let synced_path = synced_voiceprints_path(&handle);
                     match identify_meeting(
                         &pool,
                         &client,
@@ -4213,7 +3983,6 @@ pub fn start(app: &AppHandle) {
                         "live",
                         self_name.as_deref(),
                         &namespace,
-                        synced_path.as_deref(),
                         true,
                     )
                     .await
@@ -4244,10 +4013,9 @@ pub fn start(app: &AppHandle) {
 pub async fn compute_voiceprint_status(
     pool: &SqlitePool,
     self_canonical: Option<&str>,
-    synced_path: Option<&Path>,
 ) -> Result<VoiceprintStatus, String> {
-    let namespace = resolve_voiceprint_namespace(None, synced_path);
-    compute_voiceprint_status_for_namespace(pool, "", &namespace, self_canonical, synced_path).await
+    let namespace = resolve_voiceprint_namespace(None);
+    compute_voiceprint_status_for_namespace(pool, "", &namespace, self_canonical).await
 }
 
 pub async fn compute_voiceprint_status_for_namespace(
@@ -4255,7 +4023,6 @@ pub async fn compute_voiceprint_status_for_namespace(
     owner_scope: &str,
     namespace: &str,
     self_canonical: Option<&str>,
-    synced_path: Option<&Path>,
 ) -> Result<VoiceprintStatus, String> {
     let rows: Vec<(String, String, String, String, f64)> = sqlx::query_as(
         "SELECT meeting_id, source, speaker_label, speaker_name, speech_seconds
@@ -4294,7 +4061,7 @@ pub async fn compute_voiceprint_status_for_namespace(
 
     let mut synced_speakers_set: HashSet<String> = HashSet::new();
     let mut synced_samples = 0usize;
-    let mut synced_updated_at: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+    let synced_updated_at: Option<String> = sqlx::query_scalar::<_, Option<String>>(
         "SELECT last_synced_at FROM voiceprint_sync_state WHERE owner_scope = ? AND namespace = ?",
     )
     .bind(owner_scope)
@@ -4318,61 +4085,26 @@ pub async fn compute_voiceprint_status_for_namespace(
     .await
     .map_err(|e| e.to_string())?;
 
-    if !cloud_rows.is_empty() {
-        for (source_id, source_kind, speaker_label, speaker_name, speech_seconds) in cloud_rows {
-            let Some(name) = canonical_person_name(&speaker_name, self_canonical) else {
-                continue;
-            };
-            synced_samples += 1;
-            synced_speakers_set.insert(name.clone());
+    for (source_id, source_kind, speaker_label, speaker_name, speech_seconds) in cloud_rows {
+        let Some(name) = canonical_person_name(&speaker_name, self_canonical) else {
+            continue;
+        };
+        synced_samples += 1;
+        synced_speakers_set.insert(name.clone());
 
-            let (mapped_source, _) = map_synced_source_kind(&source_kind);
-            if local_keys.contains(&(source_id.clone(), mapped_source.to_string(), speaker_label)) {
-                continue;
-            }
-            if mapped_source == "live"
-                && local_meeting_sources.contains(&(source_id.clone(), "final".to_string()))
-            {
-                continue;
-            }
-            total_samples += 1;
-            let entry = by_name.entry(name).or_default();
-            entry.0.insert(source_id);
-            entry.1 += speech_seconds;
+        let (mapped_source, _) = map_synced_source_kind(&source_kind);
+        if local_keys.contains(&(source_id.clone(), mapped_source.to_string(), speaker_label)) {
+            continue;
         }
-    } else if synced_updated_at.is_none() {
-        if let Some(synced) = synced_path.and_then(|p| load_synced_voiceprints(p, namespace)) {
-            synced_updated_at = synced.updated_at;
-            for sample in synced.samples {
-                if !is_valid_embedding(&sample.embedding) {
-                    continue;
-                }
-                let Some(name) = canonical_person_name(&sample.speaker_name, self_canonical) else {
-                    continue;
-                };
-                synced_samples += 1;
-                synced_speakers_set.insert(name.clone());
-
-                let (mapped_source, _) = map_synced_source_kind(&sample.source_kind);
-                if local_keys.contains(&(
-                    sample.source_id.clone(),
-                    mapped_source.to_string(),
-                    sample.speaker_label.clone(),
-                )) {
-                    continue;
-                }
-                if mapped_source == "live"
-                    && local_meeting_sources
-                        .contains(&(sample.source_id.clone(), "final".to_string()))
-                {
-                    continue;
-                }
-                total_samples += 1;
-                let entry = by_name.entry(name).or_default();
-                entry.0.insert(sample.source_id);
-                entry.1 += sample.speech_seconds;
-            }
+        if mapped_source == "live"
+            && local_meeting_sources.contains(&(source_id.clone(), "final".to_string()))
+        {
+            continue;
         }
+        total_samples += 1;
+        let entry = by_name.entry(name).or_default();
+        entry.0.insert(source_id);
+        entry.1 += speech_seconds;
     }
 
     let enrolled_speakers = by_name
@@ -4401,15 +4133,8 @@ pub async fn voiceprint_status(app: AppHandle) -> Result<VoiceprintStatus, Strin
     let self_name = resolve_self_canonical(&app.state::<VoiceService>().settings().me_label);
     let owner_scope = active_owner_scope(&app);
     let namespace = active_namespace(&app);
-    let synced_path = synced_voiceprints_path(&app);
-    compute_voiceprint_status_for_namespace(
-        &pool,
-        &owner_scope,
-        &namespace,
-        self_name.as_deref(),
-        synced_path.as_deref(),
-    )
-    .await
+    compute_voiceprint_status_for_namespace(&pool, &owner_scope, &namespace, self_name.as_deref())
+        .await
 }
 
 #[tauri::command]
@@ -4435,7 +4160,6 @@ pub async fn identify_meeting_speakers(
     let namespace = active_namespace(&app);
     let client = voice.client()?;
     let src = source.as_deref().unwrap_or("final");
-    let synced_path = synced_voiceprints_path(&app);
     let summary = identify_meeting(
         &pool,
         &client,
@@ -4443,7 +4167,6 @@ pub async fn identify_meeting_speakers(
         src,
         self_name.as_deref(),
         &namespace,
-        synced_path.as_deref(),
         false,
     )
     .await?;
@@ -4481,15 +4204,7 @@ pub async fn list_voiceprint_speakers(
     let self_name = resolve_self_canonical(&app.state::<VoiceService>().settings().me_label);
     let owner_scope = active_owner_scope(&app);
     let namespace = active_namespace(&app);
-    let synced_path = synced_voiceprints_path(&app);
-    list_merged_voiceprint_speakers(
-        &pool,
-        &owner_scope,
-        &namespace,
-        self_name.as_deref(),
-        synced_path.as_deref(),
-    )
-    .await
+    list_merged_voiceprint_speakers(&pool, &owner_scope, &namespace, self_name.as_deref()).await
 }
 
 #[tauri::command]
@@ -4665,7 +4380,7 @@ mod tests {
             .await
             .unwrap();
 
-        let gallery = build_enrolled_gallery(&pool, Some("Alex Rivera"), None, None)
+        let gallery = build_enrolled_gallery(&pool, Some("Alex Rivera"), None)
             .await
             .unwrap();
         assert_eq!(gallery.len(), 1);
@@ -4766,141 +4481,6 @@ mod tests {
         assert!(mono_amps.contains(&3000), "monologue missing late window");
     }
 
-    #[tokio::test]
-    async fn gallery_merges_local_and_synced_with_local_precedence_and_exclusion() {
-        let pool = crate::database::test_pool().await;
-        sqlx::raw_sql(
-            "INSERT INTO meetings(id,title,status) VALUES ('m1','A','stopped'),('m2','B','stopped');",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        upsert_sample(
-            &pool,
-            "m1",
-            "final",
-            "Speaker 1",
-            "Alice",
-            &unit_axis(0),
-            30.0,
-        )
-        .await
-        .unwrap();
-        upsert_sample(
-            &pool,
-            "m2",
-            "final",
-            "Speaker 2",
-            "David Brooks",
-            &unit_axis(1),
-            35.0,
-        )
-        .await
-        .unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let synced_path = dir.path().join(SYNCED_VOICEPRINTS_FILE);
-        let synced_json = serde_json::json!({
-            "namespace": "team-alpha",
-            "model": VOICEPRINT_MODEL,
-            "updated_at": "2026-12-09T04:53:34.286319Z",
-            "speaker_count": 4,
-            "sample_count": 4,
-            "samples": [
-                {
-                    "source_id": "m1",
-                    "source_kind": "meetily-final",
-                    "speaker_label": "Speaker 1",
-                    "speaker_name": "Stale Bob",
-                    "speech_seconds": 30.0,
-                    "updated_at": "2026-12-08T10:00:00Z",
-                    "embedding": unit_axis(2)
-                },
-                {
-                    "source_id": "vm-uuid-david",
-                    "source_kind": "voicememos",
-                    "speaker_label": "C01-S01",
-                    "speaker_name": "David Brooks",
-                    "speech_seconds": 45.0,
-                    "updated_at": "2026-12-09T04:53:34.286319Z",
-                    "embedding": unit_axis(3)
-                },
-                {
-                    "source_id": "vm-uuid-jeff",
-                    "source_kind": "voicememos",
-                    "speaker_label": "C01-S02",
-                    "speaker_name": "Jeff Wu",
-                    "speech_seconds": 50.0,
-                    "updated_at": "2026-12-09T04:53:34.286319Z",
-                    "embedding": unit_axis(4)
-                },
-                {
-                    "source_id": "m2",
-                    "source_kind": "meetily-final",
-                    "speaker_label": "Speaker 9",
-                    "speaker_name": "Excluded Guest",
-                    "speech_seconds": 25.0,
-                    "updated_at": "2026-12-09T01:00:00Z",
-                    "embedding": unit_axis(5)
-                }
-            ]
-        });
-        std::fs::write(&synced_path, serde_json::to_vec(&synced_json).unwrap()).unwrap();
-
-        let gallery = build_enrolled_gallery(&pool, Some("Host"), None, Some(&synced_path))
-            .await
-            .unwrap();
-        let by_label: HashMap<&str, &Vec<f32>> = gallery
-            .iter()
-            .map(|e| (e.label.as_str(), &e.voiceprint))
-            .collect();
-
-        assert!(by_label.contains_key("Alice"));
-        assert!(!by_label.contains_key("Stale Bob"));
-        assert!(by_label.contains_key("David Brooks"));
-        assert!(by_label.contains_key("Jeff Wu"));
-        assert!(by_label.contains_key("Excluded Guest"));
-        assert_eq!(gallery.len(), 4);
-
-        assert!((by_label["Alice"][0] - 1.0).abs() < 1e-5);
-        assert!(by_label["Alice"][2].abs() < 1e-6);
-        assert!((by_label["David Brooks"][1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
-        assert!((by_label["David Brooks"][3] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
-        assert!((by_label["Jeff Wu"][4] - 1.0).abs() < 1e-5);
-
-        let excluded_gallery =
-            build_enrolled_gallery(&pool, Some("Host"), Some("m2"), Some(&synced_path))
-                .await
-                .unwrap();
-        let ex_by_label: HashMap<&str, &Vec<f32>> = excluded_gallery
-            .iter()
-            .map(|e| (e.label.as_str(), &e.voiceprint))
-            .collect();
-        assert!(!ex_by_label.contains_key("Excluded Guest"));
-        assert!((ex_by_label["David Brooks"][3] - 1.0).abs() < 1e-5);
-        assert!(ex_by_label["David Brooks"][1].abs() < 1e-6);
-
-        let status = compute_voiceprint_status(&pool, Some("Host"), Some(&synced_path))
-            .await
-            .unwrap();
-        assert_eq!(status.local_speakers, 2);
-        assert_eq!(status.synced_speakers, 4);
-        assert_eq!(status.synced_samples, 4);
-        assert_eq!(
-            status.synced_updated_at.as_deref(),
-            Some("2026-12-09T04:53:34.286319Z")
-        );
-        assert_eq!(status.total_samples, 5);
-        assert_eq!(status.enrolled_speakers.len(), 4);
-        let david = status
-            .enrolled_speakers
-            .iter()
-            .find(|s| s.name == "David Brooks")
-            .unwrap();
-        assert_eq!(david.meetings, 2);
-    }
-
     async fn spawn_sequence_http_server(
         responses: Vec<(&'static str, String)>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
@@ -4956,30 +4536,13 @@ mod tests {
     }
 
     #[test]
-    fn resolves_voiceprint_namespace_with_legacy_fallback_and_generic_default() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy_path = dir.path().join(SYNCED_VOICEPRINTS_FILE);
-        std::fs::write(&legacy_path, r#"{"namespace":"team-legacy","model":"m"}"#).unwrap();
-
+    fn resolves_voiceprint_namespace_or_generic_default() {
         assert_eq!(
-            resolve_voiceprint_namespace(Some("team-explicit"), Some(&legacy_path)),
+            resolve_voiceprint_namespace(Some("team-explicit")),
             "team-explicit"
         );
-        assert_eq!(
-            resolve_voiceprint_namespace(None, Some(&legacy_path)),
-            "team-legacy"
-        );
-        assert_eq!(
-            resolve_voiceprint_namespace(Some("   "), Some(&legacy_path)),
-            "team-legacy"
-        );
-        assert_eq!(resolve_voiceprint_namespace(None, None), "default");
-
-        let missing = dir.path().join("missing.json");
-        assert_eq!(
-            resolve_voiceprint_namespace(None, Some(&missing)),
-            "default"
-        );
+        assert_eq!(resolve_voiceprint_namespace(Some("   ")), "default");
+        assert_eq!(resolve_voiceprint_namespace(None), "default");
     }
 
     #[test]
@@ -5013,7 +4576,8 @@ mod tests {
             "snapshot_revision": 7,
             "cursor_revision": 4,
             "has_more": true,
-            "next_revision": 4,
+            "next_page_token": "tok_p2",
+            "next_revision": null,
             "speaker_count": 1,
             "sample_count": 1,
             "speakers": [{
@@ -5257,7 +4821,7 @@ mod tests {
             .lines()
             .next()
             .unwrap()
-            .contains("since_revision=4"));
+            .contains("page_token=tok_p2"));
         assert!(requests[2]
             .lines()
             .next()
@@ -5269,48 +4833,18 @@ mod tests {
             .unwrap()
             .contains("since_revision=7"));
 
-        // Legacy synced-voiceprints.json MUST be ignored once cloud sync has initialized this namespace.
-        let dir = tempfile::tempdir().unwrap();
-        let legacy_path = dir.path().join(SYNCED_VOICEPRINTS_FILE);
-        let legacy_json = serde_json::json!({
-            "namespace": "team-alpha",
-            "model": VOICEPRINT_MODEL,
-            "samples": [{
-                "source_id": "legacy-m9",
-                "source_kind": "meetily-final",
-                "speaker_label": "Speaker 9",
-                "speaker_name": "Legacy Ghost",
-                "speech_seconds": 30.0,
-                "embedding": unit_axis(9)
-            }]
-        });
-        std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
-
-        let gallery = build_enrolled_gallery_for_namespace(
-            &pool,
-            &owner_scope,
-            "team-alpha",
-            None,
-            None,
-            Some(&legacy_path),
-        )
-        .await
-        .unwrap();
+        let gallery =
+            build_enrolled_gallery_for_namespace(&pool, &owner_scope, "team-alpha", None, None)
+                .await
+                .unwrap();
         let labels: HashSet<&str> = gallery.iter().map(|e| e.label.as_str()).collect();
         assert!(labels.contains("Alex Rivera"));
         assert!(labels.contains("Jordan Patel"));
         assert!(!labels.contains("Temp Guest"));
-        assert!(!labels.contains("Legacy Ghost"));
 
-        let speakers = list_merged_voiceprint_speakers(
-            &pool,
-            &owner_scope,
-            "team-alpha",
-            None,
-            Some(&legacy_path),
-        )
-        .await
-        .unwrap();
+        let speakers = list_merged_voiceprint_speakers(&pool, &owner_scope, "team-alpha", None)
+            .await
+            .unwrap();
         assert_eq!(speakers.len(), 2);
         assert_eq!(speakers[0].display_name, "Alex Rivera");
         assert_eq!(speakers[0].source, "cloud");
@@ -5320,8 +4854,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_local_samples_never_auto_upload_into_new_namespace_and_legacy_json_rejects_mismatch(
-    ) {
+    async fn legacy_local_samples_never_auto_upload_into_new_namespace_and_respect_owner_isolation()
+    {
         let pool = crate::database::test_pool().await;
         sqlx::raw_sql(
             "INSERT INTO meetings(id,title,status) VALUES
@@ -5396,62 +4930,13 @@ mod tests {
             "neither legacy local_only nor team-alpha samples may upload to team-beta"
         );
 
-        // Legacy synced-voiceprints.json for "team-alpha" MUST be rejected when reading "team-beta",
-        // and a JSON with missing namespace MUST also be rejected.
-        let dir = tempfile::tempdir().unwrap();
-        let alpha_json = dir.path().join("alpha.json");
-        std::fs::write(
-            &alpha_json,
-            serde_json::to_vec(&serde_json::json!({
-                "namespace": "team-alpha",
-                "model": VOICEPRINT_MODEL,
-                "samples": [{
-                    "source_id": "legacy-1",
-                    "source_kind": "meetily-final",
-                    "speaker_label": "Speaker 1",
-                    "speaker_name": "Alpha Ghost",
-                    "speech_seconds": 30.0,
-                    "embedding": unit_axis(3)
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let missing_ns_json = dir.path().join("no-ns.json");
-        std::fs::write(
-            &missing_ns_json,
-            serde_json::to_vec(&serde_json::json!({
-                "model": VOICEPRINT_MODEL,
-                "samples": [{
-                    "source_id": "legacy-2",
-                    "source_kind": "meetily-final",
-                    "speaker_label": "Speaker 1",
-                    "speaker_name": "Nameless Ghost",
-                    "speech_seconds": 30.0,
-                    "embedding": unit_axis(4)
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert!(load_synced_voiceprints(&alpha_json, "team-beta").is_none());
-        assert!(load_synced_voiceprints(&alpha_json, "team-alpha").is_some());
-        assert!(load_synced_voiceprints(&missing_ns_json, "default").is_none());
-
         // Account isolation: a different owner_scope sees zero cached speakers from owner_scope A.
         let other_scope =
             derive_owner_scope("https://voice-lab.peacockery.studio", "pv_lab_acct_b");
-        let other_gallery = build_enrolled_gallery_for_namespace(
-            &pool,
-            &other_scope,
-            "team-alpha",
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let other_gallery =
+            build_enrolled_gallery_for_namespace(&pool, &other_scope, "team-alpha", None, None)
+                .await
+                .unwrap();
         assert!(other_gallery.is_empty());
     }
 
@@ -6285,18 +5770,9 @@ mod tests {
             !can_use_cloud_gallery_namespace(&pool, &owner_scope, "team-alpha", "m-curr", true)
                 .await
         );
-        identify_meeting(
-            &pool,
-            &client,
-            "m-curr",
-            "final",
-            None,
-            "team-alpha",
-            None,
-            false,
-        )
-        .await
-        .unwrap();
+        identify_meeting(&pool, &client, "m-curr", "final", None, "team-alpha", false)
+            .await
+            .unwrap();
 
         // Clear speaker_names and remove m-curr cloud sample, then add a pending local sample on m-prev!
         sqlx::query("DELETE FROM speaker_names WHERE meeting_id = 'm-curr'")
@@ -6332,18 +5808,9 @@ mod tests {
             !can_use_cloud_gallery_namespace(&pool, &owner_scope, "team-alpha", "m-curr", true)
                 .await
         );
-        identify_meeting(
-            &pool,
-            &client,
-            "m-curr",
-            "final",
-            None,
-            "team-alpha",
-            None,
-            false,
-        )
-        .await
-        .unwrap();
+        identify_meeting(&pool, &client, "m-curr", "final", None, "team-alpha", false)
+            .await
+            .unwrap();
 
         let requests = handle.await.unwrap();
         assert_eq!(requests.len(), 2);

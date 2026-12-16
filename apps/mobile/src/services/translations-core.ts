@@ -166,7 +166,7 @@ export function rememberLiveInterimTranslation(params: {
   return true;
 }
 
-export function clearTranslationsForTexts(texts: readonly string[]): void {
+function clearTranslationsForTexts(texts: readonly string[]): void {
   memoryCache.deleteBySourceTexts(texts);
 }
 

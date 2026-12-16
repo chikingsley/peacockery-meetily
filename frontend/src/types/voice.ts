@@ -7,7 +7,7 @@
 // Settings, credential, models (§2, §8 "Voice settings")
 // ---------------------------------------------------------------------------
 
-export type LiveMode = "split" | "mixed";
+type LiveMode = "split" | "mixed";
 
 /** When the final transcript runs after a recording stops. */
 export type AutoFinal = "always" | "when_live_incomplete" | "never";
@@ -66,7 +66,7 @@ export interface ConnectionTestResult {
 // Recording (§8 "Recording")
 // ---------------------------------------------------------------------------
 
-export type AudioDeviceType = "Input" | "Output";
+type AudioDeviceType = "Input" | "Output";
 
 export interface AudioDevice {
   name: string;
@@ -150,11 +150,7 @@ export type TranscriptSource = "live" | "final";
 
 export type TranscriptSourceQuery = "best" | TranscriptSource;
 
-export type MeetingStatus =
-  | "recording"
-  | "stopped"
-  | "interrupted"
-  | "imported";
+type MeetingStatus = "recording" | "stopped" | "interrupted" | "imported";
 
 export interface MeetingListItem {
   brief_key?: string | null;
@@ -339,7 +335,7 @@ export interface TranscriptInterim {
   text: string;
 }
 
-export type LiveTranscriptionState =
+type LiveTranscriptionState =
   | "connecting"
   | "live"
   | "reconnecting"
@@ -492,7 +488,7 @@ export interface AppUpdateProgress {
 // Cloud voiceprints & Outlook directory contacts
 // ---------------------------------------------------------------------------
 
-export interface EnrolledSpeakerSummary {
+interface EnrolledSpeakerSummary {
   name: string;
   meetings: number;
   total_speech_seconds: number;

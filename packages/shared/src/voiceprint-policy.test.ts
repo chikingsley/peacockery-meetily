@@ -17,7 +17,6 @@ import {
   matchEmbeddingLocally,
   matchSpeakersLocally,
   MIN_LIVE_PROBE_SPEECH_S,
-  parseSyncedVoiceprintsFile,
   removeSpeakerOverlaps,
   selectStridedSegments,
   SUGGEST_THRESHOLD,
@@ -160,27 +159,5 @@ describe("voiceprint-policy", () => {
     );
     expect(exclusive[0].matchedLabel).toBe("Alex Rivera");
     expect(exclusive[1].matchedLabel).toBe("Jordan Patel");
-  });
-
-  test("parses SyncedVoiceprintsFile cleanly", () => {
-    const parsed = parseSyncedVoiceprintsFile({
-      namespace: "acme",
-      model: "wespeaker-samresnet100-vb2",
-      updated_at: "2026-12-16T01:20:34Z",
-      speaker_count: 1,
-      sample_count: 1,
-      samples: [
-        {
-          source_id: "s1",
-          source_kind: "meeting",
-          speaker_label: "Speaker 1",
-          speaker_name: "Alex Rivera",
-          speech_seconds: 22.5,
-          embedding: [0.5, 0.5, 0.5, 0.5],
-        },
-      ],
-    });
-    expect(parsed.samples.length).toBe(1);
-    expect(parsed.samples[0].speaker_name).toBe("Alex Rivera");
   });
 });

@@ -712,22 +712,17 @@ fn encode_bound_workspace_token(url: &str, token: &str) -> Result<String, String
 
 fn decode_bound_workspace_token(raw: &str, expected_url: Option<&str>) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
         return None;
     }
-    let norm_expected = expected_url.and_then(|u| normalize_workspace_url(u).ok().flatten());
-    if trimmed.starts_with('{') {
-        let env: BoundWorkspaceTokenEnvelope = serde_json::from_str(trimmed).ok()?;
-        if env.v != 1 {
-            return None;
-        }
-        let env_url = normalize_workspace_url(&env.url).ok().flatten()?;
-        let clean_token = normalize_token(&env.token).ok()?;
-        let expected = norm_expected?;
-        return (env_url == expected).then_some(clean_token);
+    let expected = expected_url.and_then(|u| normalize_workspace_url(u).ok().flatten())?;
+    let env: BoundWorkspaceTokenEnvelope = serde_json::from_str(trimmed).ok()?;
+    if env.v != 1 {
+        return None;
     }
-    // Legacy pre-envelope plain token: valid only when a workspace URL is configured.
-    norm_expected.and_then(|_| normalize_token(trimmed).ok())
+    let env_url = normalize_workspace_url(&env.url).ok().flatten()?;
+    let clean_token = normalize_token(&env.token).ok()?;
+    (env_url == expected).then_some(clean_token)
 }
 
 fn read_raw_workspace_token(app: &AppHandle) -> Option<String> {
@@ -5676,6 +5671,11 @@ mod tests {
             decode_bound_workspace_token(&env_b, None),
             None,
             "URL-bound envelope MUST NOT decode when unconfigured"
+        );
+        assert_eq!(
+            decode_bound_workspace_token("ws_plain_legacy_token", Some("https://portal-a.example")),
+            None,
+            "pre-envelope plain tokens MUST NOT decode"
         );
 
         let stored_token = std::cell::RefCell::new(Some(env_a.clone()));

@@ -22,7 +22,7 @@ export interface SpeakerSuggestion {
   contact?: SpeakerContactMetadata;
 }
 
-export interface VoiceprintHint {
+interface VoiceprintHint {
   label: string;
   candidate_name: string;
   score: number;

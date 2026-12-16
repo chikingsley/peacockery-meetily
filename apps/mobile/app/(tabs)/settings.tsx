@@ -11,8 +11,6 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import * as DocumentPicker from "expo-document-picker";
-import { File } from "expo-file-system";
 import * as Haptics from "expo-haptics";
 import { Ionicons } from "@expo/vector-icons";
 import {
@@ -29,10 +27,6 @@ import {
   activateWithInviteCode,
   storeApiKey,
 } from "../../src/services/credentials";
-import {
-  bootstrapSeededVoiceprints,
-  importVoiceprintsJson,
-} from "../../src/services/voiceprints";
 import { canReuseSavedWorkspaceToken } from "../../src/services/workspace-sync";
 import { useApp } from "../../src/state/AppContext";
 import { useTheme } from "../../src/theme/tokens";
@@ -80,7 +74,6 @@ export default function SettingsScreen() {
     text: string;
   } | null>(null);
   const [speakerFilter, setSpeakerFilter] = useState("");
-  const [importingVp, setImportingVp] = useState(false);
   const [selectedSpeaker, setSelectedSpeaker] =
     useState<VoiceprintSummary | null>(null);
 
@@ -272,57 +265,6 @@ export default function SettingsScreen() {
     await refreshCredentials();
     setShowManualAuth(false);
     Alert.alert("Saved", "Server settings updated.");
-  };
-
-  const handleImportVoiceprints = async () => {
-    setImportingVp(true);
-    try {
-      const picked = await DocumentPicker.getDocumentAsync({
-        type: ["application/json", "text/plain", "*/*"],
-        copyToCacheDirectory: true,
-      });
-      if (picked.canceled || !picked.assets?.[0]?.uri) {
-        return;
-      }
-      const file = new File(picked.assets[0].uri);
-      const rawText = await file.text();
-      const res = await importVoiceprintsJson(
-        rawText,
-        undefined,
-        voiceClient?.ownerScope ?? ""
-      );
-      await refreshVoiceprints();
-      void Haptics.notificationAsync(
-        Haptics.NotificationFeedbackType.Success
-      ).catch(() => {});
-      Alert.alert(
-        "Voiceprints imported",
-        `Loaded ${res.imported} samples (${res.speakerCount} speakers total).`
-      );
-    } catch (error) {
-      Alert.alert(
-        "Import failed",
-        error instanceof Error ? error.message : String(error)
-      );
-    } finally {
-      setImportingVp(false);
-    }
-  };
-
-  const handleReseedVoiceprints = async () => {
-    setImportingVp(true);
-    try {
-      const res = await bootstrapSeededVoiceprints(
-        voiceClient?.ownerScope ?? ""
-      );
-      await refreshVoiceprints();
-      Alert.alert(
-        "Voiceprints refreshed",
-        `${res.speakerCount} speakers (${res.sampleCount} samples) ready on device.`
-      );
-    } finally {
-      setImportingVp(false);
-    }
   };
 
   const handleSaveNamespace = async () => {
@@ -1177,48 +1119,6 @@ export default function SettingsScreen() {
                       Sync Now
                     </Text>
                   )}
-                </Pressable>
-                <Pressable
-                  onPress={() => void handleImportVoiceprints()}
-                  disabled={importingVp}
-                  style={({ pressed }) => [
-                    styles.secondaryBtn,
-                    {
-                      backgroundColor: theme.surfaceMuted,
-                      borderColor: theme.border,
-                      opacity: pressed ? 0.75 : 1,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.secondaryBtnText,
-                      { color: theme.textSecondary },
-                    ]}
-                  >
-                    Import JSON
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => void handleReseedVoiceprints()}
-                  disabled={importingVp}
-                  style={({ pressed }) => [
-                    styles.secondaryBtn,
-                    {
-                      backgroundColor: theme.surfaceMuted,
-                      borderColor: theme.border,
-                      opacity: pressed ? 0.75 : 1,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.secondaryBtnText,
-                      { color: theme.textSecondary },
-                    ]}
-                  >
-                    Reload Seed
-                  </Text>
                 </Pressable>
               </View>
 

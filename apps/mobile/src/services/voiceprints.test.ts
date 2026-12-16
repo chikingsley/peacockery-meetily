@@ -24,7 +24,6 @@ import {
   loadAllVoiceprintsDb,
   renameSpeakerInMeetingDb,
   upsertLocalVoiceprintDb,
-  upsertSeededVoiceprintsDb,
 } from "../db/voiceprint-db";
 import {
   LiveRecordingControllerCore,
@@ -1924,7 +1923,8 @@ describe("Review B regression probes (cross-namespace, races, offline queue, tom
             snapshot_revision: 8,
             cursor_revision: 5,
             has_more: true,
-            next_revision: 5,
+            next_page_token: "tok_full_p2",
+            next_revision: null,
             speaker_count: 1,
             sample_count: 1,
             speakers: [
@@ -1995,7 +1995,8 @@ describe("Review B regression probes (cross-namespace, races, offline queue, tom
             snapshot_revision: 12,
             cursor_revision: 10,
             has_more: true,
-            next_revision: 10,
+            next_page_token: "tok_delta_p2",
+            next_revision: null,
             speaker_count: 0,
             sample_count: 2,
             speakers: [],
@@ -2070,7 +2071,7 @@ describe("Review B regression probes (cross-namespace, races, offline queue, tom
     expect(fullRes.synced).toBe(true);
     expect(fullRes.cursorRevision).toBe(8);
     expect(galleryUrls[0]).not.toContain("since_revision=");
-    expect(galleryUrls[1]).toContain("since_revision=5");
+    expect(galleryUrls[1]).toContain("page_token=tok_full_p2");
 
     // Incremental sync across 2 pages.
     const deltaRes = await syncCloudVoiceprintsCore(db, client, {
@@ -2080,7 +2081,7 @@ describe("Review B regression probes (cross-namespace, races, offline queue, tom
     expect(deltaRes.cursorRevision).toBe(12);
     expect(galleryUrls[2]).toContain("since_revision=8");
     expect(galleryUrls[2]).toContain("include_deleted=true");
-    expect(galleryUrls[3]).toContain("since_revision=10");
+    expect(galleryUrls[3]).toContain("page_token=tok_delta_p2");
 
     // Live replacement `vps_new` in slot `mtg_slot/Speaker 1` MUST be preserved!
     const rows = await loadAllVoiceprintsDb(db, "team-a", client.ownerScope);
@@ -4265,22 +4266,18 @@ describe("Review B regression probes (cross-namespace, races, offline queue, tom
       apiKey: "pv_lab_gallery_owner_b",
     }).ownerScope;
 
-    // Seed an unowned seeded row (owner_scope = '') and an ownerA row in "default".
-    await upsertSeededVoiceprintsDb(
-      db,
-      [
-        {
-          speaker_name: "Unowned Seeded Speaker",
-          source_id: "seed_src_1",
-          source_kind: "synced",
-          speaker_label: "turn:seed",
-          embedding: [0, 1, 0, 0],
-          speech_seconds: 12,
-        },
-      ],
-      "default",
-      ""
-    );
+    // Insert an unowned local row (owner_scope = '') and an ownerA row in "default".
+    await upsertLocalVoiceprintDb(db, {
+      speakerName: "Unowned Seeded Speaker",
+      sourceId: "seed_src_1",
+      sourceKind: "synced",
+      speakerLabel: "turn:seed",
+      embedding: [0, 1, 0, 0],
+      speechSeconds: 12,
+      namespace: "default",
+      ownerScope: "",
+      pendingUpload: false,
+    });
     await upsertLocalVoiceprintDb(db, {
       speakerName: "Owner A Speaker",
       sourceId: "mtg_owner_a",
@@ -4315,22 +4312,18 @@ describe("Review B regression probes (cross-namespace, races, offline queue, tom
         .sort()
     ).toEqual(["Legacy Unowned Speaker", "Unowned Seeded Speaker"]);
 
-    // Owner-scoped seeded voiceprints for ownerB are visible ONLY to ownerB!
-    await upsertSeededVoiceprintsDb(
-      db,
-      [
-        {
-          speaker_name: "Owner B Seeded Speaker",
-          source_id: "seed_src_b",
-          source_kind: "synced",
-          speaker_label: "turn:seed_b",
-          embedding: [0, 0, 0, 1],
-          speech_seconds: 11,
-        },
-      ],
-      "default",
-      ownerB
-    );
+    // Owner-scoped voiceprints for ownerB are visible ONLY to ownerB!
+    await upsertLocalVoiceprintDb(db, {
+      speakerName: "Owner B Seeded Speaker",
+      sourceId: "seed_src_b",
+      sourceKind: "synced",
+      speakerLabel: "turn:seed_b",
+      embedding: [0, 0, 0, 1],
+      speechSeconds: 11,
+      namespace: "default",
+      ownerScope: ownerB,
+      pendingUpload: false,
+    });
     expect(
       (await loadAllVoiceprintsDb(db, "default", ownerB)).map(
         (r) => r.speaker_name

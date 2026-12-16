@@ -77,35 +77,13 @@ struct Part {
 }
 
 /// Resolve the saved default publication preference from store entries.
-/// Priority:
-/// 1. `publish_to_workspace` (explicit boolean)
-/// 2. `enabled` (historical checked-in key from pre-Workspace-Sync versions)
-/// 3. Any legacy `publish_to_*` boolean key (an explicit `false` resolves to `false`, never defaulting to `true`)
-/// 4. Default `true` when Workspace Sync is configured and no preference was saved.
+/// Reads ONLY `publish_to_workspace` (default `true` when Workspace Sync is configured).
 fn resolve_publication_default_entries(entries: &[(String, Value)]) -> bool {
-    if let Some(val) = entries
+    entries
         .iter()
         .find(|(k, _)| k == "publish_to_workspace")
         .and_then(|(_, v)| v.as_bool())
-    {
-        return val;
-    }
-    if let Some(val) = entries
-        .iter()
-        .find(|(k, _)| k == "enabled")
-        .and_then(|(_, v)| v.as_bool())
-    {
-        return val;
-    }
-    let legacy_bools: Vec<bool> = entries
-        .iter()
-        .filter(|(k, _)| k.starts_with("publish_to_"))
-        .filter_map(|(_, v)| v.as_bool())
-        .collect();
-    if !legacy_bools.is_empty() {
-        return legacy_bools.iter().all(|&b| b);
-    }
-    true
+        .unwrap_or(true)
 }
 
 #[tauri::command]
@@ -126,7 +104,6 @@ pub fn publication_set_default(app: AppHandle, enabled: bool) -> Result<(), Stri
         .store("publication-settings.json")
         .map_err(|e| e.to_string())?;
     store.set("publish_to_workspace", enabled);
-    store.set("enabled", enabled);
     store.save().map_err(|e| e.to_string())
 }
 
@@ -1778,36 +1755,28 @@ mod tests {
     }
 
     #[test]
-    fn p2_2_publication_default_preserves_false_for_enabled_and_legacy_keys() {
-        // Explicit `enabled: false` (checked-in predecessor) stays false.
+    fn p2_2_publication_default_reads_publish_to_workspace_only() {
         assert!(!resolve_publication_default_entries(&[(
-            "enabled".into(),
+            "publish_to_workspace".into(),
             json!(false)
         )]));
         assert!(resolve_publication_default_entries(&[(
-            "enabled".into(),
+            "publish_to_workspace".into(),
             json!(true)
         )]));
-        // Null `publish_to_workspace` must NOT shadow `enabled: false` into default `true`.
-        assert!(!resolve_publication_default_entries(&[
+        // Legacy keys are ignored; unset or non-boolean `publish_to_workspace` defaults to `true`.
+        assert!(resolve_publication_default_entries(&[(
+            "enabled".into(),
+            json!(false)
+        )]));
+        assert!(resolve_publication_default_entries(&[
             ("publish_to_workspace".into(), Value::Null),
             ("enabled".into(), json!(false)),
         ]));
-        // Explicit `false` on a legacy `publish_to_*` key resolves to `false`, never defaulting to `true`.
-        assert!(!resolve_publication_default_entries(&[(
+        assert!(resolve_publication_default_entries(&[(
             "publish_to_legacy".into(),
             json!(false)
         )]));
-        assert!(resolve_publication_default_entries(&[(
-            "publish_to_legacy".into(),
-            json!(true)
-        )]));
-        // Explicit `publish_to_workspace` takes precedence when boolean.
-        assert!(!resolve_publication_default_entries(&[
-            ("publish_to_workspace".into(), json!(false)),
-            ("enabled".into(), json!(true)),
-        ]));
-        // Empty store defaults to `true` when Workspace Sync is configured.
         assert!(resolve_publication_default_entries(&[]));
     }
 }

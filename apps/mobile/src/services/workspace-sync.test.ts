@@ -858,6 +858,12 @@ describe("mobile WorkspaceSyncCoordinator & helpers", () => {
       decodeBoundWorkspaceTokenForUrl(envA, "https://portal-b.example.test")
     ).toBeNull();
     expect(decodeBoundWorkspaceTokenForUrl(envA, null)).toBeNull();
+    expect(
+      decodeBoundWorkspaceTokenForUrl(
+        "ws_plain_legacy_token",
+        "https://portal-a.example.test/TeamA"
+      )
+    ).toBeNull();
     await expect(
       storeWorkspaceTokenInStore(secureStore, key, "ws_token_unbound", null)
     ).rejects.toThrow(/Enter a Workspace URL/i);

@@ -6,7 +6,7 @@ import type { CSSProperties, ReactNode } from "react";
 
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
-export interface SplitPaneTab<T extends string> {
+interface SplitPaneTab<T extends string> {
   value: T;
   label: string;
   icon: LucideIcon;

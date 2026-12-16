@@ -38,7 +38,7 @@ function mergeResolvedEntry(
   return { entries, scope };
 }
 
-export function TranslatedCaption({
+function TranslatedCaption({
   text,
   live = false,
   mode,

@@ -67,7 +67,7 @@ import {
   type SpeechTurnLike,
 } from "./voiceprint-matcher";
 
-export const MOBILE_ENROLL_SOURCE_KIND = "mobile_meeting";
+const MOBILE_ENROLL_SOURCE_KIND = "mobile_meeting";
 const MIN_CLEAN_ENROLL_SECONDS = 4.0;
 const MAX_SYNC_PAGES = 1000;
 
@@ -371,7 +371,7 @@ function getActiveSlotStatesForMeeting(
  * Invalidate every in-flight enrollment slot belonging to `meetingId` so a
  * discarded recording can never be written back by a late response.
  */
-export function invalidateMeetingEnrollmentSlots(
+function invalidateMeetingEnrollmentSlots(
   db: SqliteDatabaseLike,
   meetingId: string
 ): void {
@@ -565,8 +565,7 @@ export async function syncCloudVoiceprintsCore(
     assertShouldContinue();
 
     // 1. Pull paginated full or incremental deltas FIRST using snapshot-pinned
-    //    `page_token` / `next_page_token` pagination (with legacy `next_revision`
-    //    fallback when `next_page_token` is absent), bounded HTTP 409 restart on
+    //    `page_token` / `next_page_token` pagination, bounded HTTP 409 restart on
     //    concurrent gallery writes, strict namespace verification, required
     //    `snapshot_revision` on multi-page walks, and atomic SQLite commit
     //    BEFORE performing any local extractions or upload mutations.
@@ -585,7 +584,6 @@ export async function syncCloudVoiceprintsCore(
       : Number(existingState?.cursor_revision ?? 0);
 
     for (let attempt = 0; attempt < MAX_SNAPSHOT_RESTARTS; attempt += 1) {
-      let pageSinceRevision: number | undefined = initialSinceRevision;
       let pageToken: string | undefined;
       const seenPageTokens = new Set<string>();
       const collectedPages: VoiceprintGalleryResponse[] = [];
@@ -601,7 +599,7 @@ export async function syncCloudVoiceprintsCore(
           gallery = await client.getVoiceprintGallery({
             namespace,
             model: VOICEPRINT_MODEL,
-            sinceRevision: pageSinceRevision,
+            sinceRevision: initialSinceRevision,
             pageToken,
             limit: options?.limit,
             includeEmbeddings: true,
@@ -719,32 +717,18 @@ export async function syncCloudVoiceprintsCore(
           typeof gallery.next_page_token === "string"
             ? gallery.next_page_token.trim()
             : "";
-        if (nextPageToken.length > 0) {
-          if (seenPageTokens.has(nextPageToken)) {
-            throw new Error(
-              "Voiceprint gallery pagination returned a duplicate next_page_token."
-            );
-          }
-          seenPageTokens.add(nextPageToken);
-          pageToken = nextPageToken;
-          continue;
-        }
-
-        const nextRev =
-          gallery.next_revision !== null && gallery.next_revision !== undefined
-            ? Number(gallery.next_revision)
-            : -1;
-        if (
-          !Number.isInteger(nextRev) ||
-          nextRev < 0 ||
-          (pageSinceRevision !== undefined && nextRev <= pageSinceRevision)
-        ) {
+        if (nextPageToken.length === 0) {
           throw new Error(
-            "Voiceprint gallery pagination failed to advance (missing next_page_token and non-advancing next_revision)."
+            "Voiceprint gallery pagination failed to advance (missing next_page_token)."
           );
         }
-        pageSinceRevision = nextRev;
-        pageToken = undefined;
+        if (seenPageTokens.has(nextPageToken)) {
+          throw new Error(
+            "Voiceprint gallery pagination returned a duplicate next_page_token."
+          );
+        }
+        seenPageTokens.add(nextPageToken);
+        pageToken = nextPageToken;
       }
 
       if (shouldRestartForSnapshotConflict) {

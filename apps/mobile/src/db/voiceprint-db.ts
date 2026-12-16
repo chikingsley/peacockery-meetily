@@ -10,7 +10,6 @@ import {
   DEFAULT_VOICEPRINT_NAMESPACE,
   VOICEPRINT_MODEL,
   type StoredVoiceprintRow,
-  type SyncedVoiceprintSample,
   type VoiceprintGalleryResponse,
   type VoiceprintSampleView,
   type VoiceprintSpeakerView,
@@ -255,7 +254,7 @@ export async function getVoiceprintSyncStateDb(
   return row ?? null;
 }
 
-export async function setVoiceprintSyncStateInTx(
+async function setVoiceprintSyncStateInTx(
   db: SqliteDatabaseLike,
   ownerScope: string,
   namespace: string,
@@ -274,39 +273,6 @@ export async function setVoiceprintSyncStateInTx(
        last_synced_at = excluded.last_synced_at`,
     [ownerScope, namespace, cursorRevision, cursor, lastSyncedAt]
   );
-}
-
-export async function setVoiceprintSyncStateDb(
-  db: SqliteDatabaseLike,
-  namespace: string,
-  cursorRevision: number | null,
-  cursor: string | null,
-  lastSyncedAt: string,
-  ownerScope = ""
-): Promise<void> {
-  await withSerializedWrite(db, () =>
-    setVoiceprintSyncStateInTx(
-      db,
-      ownerScope,
-      namespace,
-      cursorRevision,
-      cursor,
-      lastSyncedAt
-    )
-  );
-}
-
-export async function clearVoiceprintSyncStateDb(
-  db: SqliteDatabaseLike,
-  namespace: string,
-  ownerScope = ""
-): Promise<void> {
-  await withSerializedWrite(db, async () => {
-    await db.runAsync(
-      "DELETE FROM voiceprint_sync_state WHERE owner_scope = ? AND namespace = ?",
-      [ownerScope, namespace]
-    );
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +315,7 @@ async function refreshSpeakerLocalCountsInTx(
   );
 }
 
-export async function deleteCloudSpeakerLocalInTx(
+async function deleteCloudSpeakerLocalInTx(
   db: SqliteDatabaseLike,
   ownerScope: string,
   speakerId: string,
@@ -538,7 +504,7 @@ export async function upsertCloudSpeakerInTx(
  * pending-local-rename protection so an older tombstone can NEVER delete
  * a newer replacement sample or another namespace's row.
  */
-export async function deleteCloudSampleLocalInTx(
+async function deleteCloudSampleLocalInTx(
   db: SqliteDatabaseLike,
   ownerScope: string,
   sampleId: string,
@@ -620,7 +586,7 @@ export async function deleteCloudSampleLocalInTx(
   }
 }
 
-export async function upsertCloudSampleInTx(
+async function upsertCloudSampleInTx(
   db: SqliteDatabaseLike,
   ownerScope: string,
   sample: VoiceprintSampleView
@@ -883,16 +849,6 @@ export async function deleteCloudSampleLocalDb(
 ): Promise<void> {
   await withSerializedTransaction(db, async () => {
     await deleteCloudSampleLocalInTx(db, ownerScope, sampleId);
-  });
-}
-
-export async function upsertCloudSampleDb(
-  db: SqliteDatabaseLike,
-  sample: VoiceprintSampleView,
-  ownerScope = ""
-): Promise<void> {
-  await withSerializedTransaction(db, async () => {
-    await upsertCloudSampleInTx(db, ownerScope, sample);
   });
 }
 
@@ -1241,58 +1197,6 @@ export async function applySpeakerMergeLocalDb(
       "DELETE FROM voiceprint_speakers WHERE owner_scope = ? AND namespace = ? AND id = ?",
       [ownerScope, targetSpeaker.namespace, sourceSpeakerId]
     );
-  });
-}
-
-export async function upsertSeededVoiceprintsDb(
-  db: SqliteDatabaseLike,
-  samples: readonly SyncedVoiceprintSample[],
-  namespace = DEFAULT_VOICEPRINT_NAMESPACE,
-  ownerScope = ""
-): Promise<number> {
-  return withSerializedTransaction(db, async () => {
-    let inserted = 0;
-    for (const s of samples) {
-      if (
-        !s.speaker_name?.trim() ||
-        !Array.isArray(s.embedding) ||
-        s.embedding.length === 0
-      ) {
-        continue;
-      }
-      const kind = s.source_kind || "synced";
-      const label = s.speaker_label || s.speaker_name.trim();
-      const id = `seed:${ownerScope}:${namespace}:${VOICEPRINT_MODEL}:${kind}:${s.source_id}:${label}`;
-      await db.runAsync(
-        `INSERT INTO voiceprints (
-           id, speaker_name, model, source_id, source_kind, speaker_label,
-           embedding_json, speech_seconds, is_seeded, updated_at,
-           namespace, owner_scope, pending_upload, sync_origin,
-           cloud_revision, desired_revision
-         )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 0, 'seeded', 0, 0)
-         ON CONFLICT(owner_scope, namespace, model, source_id, source_kind, speaker_label) DO UPDATE SET
-           speaker_name = CASE WHEN voiceprints.is_seeded = 1 AND voiceprints.cloud_sample_id IS NULL THEN excluded.speaker_name ELSE voiceprints.speaker_name END,
-           embedding_json = CASE WHEN voiceprints.is_seeded = 1 AND voiceprints.cloud_sample_id IS NULL THEN excluded.embedding_json ELSE voiceprints.embedding_json END,
-           speech_seconds = CASE WHEN voiceprints.is_seeded = 1 AND voiceprints.cloud_sample_id IS NULL THEN excluded.speech_seconds ELSE voiceprints.speech_seconds END,
-           updated_at = excluded.updated_at`,
-        [
-          id,
-          s.speaker_name.trim(),
-          VOICEPRINT_MODEL,
-          s.source_id,
-          kind,
-          label,
-          JSON.stringify(s.embedding),
-          s.speech_seconds ?? 0,
-          s.updated_at ?? new Date().toISOString(),
-          namespace,
-          ownerScope,
-        ]
-      );
-      inserted += 1;
-    }
-    return inserted;
   });
 }
 

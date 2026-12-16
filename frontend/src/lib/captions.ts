@@ -4,7 +4,7 @@ import { voiceService } from "@/services/voiceService";
 
 export type CaptionTranslationMode = "en" | "zh-TW" | "both" | "off";
 
-export type CaptionTargetLanguage = "en" | "zh-TW";
+type CaptionTargetLanguage = "en" | "zh-TW";
 
 export const CAPTION_TRANSLATION_MODE_STORAGE_KEY =
   "peacockery-meetily.captionTranslationMode";
@@ -90,9 +90,7 @@ export function setCaptionTranslationMode(mode: CaptionTranslationMode): void {
   modeListeners.forEach((listener) => listener());
 }
 
-export function subscribeCaptionTranslationMode(
-  listener: () => void
-): () => void {
+function subscribeCaptionTranslationMode(listener: () => void): () => void {
   modeListeners.add(listener);
 
   const onStorage = (event: StorageEvent) => {

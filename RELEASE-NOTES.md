@@ -1,4 +1,3 @@
-- Added optional, generic HTTPS Workspace Sync (`/api/workspace/v1/*`) across Desktop and Mobile, disabled by default for local-only users and isolated per workspace with URL-bound credentials and immediate disconnect teardown.
-- Added two-way meeting prep brief sync with optimistic version checks and non-destructive conflict resolution, durable FIFO call-action queueing, live recording heartbeat sync, and scoped recording publication.
-- Added multi-device Cloud Voiceprints sync (`peacockery-voice` gallery API), a Settings Voiceprints manager for renaming, merging, and deleting profiles, and native contact search in the speaker picker.
-- Hardened recording consent gates, concurrent local-edit preservation during recording pull and push, monotonic version guards, and bounded HTTP error sanitization.
+- Removed all retired file-based legacy fallbacks (`synced-voiceprints.json`, `managed-agenda.json`, `call-changes/`, plain workspace token fallback, and legacy `next_revision` pagination fallback) across Desktop, Shared, and Mobile.
+- Simplified publication defaults to `publish_to_workspace` only and removed the unused legacy voiceprint cache badge and mobile JSON seed import UI (along with the embedded 1.29 MB mobile seed payload).
+- Removed dead Rust, frontend, shared, and mobile exports and unused dependencies (`expo-document-picker`) to pass strict `knip` and `clippy` checks with zero findings.

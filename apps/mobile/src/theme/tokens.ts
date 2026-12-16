@@ -31,7 +31,7 @@ export interface ThemePalette {
   shadowColor: string;
 }
 
-export const LIGHT_THEME: ThemePalette = {
+const LIGHT_THEME: ThemePalette = {
   isDark: false,
   bg: "#FFFFFF",
   surface: "#F8F8FA",
@@ -61,7 +61,7 @@ export const LIGHT_THEME: ThemePalette = {
   shadowColor: "#09090B",
 };
 
-export const DARK_THEME: ThemePalette = {
+const DARK_THEME: ThemePalette = {
   isDark: true,
   bg: "#0A0A0B",
   surface: "#111113",

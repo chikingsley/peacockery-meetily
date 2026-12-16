@@ -398,12 +398,6 @@ impl AudioAligner {
         Some((mic, sys, segments))
     }
 
-    #[allow(dead_code)]
-    pub fn drain_matched(&mut self) -> Option<(Vec<f32>, Vec<f32>)> {
-        self.drain_matched_with_segments()
-            .map(|(mic, sys, _)| (mic, sys))
-    }
-
     /// Whatever is left at stop or simultaneous swap boundary, padded to a common length.
     fn drain_remaining_with_segments(
         &mut self,
@@ -455,7 +449,7 @@ impl AudioAligner {
     /// when the other stream kept advancing during a live device swap.
     ///
     /// Appends silence to the **back** of the swapped stream's queue (up to the other queue's
-    /// length) — NEVER `push_front` before already-captured old speech — so chronological order
+    /// length) - NEVER `push_front` before already-captured old speech - so chronological order
     /// is preserved (`old speech -> silence gap -> new speech`) while preventing negative skew on
     /// the replacement stream.
     pub fn pad_discontinuity_at_boundary(&mut self, swapped: &DeviceType) {
@@ -1201,7 +1195,7 @@ impl AudioPipeline {
             }
 
             // Only allow idle/max_wait draining when `receiver` is genuinely exhausted (or closed)
-            // AND the corresponding staging queue is empty — never mistake staging budget
+            // AND the corresponding staging queue is empty - never mistake staging budget
             // saturation for an idle stream.
             if !*channel_closed && (self.pending_mic.is_empty() || self.pending_sys.is_empty()) {
                 let status = self.drain_receiver_into_staging();
@@ -1703,7 +1697,7 @@ mod tests {
         // Covers Finding 2 (regression test #2):
         // 60 ms matched old speech -> 140 ms mic swap gap (sys keeps running) -> 10 ms new speech.
         // Exact required order:
-        //   0..60 ms   = old speech (0.7) — NEVER moved forward!
+        //   0..60 ms   = old speech (0.7) - NEVER moved forward!
         //   60..200 ms = silence gap (0.0)
         //   200..210 ms = new speech (0.9)
         let mut a = AudioAligner::new(RATE, 0.0);
@@ -1838,7 +1832,7 @@ mod tests {
             .all(|(m, s)| m == &vec![0.5; 100] && s == &vec![0.25; 100]));
 
         // 2. AudioPipeline end-to-end: 13 × 100 ms matched pairs pushed back-to-back into mpsc
-        //    BEFORE the pipeline task even starts polling — 100% retained, 0 dropped!
+        //    BEFORE the pipeline task even starts polling - 100% retained, 0 dropped!
         let (tx, rx) = mpsc::unbounded_channel();
         let (rec_tx, mut rec_rx) = mpsc::unbounded_channel();
         let win = (PIPELINE_SAMPLE_RATE * WINDOW_MS / 1000) as usize;
@@ -3284,7 +3278,7 @@ mod tests {
     fn mic_overflow_preserves_matched_prefix_and_policy_metadata() {
         // Finding 7 regression test:
         // Feed 480 matched samples (mic gen 1, headset isolated, value 0.77) + 240,000 additional
-        // mic samples (gen 2, webcam open, value 0.15) — AND then 9,600 more unmatched samples to
+        // mic samples (gen 2, webcam open, value 0.15) - AND then 9,600 more unmatched samples to
         // actually trigger overflow trimming! Verify `0..480` matched samples AND their
         // `(isolated=true, is_headset=true, gen=1)` metadata remain 100% preserved and the
         // `mic_segments` total-length invariant holds at every step.
@@ -3839,11 +3833,11 @@ mod tests {
 
     #[test]
     fn m1_shared_resume_timeline_eliminates_mic_system_drift_across_four_resumes() {
-        // MEDIUM (M1) regression test — exact `gpt-6.3-astra` probe:
+        // MEDIUM (M1) regression test - exact `gpt-6.3-astra` probe:
         // Exercise BOTH production WASAPI guards (`app_loopback::run_guarded_mixer_tick_with_need`
         // for `AllSystemAudio` at 20 ms ticks AND `app_loopback::drain_single_stream_guarded` for
         // `WasapiMicCapture` at 10 ms packets) feeding directly into production `AudioAligner`
-        // across 4 consecutive pause/resume cycles — verifying BOTH:
+        // across 4 consecutive pause/resume cycles - verifying BOTH:
         //   (A) Symmetric 10 ms mic / 20 ms system phase (previously drifted +10 ms per resume = 40 ms!)
         //   (B) Asymmetric 4 ms mic / 7 ms system phase with 3 stale paused FIFO packets per resume!
         // Assert: 0.00 ms (0 samples) relative drift at Resume 1, 2, 3, and 4, exact 0-sample

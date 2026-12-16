@@ -1,12 +1,5 @@
 import * as SQLite from "expo-sqlite";
-import {
-  DEFAULT_VOICEPRINT_NAMESPACE,
-  type StoredVoiceprintRow,
-  type SyncedVoiceprintSample,
-  type VoiceprintGalleryResponse,
-  type VoiceprintSampleView,
-  type VoiceprintSpeakerView,
-} from "@peacockery-meetily/shared";
+import type { StoredVoiceprintRow } from "@peacockery-meetily/shared";
 
 import {
   CAPTION_TRANSLATIONS_UPSERT_SQL,
@@ -17,40 +10,17 @@ import {
   writeSettingsAtomically,
 } from "./schema-sql";
 import {
-  applyCloudGalleryDeltaDb,
-  applySpeakerMergeLocalDb,
-  clearVoiceprintSyncStateDb,
-  deleteCloudSampleLocalDb,
-  deleteCloudSpeakerLocalDb,
-  deletePendingVoiceprintEnrollmentsForMeetingDb,
-  findLocalVoiceprintBySlotDb,
   getVoiceprintSyncStateDb,
   hasUnsyncedLocalVoiceprintsDb,
-  listCloudSampleIdsForMeetingDb,
-  listPendingVoiceprintEnrollmentsDb,
-  listUnsyncedLocalVoiceprintsDb,
   listVoiceprintSummariesDb,
   loadAllVoiceprintsDb,
   renameSpeakerInMeetingDb,
-  setVoiceprintSyncStateDb,
-  upsertCloudSampleDb,
-  upsertCloudSpeakerDb,
-  upsertLocalVoiceprintDb,
-  upsertSeededVoiceprintsDb,
-  type LocalVoiceprintSlotRow,
-  type PendingVoiceprintEnrollmentRow,
-  type UnsyncedLocalVoiceprintRow,
   type VoiceprintSummary,
   type VoiceprintSummaryList,
   type VoiceprintSyncState,
 } from "./voiceprint-db";
 
-export { withSerializedTransaction, withSerializedWrite };
-
 export type {
-  LocalVoiceprintSlotRow,
-  PendingVoiceprintEnrollmentRow,
-  UnsyncedLocalVoiceprintRow,
   VoiceprintSummary,
   VoiceprintSummaryList,
   VoiceprintSyncState,
@@ -318,39 +288,6 @@ export async function insertTranscriptRow(row: TranscriptRow): Promise<void> {
   });
 }
 
-export async function replaceFinalTranscripts(
-  meetingId: string,
-  rows: TranscriptRow[]
-): Promise<void> {
-  const db = await getDatabase();
-  await withSerializedTransaction(db, async () => {
-    await db.runAsync(
-      "DELETE FROM transcripts WHERE meeting_id = ? AND source = 'final'",
-      [meetingId]
-    );
-    for (const row of rows) {
-      const rawSpeaker = row.raw_speaker ?? row.speaker;
-      await db.runAsync(
-        `INSERT INTO transcripts
-         (id, meeting_id, source, speaker, raw_speaker, transcript, timestamp, audio_start_time, audio_end_time, duration, sequence)
-         VALUES (?, ?, 'final', ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          row.id,
-          meetingId,
-          row.speaker,
-          rawSpeaker,
-          row.transcript,
-          row.timestamp,
-          row.audio_start_time,
-          row.audio_end_time,
-          row.duration,
-          row.sequence,
-        ]
-      );
-    }
-  });
-}
-
 export async function getMeetingTranscripts(
   meetingId: string,
   preferredSource: "best" | "live" | "final" = "best"
@@ -437,166 +374,12 @@ export async function getVoiceprintSyncState(
   return getVoiceprintSyncStateDb(db, namespace, ownerScope);
 }
 
-export async function setVoiceprintSyncState(
-  namespace: string,
-  cursorRevision: number | null,
-  cursor: string | null,
-  lastSyncedAt: string,
-  ownerScope = ""
-): Promise<void> {
-  const db = await getDatabase();
-  await setVoiceprintSyncStateDb(
-    db,
-    namespace,
-    cursorRevision,
-    cursor,
-    lastSyncedAt,
-    ownerScope
-  );
-}
-
-export async function clearVoiceprintSyncState(
-  namespace: string,
-  ownerScope = ""
-): Promise<void> {
-  const db = await getDatabase();
-  await clearVoiceprintSyncStateDb(db, namespace, ownerScope);
-}
-
-export async function upsertCloudSpeaker(
-  speaker: VoiceprintSpeakerView,
-  ownerScope = ""
-): Promise<void> {
-  const db = await getDatabase();
-  await upsertCloudSpeakerDb(db, speaker, ownerScope);
-}
-
-export async function upsertCloudSample(
-  sample: VoiceprintSampleView,
-  ownerScope = ""
-): Promise<void> {
-  const db = await getDatabase();
-  await upsertCloudSampleDb(db, sample, ownerScope);
-}
-
-export async function deleteCloudSpeakerLocal(
-  speakerId: string,
-  ownerScope = ""
-): Promise<void> {
-  const db = await getDatabase();
-  await deleteCloudSpeakerLocalDb(db, speakerId, ownerScope);
-}
-
-export async function deleteCloudSampleLocal(
-  sampleId: string,
-  ownerScope = ""
-): Promise<void> {
-  const db = await getDatabase();
-  await deleteCloudSampleLocalDb(db, sampleId, ownerScope);
-}
-
-export async function applyCloudGalleryDelta(
-  gallery: VoiceprintGalleryResponse,
-  options: {
-    ownerScope?: string;
-    expectedNamespace?: string;
-    isFullSync: boolean;
-    shouldContinue?: () => boolean;
-    syncedAt: string;
-  }
-): Promise<{ deltaSpeakers: number; deltaSamples: number }> {
-  const db = await getDatabase();
-  return applyCloudGalleryDeltaDb(db, gallery, options);
-}
-
-export async function applySpeakerMergeLocal(
-  targetSpeaker: VoiceprintSpeakerView,
-  sourceSpeakerId: string,
-  ownerScope = ""
-): Promise<void> {
-  const db = await getDatabase();
-  await applySpeakerMergeLocalDb(db, targetSpeaker, sourceSpeakerId, ownerScope);
-}
-
-export async function upsertSeededVoiceprints(
-  samples: readonly SyncedVoiceprintSample[],
-  namespace = DEFAULT_VOICEPRINT_NAMESPACE,
-  ownerScope = ""
-): Promise<number> {
-  const db = await getDatabase();
-  return upsertSeededVoiceprintsDb(db, samples, namespace, ownerScope);
-}
-
-export async function upsertLocalVoiceprint(input: {
-  speakerName: string;
-  sourceId: string;
-  sourceKind?: string;
-  speakerLabel: string;
-  embedding: number[];
-  speechSeconds: number;
-  namespace?: string;
-  model?: string;
-  ownerScope?: string;
-  cloudSampleId?: string | null;
-  speakerId?: string | null;
-  pendingUpload?: boolean;
-  syncOrigin?: string;
-  cloudRevision?: number;
-  desiredRevision?: number;
-}): Promise<void> {
-  const db = await getDatabase();
-  await upsertLocalVoiceprintDb(db, input);
-}
-
-export async function findLocalVoiceprintBySlot(params: {
-  ownerScope: string;
-  namespace: string;
-  model?: string;
-  sourceId: string;
-  sourceKind: string;
-  speakerLabel: string;
-}): Promise<LocalVoiceprintSlotRow | null> {
-  const db = await getDatabase();
-  return findLocalVoiceprintBySlotDb(db, params);
-}
-
-export async function listUnsyncedLocalVoiceprints(
-  namespace: string,
-  ownerScope: string
-): Promise<UnsyncedLocalVoiceprintRow[]> {
-  const db = await getDatabase();
-  return listUnsyncedLocalVoiceprintsDb(db, namespace, ownerScope);
-}
-
 export async function hasUnsyncedLocalVoiceprints(
   namespace: string,
   ownerScope: string
 ): Promise<boolean> {
   const db = await getDatabase();
   return hasUnsyncedLocalVoiceprintsDb(db, namespace, ownerScope);
-}
-
-export async function listPendingVoiceprintEnrollments(
-  namespace: string,
-  ownerScope: string
-): Promise<PendingVoiceprintEnrollmentRow[]> {
-  const db = await getDatabase();
-  return listPendingVoiceprintEnrollmentsDb(db, namespace, ownerScope);
-}
-
-export async function deletePendingVoiceprintEnrollmentsForMeeting(
-  meetingId: string
-): Promise<void> {
-  const db = await getDatabase();
-  await deletePendingVoiceprintEnrollmentsForMeetingDb(db, meetingId);
-}
-
-export async function listCloudSampleIdsForMeeting(
-  meetingId: string,
-  ownerScope: string
-): Promise<string[]> {
-  const db = await getDatabase();
-  return listCloudSampleIdsForMeetingDb(db, meetingId, ownerScope);
 }
 
 export async function loadAllVoiceprints(

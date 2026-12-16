@@ -1,12 +1,9 @@
 import {
   buildSpeakerGallery,
-  computeVoiceOwnerScope,
   DEFAULT_VOICEPRINT_NAMESPACE,
   isValidVoiceprintNamespace,
-  parseSyncedVoiceprintsFile,
   type VoiceApiClient,
   type VoiceprintEntry,
-  type VoiceprintSampleDeleteResponse,
   type VoiceprintSpeakerDeleteResponse,
   type VoiceprintSpeakerMergeResponse,
   type VoiceprintSpeakerUpdateRequest,
@@ -20,27 +17,21 @@ import {
   getSetting,
   getVoiceprintSyncState,
   hasUnsyncedLocalVoiceprints,
-  listVoiceprintSummaries,
   loadAllVoiceprints,
   renameSpeakerInMeeting,
   setSetting,
   type TranscriptRow,
-  upsertSeededVoiceprints,
 } from "../db/database";
 import {
   identifyMeetingSpeakersCore,
-  type AutoNamedSpeaker,
   type IdentifySpeakersResult,
-  type LiveProbeTier,
   type SuggestedSpeakerMatch,
 } from "./voiceprint-matcher";
 import {
   cleanupDiscardedMeetingVoiceprintsCore,
-  deleteCloudSampleCore,
   deleteCloudSpeakerCore,
   enrollSpeakerFromMeetingCore,
   mergeCloudSpeakersCore,
-  renameCloudSpeakerCore,
   syncCloudVoiceprintsCore,
   updateCloudSpeakerMetadataCore,
   type DiscardVoiceprintCleanupResult,
@@ -50,125 +41,27 @@ import {
 } from "./voiceprints-core";
 
 export type {
-  AutoNamedSpeaker,
   DiscardVoiceprintCleanupResult,
   EnrollSpeakerResult,
   IdentifySpeakersResult,
-  LiveProbeTier,
   SpeakerContactMetadata,
   SuggestedSpeakerMatch,
   SyncCloudVoiceprintsResult,
 };
 
-export async function getActiveVoiceprintNamespace(): Promise<string> {
+async function getActiveVoiceprintNamespace(): Promise<string> {
   const stored = await getSetting("voiceprint_namespace");
   if (stored && isValidVoiceprintNamespace(stored)) {
     return stored.trim();
   }
-  const seedNs = getLocalDevSeed().voiceprints?.namespace?.trim();
+  const seedNs = getLocalDevSeed().voiceprintNamespace?.trim();
   if (seedNs && isValidVoiceprintNamespace(seedNs)) {
     return seedNs;
   }
   return DEFAULT_VOICEPRINT_NAMESPACE;
 }
 
-/**
- * Auto-import seeded voiceprints from local-seed.generated.ts on startup
- * when new or not yet imported. Safe & idempotent.
- */
-export async function bootstrapSeededVoiceprints(ownerScope = ""): Promise<{
-  imported: number;
-  speakerCount: number;
-  sampleCount: number;
-  updatedAt: string | null;
-}> {
-  const activeNamespace = await getActiveVoiceprintNamespace();
-  const seed = getLocalDevSeed();
-  const vp = seed.voiceprints;
-  if (vp && Array.isArray(vp.samples) && vp.samples.length > 0) {
-    const seedNamespace =
-      vp.namespace && isValidVoiceprintNamespace(vp.namespace)
-        ? vp.namespace.trim()
-        : activeNamespace;
-    let seedOwnerScope = "";
-    if (seed.baseUrl && seed.apiKey) {
-      try {
-        seedOwnerScope = computeVoiceOwnerScope(seed.baseUrl, seed.apiKey);
-      } catch {
-        seedOwnerScope = "";
-      }
-    }
-    const marker = `${seedOwnerScope}:${seedNamespace}:${vp.updated_at ?? ""}:${vp.samples.length}`;
-    const lastMarker = await getSetting("voiceprints_seed_marker");
-    if (lastMarker !== marker) {
-      const imported = await upsertSeededVoiceprints(
-        vp.samples,
-        seedNamespace,
-        seedOwnerScope
-      );
-      await setSetting("voiceprints_seed_marker", marker);
-      if (vp.updated_at) {
-        await setSetting("voiceprints_synced_at", vp.updated_at);
-      }
-      const summary = await listVoiceprintSummaries(
-        activeNamespace,
-        ownerScope
-      );
-      return {
-        imported,
-        speakerCount: summary.speakerCount,
-        sampleCount: summary.totalSamples,
-        updatedAt: vp.updated_at ?? null,
-      };
-    }
-  }
-
-  const summary = await listVoiceprintSummaries(activeNamespace, ownerScope);
-  const syncState = await getVoiceprintSyncState(activeNamespace, ownerScope);
-  const syncedAt =
-    syncState?.last_synced_at ?? (await getSetting("voiceprints_synced_at"));
-  return {
-    imported: 0,
-    speakerCount: summary.speakerCount,
-    sampleCount: summary.totalSamples,
-    updatedAt: syncedAt,
-  };
-}
-
-/** Manual import of a synced-voiceprints.json file from Settings. */
-export async function importVoiceprintsJson(
-  rawJson: string,
-  namespaceOverride?: string,
-  ownerScope = ""
-): Promise<{
-  imported: number;
-  speakerCount: number;
-  sampleCount: number;
-}> {
-  const parsed = parseSyncedVoiceprintsFile(JSON.parse(rawJson));
-  const activeNamespace =
-    namespaceOverride?.trim() || (await getActiveVoiceprintNamespace());
-  const targetNamespace =
-    parsed.namespace && isValidVoiceprintNamespace(parsed.namespace)
-      ? parsed.namespace.trim()
-      : activeNamespace;
-  const imported = await upsertSeededVoiceprints(
-    parsed.samples,
-    targetNamespace,
-    ownerScope
-  );
-  if (parsed.updated_at) {
-    await setSetting("voiceprints_synced_at", parsed.updated_at);
-  }
-  const summary = await listVoiceprintSummaries(activeNamespace, ownerScope);
-  return {
-    imported,
-    speakerCount: summary.speakerCount,
-    sampleCount: summary.totalSamples,
-  };
-}
-
-export async function buildActiveGallery(
+async function buildActiveGallery(
   selfCanonical?: string | null,
   namespace?: string,
   ownerScope?: string
@@ -329,9 +222,6 @@ export async function enrollSpeakerFromMeeting(params: {
   });
 }
 
-/** Backward-compatible alias for manual/passive speaker enrollment. */
-export const passivelyEnrollSpeaker = enrollSpeakerFromMeeting;
-
 /**
  * Remove all pending voiceprint enrollments, local voiceprints, and any
  * already-uploaded cloud samples belonging to a discarded recording.
@@ -342,22 +232,6 @@ export async function cleanupDiscardedMeetingVoiceprints(
 ): Promise<DiscardVoiceprintCleanupResult> {
   const db = await getDatabase();
   return cleanupDiscardedMeetingVoiceprintsCore(db, { client, meetingId });
-}
-
-export async function renameCloudSpeaker(
-  client: VoiceApiClient,
-  speakerId: string,
-  newDisplayName: string,
-  expectedRevision?: number
-): Promise<VoiceprintSpeakerView> {
-  const db = await getDatabase();
-  return renameCloudSpeakerCore(
-    db,
-    client,
-    speakerId,
-    newDisplayName,
-    expectedRevision
-  );
 }
 
 export async function updateCloudSpeakerMetadata(
@@ -384,12 +258,4 @@ export async function deleteCloudSpeaker(
 ): Promise<VoiceprintSpeakerDeleteResponse> {
   const db = await getDatabase();
   return deleteCloudSpeakerCore(db, client, speakerId);
-}
-
-export async function deleteCloudSample(
-  client: VoiceApiClient,
-  sampleId: string
-): Promise<VoiceprintSampleDeleteResponse> {
-  const db = await getDatabase();
-  return deleteCloudSampleCore(db, client, sampleId);
 }

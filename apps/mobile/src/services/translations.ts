@@ -4,12 +4,10 @@ import {
 } from "../db/database";
 import {
   clearLiveTranslationsForMeeting,
-  clearTranslationsForTexts,
   configureTranslationDb,
   getMemoryCachedTranslation,
   isMeetingDiscarded,
   prefetchCommittedLine,
-  rememberLiveInterimTranslation,
   rememberTranslatedCaption,
   translateCommittedCaption,
 } from "./translations-core";
@@ -25,11 +23,9 @@ export {
 } from "./live-interim-translator";
 export {
   clearLiveTranslationsForMeeting,
-  clearTranslationsForTexts,
   getMemoryCachedTranslation,
   isMeetingDiscarded,
   prefetchCommittedLine,
-  rememberLiveInterimTranslation,
   rememberTranslatedCaption,
   translateCommittedCaption,
 };

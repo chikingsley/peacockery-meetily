@@ -55,7 +55,6 @@ import {
   type InterimTranslationItem,
 } from "../services/translations";
 import {
-  bootstrapSeededVoiceprints,
   enrollSpeakerFromMeeting,
   syncCloudVoiceprints,
   type SpeakerContactMetadata,
@@ -669,7 +668,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ownerScope,
           loaded.voiceprintNamespace
         );
-        const vpSeed = await bootstrapSeededVoiceprints(ownerScope);
         const [vpSummary, syncState] = await Promise.all([
           listVoiceprintSummaries(loaded.voiceprintNamespace, ownerScope),
           getVoiceprintSyncState(loaded.voiceprintNamespace, ownerScope),
@@ -688,7 +686,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         setVoiceprints({
           ...vpSummary,
-          updatedAt: syncState?.last_synced_at ?? vpSeed.updatedAt,
+          updatedAt: syncState?.last_synced_at ?? null,
           lastSyncedAt: syncState?.last_synced_at ?? null,
           syncing: false,
           lastSyncError: null,

@@ -145,11 +145,6 @@ function SpeakerRow({
                 Local only
               </span>
             )}
-            {speaker.source === "legacy" && (
-              <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
-                Legacy cache
-              </span>
-            )}
           </div>
           {contactSummary && (
             <p className="truncate text-xs text-muted-foreground">

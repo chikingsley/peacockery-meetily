@@ -43,7 +43,7 @@ export interface SuggestedSpeakerMatch {
   margin: number;
 }
 
-export type LiveProbeTier = 6 | 14 | 30;
+type LiveProbeTier = 6 | 14 | 30;
 
 export interface IdentifySpeakersResult {
   autoNamed: AutoNamedSpeaker[];
@@ -57,7 +57,7 @@ export interface PackedAudioPayload {
   totalSeconds: number;
 }
 
-export function collectTurnsBySpeaker(
+function collectTurnsBySpeaker(
   rows: readonly SpeechTurnLike[]
 ): Record<string, VoiceprintSegment[]> {
   const map: Record<string, VoiceprintSegment[]> = {};

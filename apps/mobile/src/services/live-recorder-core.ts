@@ -133,7 +133,7 @@ export interface LiveRecorderDeps {
   dbRetryDelayMs?: number;
 }
 
-export const FRAME_DURATION_SECONDS = 0.1; // 100 ms per 16 kHz / 1600-sample frame
+const FRAME_DURATION_SECONDS = 0.1; // 100 ms per 16 kHz / 1600-sample frame
 const MAX_BUFFERED_FRAMES = 300; // 30 s at 100 ms per frame
 const NOVA_FALLBACK_MODEL = "deepgram-nova-3";
 const DEFAULT_WS_FINISH_TIMEOUT_MS = 8_000;

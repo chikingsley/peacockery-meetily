@@ -24,7 +24,7 @@ export interface SyncRequestInput {
   shouldContinue?: () => boolean;
 }
 
-export interface SyncRunContext {
+interface SyncRunContext {
   target: SyncTargetInfo;
   shouldContinue: () => boolean;
 }

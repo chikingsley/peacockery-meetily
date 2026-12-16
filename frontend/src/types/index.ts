@@ -12,7 +12,7 @@ export interface SummaryDataResponse {
 
 export type MeetingSummary = SummaryDataResponse;
 
-export type SummaryProcessStatus =
+type SummaryProcessStatus =
   | "pending"
   | "processing"
   | "completed"

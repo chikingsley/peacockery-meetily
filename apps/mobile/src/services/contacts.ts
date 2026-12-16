@@ -320,10 +320,6 @@ const defaultContactsService = new PhoneContactsService(
   createNativeExpoContactsAdapter()
 );
 
-export function getContactsPermissionStatus(): Promise<ContactsPermissionStatus> {
-  return defaultContactsService.getPermissionStatus();
-}
-
 export function loadPhoneContactsIfGranted(options?: {
   forceRefresh?: boolean;
 }): Promise<{ status: ContactsPermissionStatus; contacts: PhoneContact[] }> {
@@ -334,8 +330,4 @@ export function requestAndLoadPhoneContacts(options?: {
   forceRefresh?: boolean;
 }): Promise<{ status: ContactsPermissionStatus; contacts: PhoneContact[] }> {
   return defaultContactsService.requestAndLoad(options);
-}
-
-export function clearPhoneContactsCache(): void {
-  defaultContactsService.clearCache();
 }

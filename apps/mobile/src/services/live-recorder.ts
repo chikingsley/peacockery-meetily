@@ -8,15 +8,11 @@ import {
   insertTranscriptRow,
 } from "../db/database";
 import {
-  FRAME_DURATION_SECONDS,
   LiveRecordingControllerCore,
-  type DiscardLiveRecordingResult,
   type LivePreviewState,
   type LiveRecorderCallbacks,
   type LiveRecorderDeps,
   type LiveSessionStatus,
-  type PcmRecorderLike,
-  type StopLiveRecordingResult,
 } from "./live-recorder-core";
 import {
   clearLiveTranslationsForMeeting,
@@ -28,15 +24,10 @@ import {
 } from "./voiceprints";
 
 export {
-  FRAME_DURATION_SECONDS,
-  LiveRecordingControllerCore,
-  type DiscardLiveRecordingResult,
   type LivePreviewState,
   type LiveRecorderCallbacks,
   type LiveRecorderDeps,
   type LiveSessionStatus,
-  type PcmRecorderLike,
-  type StopLiveRecordingResult,
 };
 
 function defaultExpoDeps(): LiveRecorderDeps {

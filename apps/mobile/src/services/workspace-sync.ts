@@ -51,7 +51,7 @@ const CREDENTIAL_OR_CORP_SUFFIX_RE =
   /^(?:jr\.?|sr\.?|ii|iii|iv|v|phd|ph\.d\.?|md|m\.d\.?|pe|p\.e\.?|cpa|esq\.?|inc\.?|llc|ltd\.?|corp\.?|co\.?)$/i;
 
 /** Strip generic trailing organization tags and normalize whitespace / `Last, First`. */
-export function cleanAgendaPersonName(raw: string | null | undefined): string | null {
+function cleanAgendaPersonName(raw: string | null | undefined): string | null {
   if (!raw) return null;
   let value = raw.trim().replace(/\s+/g, " ");
   if (!value || value.includes("@")) return null;
@@ -373,14 +373,14 @@ export function canReuseSavedWorkspaceToken(
   return normalizedSaved !== null && normalizedSaved === normalizedRequested;
 }
 
-export interface ResolveWorkspaceAuthInput {
+interface ResolveWorkspaceAuthInput {
   savedUrl: string | null | undefined;
   requestedUrl: string;
   enteredToken?: string | null;
   readSavedToken: (expectedUrl?: string | null) => Promise<string | null>;
 }
 
-export interface ResolvedWorkspaceAuth {
+interface ResolvedWorkspaceAuth {
   normalizedUrl: string;
   token: string;
   reusedSavedToken: boolean;
@@ -393,7 +393,7 @@ export interface ResolvedWorkspaceAuth {
  * (different origin, host, port, scheme, or case-sensitive path) or when no
  * workspace URL was previously saved.
  */
-export async function resolveWorkspaceAuth(
+async function resolveWorkspaceAuth(
   input: ResolveWorkspaceAuthInput
 ): Promise<ResolvedWorkspaceAuth> {
   const rawUrl = input.requestedUrl.trim();
@@ -470,41 +470,40 @@ export function encodeBoundWorkspaceToken(url: string, token: string): string {
 
 /**
  * Decode a stored workspace credential strictly for `expectedUrl`.
- * Returns `null` whenever a URL-bound envelope targets a different normalized URL,
+ * Requires a valid versioned `{ v: 1, url, token }` JSON envelope matching
+ * `expectedUrl`; returns `null` for plain/malformed tokens, mismatched URLs,
  * or whenever no workspace URL is currently configured.
- * Legacy plain tokens (non-JSON strings stored before envelope binding) continue to decode
- * when `expectedUrl` is a valid normalized URL.
  */
 export function decodeBoundWorkspaceTokenForUrl(
   raw: string | null | undefined,
   expectedUrl: string | null | undefined
 ): string | null {
   const trimmed = raw?.trim() ?? "";
-  if (!trimmed) {
+  if (!trimmed || !trimmed.startsWith("{")) {
     return null;
   }
   const normalizedExpected = tryNormalizeWorkspaceUrl(expectedUrl);
-  if (trimmed.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(trimmed) as Partial<BoundWorkspaceTokenEnvelope>;
-      if (
-        parsed.v !== 1 ||
-        typeof parsed.url !== "string" ||
-        typeof parsed.token !== "string"
-      ) {
-        return null;
-      }
-      const envUrl = tryNormalizeWorkspaceUrl(parsed.url);
-      const cleanToken = parsed.token.trim();
-      if (!envUrl || !cleanToken || !normalizedExpected) {
-        return null;
-      }
-      return envUrl === normalizedExpected ? cleanToken : null;
-    } catch {
+  if (!normalizedExpected) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as Partial<BoundWorkspaceTokenEnvelope>;
+    if (
+      parsed.v !== 1 ||
+      typeof parsed.url !== "string" ||
+      typeof parsed.token !== "string"
+    ) {
       return null;
     }
+    const envUrl = tryNormalizeWorkspaceUrl(parsed.url);
+    const cleanToken = parsed.token.trim();
+    if (!envUrl || !cleanToken) {
+      return null;
+    }
+    return envUrl === normalizedExpected ? cleanToken : null;
+  } catch {
+    return null;
   }
-  return normalizedExpected ? trimmed : null;
 }
 
 export async function readWorkspaceTokenFromStore(

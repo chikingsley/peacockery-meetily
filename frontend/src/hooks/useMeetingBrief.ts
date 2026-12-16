@@ -7,7 +7,7 @@ import { errorMessage, voiceService } from "@/services/voiceService";
 
 const WORKSPACE_CHANGED_EVENT = "meetily-workspace-changed";
 
-export type CallAttemptRow = Awaited<
+type CallAttemptRow = Awaited<
   ReturnType<typeof voiceService.callAttempts>
 >[number];
 

@@ -69,7 +69,7 @@ function generateUuidV4(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-export async function getOrCreateInstallationId(): Promise<string> {
+async function getOrCreateInstallationId(): Promise<string> {
   try {
     const existing = await SecureStore.getItemAsync(SECURE_INSTALL_ID);
     if (existing && existing.length >= 20) {
@@ -89,7 +89,7 @@ export async function getOrCreateInstallationId(): Promise<string> {
   }
 }
 
-export async function readApiKey(): Promise<string | null> {
+async function readApiKey(): Promise<string | null> {
   try {
     const stored = await SecureStore.getItemAsync(SECURE_API_KEY);
     if (stored && stored.trim()) {
@@ -144,7 +144,7 @@ export async function readWorkspaceToken(
   return null;
 }
 
-export async function clearWorkspaceCredentials(): Promise<void> {
+async function clearWorkspaceCredentials(): Promise<void> {
   await clearWorkspaceTokenInStore(SecureStore, SECURE_WORKSPACE_TOKEN);
 }
 
@@ -233,7 +233,7 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
     await setSetting("me_label", seedRecipient);
   }
 
-  const rawSeedNamespace = seed.voiceprints?.namespace?.trim() || null;
+  const rawSeedNamespace = seed.voiceprintNamespace?.trim() || null;
   const seedNamespace =
     rawSeedNamespace && isValidVoiceprintNamespace(rawSeedNamespace)
       ? rawSeedNamespace
