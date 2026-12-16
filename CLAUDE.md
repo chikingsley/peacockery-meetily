@@ -18,7 +18,7 @@ command and event. Change it in the same edit when the contract changes.
 - `frontend/src-tauri/`: Windows desktop app (package `peacockery-meetily`, lib `app_lib`): audio capture,
   recording, live sessions, final transcript, SQLite, commands.
 - `frontend/src/`: desktop UI.
-- `scripts/`: Windows build, CICA install, and local mobile dev seed generation (`sync-mobile-seed.mjs`).
+- `scripts/`: Windows build, release, and installation helpers.
 
 ## Commands
 
