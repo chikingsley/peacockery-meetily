@@ -1,46 +1,102 @@
-import React from "react";
-import { StyleSheet, View } from "react-native";
+import React, { useEffect, useRef } from "react";
+import { Animated, StyleSheet, View } from "react-native";
 
+import { useApp } from "../state/AppContext";
 import { useTheme } from "../theme/tokens";
 
-const BAR_WEIGHTS = [
-  0.35, 0.55, 0.72, 0.9, 1.0, 0.85, 0.65, 0.95, 1.0, 0.8, 0.6, 0.88, 0.7, 0.5,
-  0.38,
-];
+const BAR_COUNT = 28;
+const BAR_HEIGHT = 24;
+const MIN_SCALE = 0.14;
 
 interface Props {
-  level: number; // 0..1
   active: boolean;
   paused: boolean;
 }
 
-export function AudioLevelMeter({ level, active, paused }: Props) {
+/**
+ * Rolling 28-bar live audio waveform driven directly from the isolated 10 Hz
+ * audio-level subscription via native-driver scaleY transforms (zero React
+ * re-renders per frame).
+ */
+export const AudioLevelMeter = React.memo(function AudioLevelMeter({
+  active,
+  paused,
+}: Props) {
   const theme = useTheme();
-  const clamped = Math.max(0, Math.min(1, level));
+  const { subscribeAudioLevel } = useApp();
+
+  const barScales = useRef<Animated.Value[]>(
+    Array.from({ length: BAR_COUNT }, () => new Animated.Value(MIN_SCALE))
+  ).current;
+  const samplesRef = useRef<number[]>(new Array<number>(BAR_COUNT).fill(0));
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+
+  useEffect(() => {
+    if (!active) {
+      samplesRef.current.fill(0);
+      for (let i = 0; i < BAR_COUNT; i += 1) {
+        barScales[i].setValue(MIN_SCALE);
+      }
+      return;
+    }
+
+    const unsubscribe = subscribeAudioLevel((rms) => {
+      const clamped = pausedRef.current ? 0 : Math.max(0, Math.min(1, rms));
+      const arr = samplesRef.current;
+      for (let i = 0; i < BAR_COUNT - 1; i += 1) {
+        arr[i] = arr[i + 1];
+      }
+      arr[BAR_COUNT - 1] = clamped;
+
+      for (let i = 0; i < BAR_COUNT; i += 1) {
+        const sample = arr[i];
+        const target =
+          MIN_SCALE + Math.pow(sample, 0.78) * (1 - MIN_SCALE);
+        Animated.timing(barScales[i], {
+          toValue: target,
+          duration: 85,
+          useNativeDriver: true,
+        }).start();
+      }
+    });
+
+    return unsubscribe;
+  }, [active, subscribeAudioLevel, barScales]);
+
+  useEffect(() => {
+    if (paused) {
+      samplesRef.current.fill(0);
+      for (let i = 0; i < BAR_COUNT; i += 1) {
+        Animated.timing(barScales[i], {
+          toValue: MIN_SCALE,
+          duration: 140,
+          useNativeDriver: true,
+        }).start();
+      }
+    }
+  }, [paused, barScales]);
+
+  const barColor = paused ? theme.warning : theme.text;
 
   return (
-    <View style={styles.container}>
-      {BAR_WEIGHTS.map((weight, idx) => {
-        const energy = active && !paused ? Math.min(1, clamped * weight * 1.25) : 0;
-        const height = 4 + Math.round(energy * 22);
-        const color = !active
-          ? theme.borderStrong
-          : paused
-            ? theme.warning
-            : energy > 0.75
-              ? theme.danger
-              : energy > 0.35
-                ? theme.accent
-                : theme.primary;
+    <View
+      style={styles.bars}
+      accessibilityLabel={
+        paused ? "Microphone paused" : "Live microphone level"
+      }
+    >
+      {barScales.map((scaleY, idx) => {
+        const ageAlpha = 0.28 + (idx / (BAR_COUNT - 1)) * 0.72;
         return (
-          <View
+          <Animated.View
             key={idx}
             style={[
               styles.bar,
               {
-                height,
-                backgroundColor: color,
-                opacity: active && !paused ? 0.4 + energy * 0.6 : 0.45,
+                backgroundColor: barColor,
+                opacity: paused ? 0.38 : ageAlpha,
+                transform: [{ scaleY }],
               },
             ]}
           />
@@ -48,17 +104,18 @@ export function AudioLevelMeter({ level, active, paused }: Props) {
       })}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
-  container: {
+  bars: {
     flexDirection: "row",
     alignItems: "center",
     gap: 3,
-    height: 28,
+    height: BAR_HEIGHT,
   },
   bar: {
-    width: 3,
-    borderRadius: 2,
+    width: 2.5,
+    height: BAR_HEIGHT,
+    borderRadius: 1.5,
   },
 });

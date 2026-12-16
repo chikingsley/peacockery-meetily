@@ -3,13 +3,17 @@ import ExpoModulesCore
 import Foundation
 
 public final class PcmRecorderModule: Module {
-  private let sampleRate: Double = 16_000
-  private let frameSamples: Int = 1_600
-  private let frameBytes: Int = 3_200
-  private let bytesPerSecond: Double = 32_000
+  private let captureSampleRate: Double = 48_000
+  private let streamSampleRate: Double = 16_000
+  private let decimationFactor: Int = 3
+  private let captureFrameSamples: Int = 4_800
+  private let captureFrameBytes: Int = 9_600
+  private let streamFrameBytes: Int = 3_200
+  private let fileBytesPerSecond: Double = 96_000
   private let wavHeaderBytes: UInt64 = 44
 
   private let lock = NSLock()
+  private let writerQueue = DispatchQueue(label: "studio.peacockery.meetily.wavWriter", qos: .utility)
   private var engine: AVAudioEngine?
   private var fileHandle: FileHandle?
   private var activeFilePath: String?
@@ -18,7 +22,7 @@ public final class PcmRecorderModule: Module {
   private var bytesWritten: UInt64 = 0
   private var seq: Int = 0
   private var pendingPcm = Data()
-  private var pauseTimer: DispatchSourceTimer?
+  private var decimator = Decimator3x()
 
   public func definition() -> ModuleDefinition {
     Name("PcmRecorder")
@@ -33,6 +37,7 @@ public final class PcmRecorderModule: Module {
       self.lock.lock()
       if self.running {
         self.paused = true
+        self.decimator.reset()
       }
       self.lock.unlock()
     }
@@ -88,7 +93,8 @@ public final class PcmRecorderModule: Module {
     if FileManager.default.fileExists(atPath: cleanPath) {
       try FileManager.default.removeItem(atPath: cleanPath)
     }
-    FileManager.default.createFile(atPath: cleanPath, contents: buildWavHeader(dataBytes: 0))
+    let initialHeader = buildWavHeader(dataBytes: 0, sampleRate: UInt32(captureSampleRate), channels: 1)
+    FileManager.default.createFile(atPath: cleanPath, contents: initialHeader)
     let handle = try FileHandle(forUpdating: fileURL)
     handle.seekToEndOfFile()
 
@@ -98,6 +104,7 @@ public final class PcmRecorderModule: Module {
       mode: .measurement,
       options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers]
     )
+    try? session.setPreferredSampleRate(captureSampleRate)
     try session.setActive(true)
 
     let audioEngine = AVAudioEngine()
@@ -106,12 +113,12 @@ public final class PcmRecorderModule: Module {
 
     guard let targetFormat = AVAudioFormat(
       commonFormat: .pcmFormatInt16,
-      sampleRate: sampleRate,
+      sampleRate: captureSampleRate,
       channels: 1,
       interleaved: true
     ) else {
       handle.closeFile()
-      throw NSError(domain: "PcmRecorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create 16kHz mono format"])
+      throw NSError(domain: "PcmRecorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create 48kHz mono format"])
     }
 
     guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
@@ -126,13 +133,14 @@ public final class PcmRecorderModule: Module {
     bytesWritten = 0
     seq = 0
     pendingPcm.removeAll(keepingCapacity: true)
+    decimator.reset()
     paused = false
     running = true
     lock.unlock()
 
-    let silenceB64 = Data(count: frameBytes).base64EncodedString()
+    let silenceB64 = Data(count: streamFrameBytes).base64EncodedString()
 
-    inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
+    inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, _ in
       guard let self = self else { return }
 
       self.lock.lock()
@@ -141,7 +149,7 @@ public final class PcmRecorderModule: Module {
       self.lock.unlock()
       if !isRunning { return }
 
-      let ratio = self.sampleRate / max(1.0, inputFormat.sampleRate)
+      let ratio = self.captureSampleRate / max(1.0, inputFormat.sampleRate)
       let outCapacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 64
       guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
         return
@@ -175,23 +183,34 @@ public final class PcmRecorderModule: Module {
       }
       self.pendingPcm.append(chunk)
       var framesToEmit: [(Data, Double, Bool, Double, Int)] = []
+      var framesToWrite: [Data] = []
+      let currentHandle = self.fileHandle
 
-      while self.pendingPcm.count >= self.frameBytes {
-        let frame = self.pendingPcm.subdata(in: 0..<self.frameBytes)
-        self.pendingPcm.removeSubrange(0..<self.frameBytes)
+      while self.pendingPcm.count >= self.captureFrameBytes {
+        let frame48k = self.pendingPcm.subdata(in: 0..<self.captureFrameBytes)
+        self.pendingPcm.removeSubrange(0..<self.captureFrameBytes)
         self.seq += 1
         if isPaused {
-          let recSecs = Double(self.bytesWritten) / self.bytesPerSecond
+          let recSecs = Double(self.bytesWritten) / self.fileBytesPerSecond
           framesToEmit.append((Data(), 0.0, true, recSecs, self.seq))
         } else {
-          self.fileHandle?.write(frame)
-          self.bytesWritten += UInt64(self.frameBytes)
-          let recSecs = Double(self.bytesWritten) / self.bytesPerSecond
-          let rms = self.computeNormalizedLevel(frame)
-          framesToEmit.append((frame, rms, false, recSecs, self.seq))
+          framesToWrite.append(frame48k)
+          self.bytesWritten += UInt64(self.captureFrameBytes)
+          let recSecs = Double(self.bytesWritten) / self.fileBytesPerSecond
+          let frame16k = self.decimator.downsamplePcm16(frame48k)
+          let rms = self.computeNormalizedLevel(frame16k)
+          framesToEmit.append((frame16k, rms, false, recSecs, self.seq))
         }
       }
       self.lock.unlock()
+
+      if !framesToWrite.isEmpty, let fh = currentHandle {
+        self.writerQueue.async {
+          for f in framesToWrite {
+            fh.write(f)
+          }
+        }
+      }
 
       for (frameData, rms, framePaused, recSecs, frameSeq) in framesToEmit {
         let b64 = framePaused ? silenceB64 : frameData.base64EncodedString()
@@ -210,7 +229,7 @@ public final class PcmRecorderModule: Module {
 
     return [
       "filePath": cleanPath,
-      "sampleRate": Int(sampleRate)
+      "sampleRate": Int(captureSampleRate)
     ]
   }
 
@@ -227,8 +246,7 @@ public final class PcmRecorderModule: Module {
     activeFilePath = nil
     let finalBytes = bytesWritten
     pendingPcm.removeAll()
-    pauseTimer?.cancel()
-    pauseTimer = nil
+    decimator.reset()
     lock.unlock()
 
     if let audioEngine = audioEngine {
@@ -236,10 +254,12 @@ public final class PcmRecorderModule: Module {
       audioEngine.stop()
     }
 
+    writerQueue.sync {}
+
     if let handle = handle {
       if !discardFile && wasRunning {
         handle.seek(toFileOffset: 0)
-        handle.write(buildWavHeader(dataBytes: finalBytes))
+        handle.write(buildWavHeader(dataBytes: finalBytes, sampleRate: UInt32(captureSampleRate), channels: 1))
         try? handle.synchronize()
       }
       handle.closeFile()
@@ -253,7 +273,7 @@ public final class PcmRecorderModule: Module {
 
     return [
       "filePath": discardFile ? "" : finalPath,
-      "durationSeconds": Double(finalBytes) / bytesPerSecond,
+      "durationSeconds": Double(finalBytes) / fileBytesPerSecond,
       "bytesWritten": Int(finalBytes)
     ]
   }
@@ -271,11 +291,35 @@ public final class PcmRecorderModule: Module {
     let fileLen = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
     let availablePcmBytes = fileLen > wavHeaderBytes ? fileLen - wavHeaderBytes : 0
 
+    var fileSampleRate: Double = streamSampleRate
+    var fileChannels: Int = 1
+    if fileLen >= wavHeaderBytes {
+      try reader.seek(toOffset: 0)
+      let hdr = reader.readData(ofLength: Int(wavHeaderBytes))
+      if hdr.count >= 28,
+         String(data: hdr.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
+         String(data: hdr.subdata(in: 8..<12), encoding: .ascii) == "WAVE" {
+        let ch = hdr.withUnsafeBytes { raw -> UInt16 in
+          raw.load(fromByteOffset: 22, as: UInt16.self).littleEndian
+        }
+        let sr = hdr.withUnsafeBytes { raw -> UInt32 in
+          raw.load(fromByteOffset: 24, as: UInt32.self).littleEndian
+        }
+        if ch >= 1 && ch <= 2 {
+          fileChannels = Int(ch)
+        }
+        if sr >= 8_000 && sr <= 192_000 {
+          fileSampleRate = Double(sr)
+        }
+      }
+    }
+
     guard let jsonData = speakerSegmentsJson.data(using: .utf8),
           let inputMap = try JSONSerialization.jsonObject(with: jsonData) as? [String: [[String: Any]]] else {
       throw NSError(domain: "PcmRecorder", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid speakerSegmentsJson"])
     }
 
+    let bytesPerFrame = UInt64(fileChannels * 2)
     var remapped: [String: [[String: Double]]] = [:]
     var pcmOut = Data()
     var outCursorSamples: UInt64 = 0
@@ -285,20 +329,37 @@ public final class PcmRecorderModule: Module {
       for seg in segments {
         let startSec = max(0.0, (seg["start"] as? Double) ?? 0.0)
         let endSec = max(startSec, (seg["end"] as? Double) ?? startSec)
-        let startByte = min(UInt64(startSec * sampleRate) * 2, availablePcmBytes)
-        let endByte = min(max(startByte, UInt64(endSec * sampleRate) * 2), availablePcmBytes)
+        let rawStart = UInt64(startSec * fileSampleRate) * bytesPerFrame
+        let rawEnd = UInt64(endSec * fileSampleRate) * bytesPerFrame
+        let startByte = min(rawStart - (rawStart % bytesPerFrame), availablePcmBytes)
+        let endByte = min(max(startByte, rawEnd - (rawEnd % bytesPerFrame)), availablePcmBytes)
         let sliceLen = Int(endByte - startByte)
-        if sliceLen < 2 { continue }
+        if sliceLen < Int(bytesPerFrame) { continue }
 
         try reader.seek(toOffset: wavHeaderBytes + startByte)
         let readData = reader.readData(ofLength: sliceLen)
-        let evenLen = readData.count - (readData.count % 2)
-        if evenLen < 2 { continue }
-        pcmOut.append(readData.prefix(evenLen))
+        let alignedLen = readData.count - (readData.count % Int(bytesPerFrame))
+        if alignedLen < Int(bytesPerFrame) { continue }
 
-        let segStartOut = Double(outCursorSamples) / sampleRate
-        outCursorSamples += UInt64(evenLen / 2)
-        let segEndOut = Double(outCursorSamples) / sampleRate
+        let alignedData = readData.prefix(alignedLen)
+        let monoData = fileChannels == 1 ? Data(alignedData) : mixToMonoPcm16(Data(alignedData), channels: fileChannels)
+
+        let out16k: Data
+        if Int(fileSampleRate) == Int(streamSampleRate) {
+          out16k = monoData
+        } else if Int(fileSampleRate) == Int(captureSampleRate) {
+          var dec = Decimator3x()
+          out16k = dec.downsamplePcm16(monoData)
+        } else {
+          out16k = resampleMonoLinearPcm16(monoData, srcRate: fileSampleRate, dstRate: streamSampleRate)
+        }
+
+        if out16k.count < 2 { continue }
+        pcmOut.append(out16k)
+
+        let segStartOut = Double(outCursorSamples) / streamSampleRate
+        outCursorSamples += UInt64(out16k.count / 2)
+        let segEndOut = Double(outCursorSamples) / streamSampleRate
         speakerRemapped.append(["start": segStartOut, "end": segEndOut])
       }
       if !speakerRemapped.isEmpty {
@@ -306,7 +367,7 @@ public final class PcmRecorderModule: Module {
       }
     }
 
-    var wav = buildWavHeader(dataBytes: UInt64(pcmOut.count))
+    var wav = buildWavHeader(dataBytes: UInt64(pcmOut.count), sampleRate: UInt32(streamSampleRate), channels: 1)
     wav.append(pcmOut)
     let remappedJsonData = try JSONSerialization.data(withJSONObject: remapped)
     let remappedJson = String(data: remappedJsonData, encoding: .utf8) ?? "{}"
@@ -314,12 +375,14 @@ public final class PcmRecorderModule: Module {
     return [
       "wavBase64": wav.base64EncodedString(),
       "segmentsBySpeakerJson": remappedJson,
-      "totalSeconds": Double(outCursorSamples) / sampleRate
+      "totalSeconds": Double(outCursorSamples) / streamSampleRate
     ]
   }
 
-  private func buildWavHeader(dataBytes: UInt64) -> Data {
+  private func buildWavHeader(dataBytes: UInt64, sampleRate: UInt32, channels: UInt16) -> Data {
     let clamped = UInt32(min(dataBytes, UInt64(UInt32.max - 36)))
+    let blockAlign = channels * 2
+    let byteRate = sampleRate * UInt32(blockAlign)
     var data = Data()
     data.append("RIFF".data(using: .ascii)!)
     var riffSize = (36 + clamped).littleEndian
@@ -330,20 +393,64 @@ public final class PcmRecorderModule: Module {
     data.append(Data(bytes: &fmtSize, count: 4))
     var audioFormat = UInt16(1).littleEndian
     data.append(Data(bytes: &audioFormat, count: 2))
-    var numChannels = UInt16(1).littleEndian
+    var numChannels = channels.littleEndian
     data.append(Data(bytes: &numChannels, count: 2))
-    var sr = UInt32(16_000).littleEndian
+    var sr = sampleRate.littleEndian
     data.append(Data(bytes: &sr, count: 4))
-    var byteRate = UInt32(32_000).littleEndian
-    data.append(Data(bytes: &byteRate, count: 4))
-    var blockAlign = UInt16(2).littleEndian
-    data.append(Data(bytes: &blockAlign, count: 2))
+    var br = byteRate.littleEndian
+    data.append(Data(bytes: &br, count: 4))
+    var ba = blockAlign.littleEndian
+    data.append(Data(bytes: &ba, count: 2))
     var bitsPerSample = UInt16(16).littleEndian
     data.append(Data(bytes: &bitsPerSample, count: 2))
     data.append("data".data(using: .ascii)!)
     var dataSize = clamped.littleEndian
     data.append(Data(bytes: &dataSize, count: 4))
     return data
+  }
+
+  private func mixToMonoPcm16(_ input: Data, channels: Int) -> Data {
+    let frameBytes = channels * 2
+    let frames = input.count / frameBytes
+    var out = Data(count: frames * 2)
+    input.withUnsafeBytes { rawIn in
+      out.withUnsafeMutableBytes { rawOut in
+        let src = rawIn.bindMemory(to: Int16.self)
+        let dst = rawOut.bindMemory(to: Int16.self)
+        for f in 0..<frames {
+          var sum = 0
+          for ch in 0..<channels {
+            sum += Int(src[f * channels + ch])
+          }
+          dst[f] = Int16(clamping: sum / channels)
+        }
+      }
+    }
+    return out
+  }
+
+  private func resampleMonoLinearPcm16(_ input: Data, srcRate: Double, dstRate: Double) -> Data {
+    let inSamples = input.count / 2
+    guard inSamples >= 2, srcRate > 0, dstRate > 0 else { return Data() }
+    let outSamples = Int((Double(inSamples) * dstRate) / srcRate)
+    guard outSamples > 0 else { return Data() }
+    var out = Data(count: outSamples * 2)
+    let ratio = srcRate / dstRate
+    input.withUnsafeBytes { rawIn in
+      out.withUnsafeMutableBytes { rawOut in
+        let src = rawIn.bindMemory(to: Int16.self)
+        let dst = rawOut.bindMemory(to: Int16.self)
+        for j in 0..<outSamples {
+          let pos = Double(j) * ratio
+          let idx = min(inSamples - 2, max(0, Int(pos)))
+          let frac = pos - Double(idx)
+          let s0 = Double(src[idx])
+          let s1 = Double(src[idx + 1])
+          dst[j] = Int16(clamping: Int((s0 + (s1 - s0) * frac).rounded()))
+        }
+      }
+    }
+    return out
   }
 
   private func computeNormalizedLevel(_ pcm: Data) -> Double {
@@ -361,5 +468,70 @@ public final class PcmRecorderModule: Module {
     if rms <= 1e-6 { return 0.0 }
     let db = 20.0 * log10(rms)
     return min(1.0, max(0.0, (db + 60.0) / 60.0))
+  }
+
+  private struct Decimator3x {
+    private static let taps = 15
+    private static let historyLen = taps - 1
+    private static let coeffs: [Double] = {
+      let fc = 7_200.0 / 48_000.0
+      let half = (taps - 1) / 2
+      var raw = [Double](repeating: 0.0, count: taps)
+      var sum = 0.0
+      for k in 0..<taps {
+        let m = k - half
+        let sinc = m == 0 ? 2.0 * fc : sin(2.0 * Double.pi * fc * Double(m)) / (Double.pi * Double(m))
+        let window = 0.54 - 0.46 * cos(2.0 * Double.pi * Double(k) / Double(taps - 1))
+        let v = sinc * window
+        raw[k] = v
+        sum += v
+      }
+      return raw.map { $0 / sum }
+    }()
+
+    private var history = [Float](repeating: 0, count: Decimator3x.historyLen)
+
+    mutating func reset() {
+      for i in 0..<history.count {
+        history[i] = 0
+      }
+    }
+
+    mutating func downsamplePcm16(_ input: Data) -> Data {
+      let inSamples = input.count / 2
+      let outSamples = inSamples / 3
+      guard outSamples > 0 else { return Data() }
+
+      var work = [Float](repeating: 0, count: Decimator3x.historyLen + inSamples)
+      for i in 0..<Decimator3x.historyLen {
+        work[i] = history[i]
+      }
+
+      input.withUnsafeBytes { raw in
+        let src = raw.bindMemory(to: Int16.self)
+        for i in 0..<inSamples {
+          work[Decimator3x.historyLen + i] = Float(Int16(littleEndian: src[i]))
+        }
+      }
+
+      var out = Data(count: outSamples * 2)
+      out.withUnsafeMutableBytes { rawOut in
+        let dst = rawOut.bindMemory(to: Int16.self)
+        for j in 0..<outSamples {
+          let endIdx = Decimator3x.historyLen + j * 3
+          var acc = 0.0
+          for k in 0..<Decimator3x.taps {
+            acc += Decimator3x.coeffs[k] * Double(work[endIdx - k])
+          }
+          let clamped = Int16(clamping: Int(acc.rounded()))
+          dst[j] = clamped.littleEndian
+        }
+      }
+
+      for i in 0..<Decimator3x.historyLen {
+        history[i] = work[inSamples + i]
+      }
+      return out
+    }
   }
 }

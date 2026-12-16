@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import {
   captionCacheKey,
+  isUsefulCaptionTranslation,
   planCaptionTranslations,
   type CaptionTranslationMode,
   type VoiceApiClient,
@@ -42,7 +43,9 @@ export const TranslatedCaptionLine = React.memo(function TranslatedCaptionLine({
       const key = captionCacheKey(plan);
       const mem = getMemoryCachedTranslation(plan);
       if (mem !== undefined) {
-        setResolved((prev) => (prev[key] === mem ? prev : { ...prev, [key]: mem }));
+        setResolved((prev) =>
+          prev[key] === mem ? prev : { ...prev, [key]: mem }
+        );
         continue;
       }
 
@@ -70,7 +73,12 @@ export const TranslatedCaptionLine = React.memo(function TranslatedCaptionLine({
   const items = plans.flatMap((plan) => {
     const key = captionCacheKey(plan);
     const val = getMemoryCachedTranslation(plan) ?? resolved[key];
-    if (!val || !val.trim()) return [];
+    if (
+      !val ||
+      !isUsefulCaptionTranslation(plan.sourceText, val, plan.targetLang)
+    ) {
+      return [];
+    }
     return [{ key, targetLang: plan.targetLang, text: val.trim() }];
   });
 
@@ -79,7 +87,7 @@ export const TranslatedCaptionLine = React.memo(function TranslatedCaptionLine({
   }
 
   return (
-    <View style={[styles.container, { borderLeftColor: theme.accent }]}>
+    <View style={[styles.container, { borderLeftColor: theme.accentBorder }]}>
       {items.map((item) => (
         <Text
           key={item.key}
@@ -100,7 +108,7 @@ const styles = StyleSheet.create({
     gap: 3,
   },
   translatedText: {
-    fontSize: 14,
-    lineHeight: 20,
+    fontSize: 14.5,
+    lineHeight: 21,
   },
 });

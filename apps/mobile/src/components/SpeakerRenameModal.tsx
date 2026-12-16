@@ -10,7 +10,7 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { useTheme } from "../theme/tokens";
 
@@ -30,6 +30,7 @@ export function SpeakerRenameModal({
   onConfirm,
 }: Props) {
   const theme = useTheme();
+  const insets = useSafeAreaInsets();
   const [name, setName] = useState("");
 
   useEffect(() => {
@@ -43,7 +44,10 @@ export function SpeakerRenameModal({
     const currentLow = (currentSpeaker ?? "").trim().toLowerCase();
     return knownSpeakers
       .filter((s) => s.toLowerCase() !== currentLow)
-      .filter((s) => !query || query === currentLow || s.toLowerCase().includes(query))
+      .filter(
+        (s) =>
+          !query || query === currentLow || s.toLowerCase().includes(query)
+      )
       .slice(0, 14);
   }, [knownSpeakers, name, currentSpeaker]);
 
@@ -66,7 +70,7 @@ export function SpeakerRenameModal({
     >
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : "height"}
-        style={styles.backdrop}
+        style={[styles.backdrop, { backgroundColor: theme.scrim }]}
       >
         <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
         <View
@@ -74,19 +78,20 @@ export function SpeakerRenameModal({
             styles.sheet,
             {
               backgroundColor: theme.surfaceElevated,
-              borderColor: theme.border,
+              borderTopColor: theme.border,
+              paddingBottom: Math.max(insets.bottom, 16) + 8,
             },
           ]}
         >
-          <View style={styles.header}>
-            <Text style={[styles.title, { color: theme.text }]}>
-              Rename Speaker
-            </Text>
-            <Pressable onPress={onClose} hitSlop={10}>
-              <Ionicons name="close" size={22} color={theme.textMuted} />
-            </Pressable>
+          <View style={styles.handleWrap}>
+            <View
+              style={[styles.handle, { backgroundColor: theme.borderStrong }]}
+            />
           </View>
 
+          <Text style={[styles.title, { color: theme.text }]}>
+            Rename Speaker
+          </Text>
           <Text style={[styles.hint, { color: theme.textMuted }]}>
             Updates every turn for “{currentSpeaker}” and learns their
             voiceprint for future meetings.
@@ -95,7 +100,7 @@ export function SpeakerRenameModal({
           <TextInput
             value={name}
             onChangeText={setName}
-            placeholder="Enter speaker name (e.g. Chi Ejimofor)"
+            placeholder="Enter speaker name"
             placeholderTextColor={theme.textMuted}
             autoFocus
             returnKeyType="done"
@@ -113,7 +118,7 @@ export function SpeakerRenameModal({
           {filteredSuggestions.length > 0 && (
             <View style={styles.quickSection}>
               <Text style={[styles.quickLabel, { color: theme.textMuted }]}>
-                Known team voices
+                Known voices
               </Text>
               <ScrollView
                 horizontal
@@ -131,14 +136,14 @@ export function SpeakerRenameModal({
                     style={({ pressed }) => [
                       styles.quickChip,
                       {
-                        backgroundColor: theme.primarySoft,
-                        borderColor: theme.primary,
-                        opacity: pressed ? 0.75 : 1,
+                        backgroundColor: theme.surfaceMuted,
+                        borderColor: theme.borderStrong,
+                        opacity: pressed ? 0.7 : 1,
                       },
                     ]}
                   >
                     <Text
-                      style={[styles.quickChipText, { color: theme.primary }]}
+                      style={[styles.quickChipText, { color: theme.text }]}
                     >
                       {person}
                     </Text>
@@ -151,22 +156,28 @@ export function SpeakerRenameModal({
           <View style={styles.actions}>
             <Pressable
               onPress={onClose}
-              style={[
+              style={({ pressed }) => [
                 styles.button,
-                { backgroundColor: theme.surfaceMuted },
+                {
+                  backgroundColor: theme.surfaceMuted,
+                  opacity: pressed ? 0.75 : 1,
+                },
               ]}
             >
-              <Text style={[styles.buttonText, { color: theme.textSecondary }]}>
+              <Text
+                style={[styles.buttonText, { color: theme.textSecondary }]}
+              >
                 Cancel
               </Text>
             </Pressable>
             <Pressable
               onPress={handleSave}
               disabled={!canSave}
-              style={[
+              style={({ pressed }) => [
                 styles.button,
                 {
                   backgroundColor: canSave ? theme.primary : theme.surfaceMuted,
+                  opacity: pressed && canSave ? 0.85 : 1,
                 },
               ]}
             >
@@ -189,35 +200,40 @@ export function SpeakerRenameModal({
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: "rgba(0,0,0,0.45)",
     justifyContent: "flex-end",
-    padding: 16,
   },
   sheet: {
-    borderRadius: 20,
-    borderWidth: 1,
-    padding: 20,
-    maxWidth: 480,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 20,
     width: "100%",
+    maxWidth: 520,
     alignSelf: "center",
   },
-  header: {
-    flexDirection: "row",
+  handleWrap: {
     alignItems: "center",
-    justifyContent: "space-between",
+    paddingTop: 10,
+    paddingBottom: 10,
+  },
+  handle: {
+    width: 36,
+    height: 4,
+    borderRadius: 2,
   },
   title: {
-    fontSize: 18,
+    fontSize: 17,
     fontWeight: "700",
+    letterSpacing: -0.3,
   },
   hint: {
     fontSize: 13,
     lineHeight: 18,
-    marginTop: 6,
+    marginTop: 4,
     marginBottom: 14,
   },
   input: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 12,
     paddingHorizontal: 14,
     paddingVertical: 12,
@@ -227,11 +243,11 @@ const styles = StyleSheet.create({
     marginTop: 14,
   },
   quickLabel: {
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: "600",
     marginBottom: 8,
     textTransform: "uppercase",
-    letterSpacing: 0.4,
+    letterSpacing: 0.6,
   },
   quickRow: {
     gap: 8,
@@ -241,11 +257,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: 999,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   quickChipText: {
     fontSize: 13,
-    fontWeight: "600",
+    fontWeight: "500",
   },
   actions: {
     flexDirection: "row",

@@ -15,7 +15,7 @@ One concise paragraph summarizing the purpose and key outcome of the meeting.
 - Bullet list of concrete decisions agreed upon (or "None recorded." if none).
 
 ## Action Items
-- **Owner** — Task description (Due date if mentioned, plus [MM:SS] reference).
+- **Owner**: Task description (Due date if mentioned, plus [MM:SS] reference).
 
 ## Discussion Highlights
 - Concise bullet points covering main technical, commercial, or operational points discussed.

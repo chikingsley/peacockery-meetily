@@ -13,12 +13,13 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { LegendList } from "@legendapp/list/react-native";
 import {
-  CURATED_LIVE_MODELS,
   formatClockDuration,
   formatRecordingTime,
 } from "@peacockery-meetily/shared";
 
 import { AudioLevelMeter } from "../../src/components/AudioLevelMeter";
+import { EnginePickerButton } from "../../src/components/EnginePickerButton";
+import { ScalePressable } from "../../src/components/ScalePressable";
 import { SpeakerChip } from "../../src/components/SpeakerChip";
 import { SpeakerRenameModal } from "../../src/components/SpeakerRenameModal";
 import { TranslatedCaptionLine } from "../../src/components/TranslatedCaptionLine";
@@ -36,6 +37,7 @@ export default function RecordScreen() {
     voiceClient,
     voiceprints,
     recording,
+    updateSettings,
     setTranslationMode,
     setMeetingTitleDraft,
     startRecording,
@@ -49,13 +51,8 @@ export default function RecordScreen() {
 
   const [renameTarget, setRenameTarget] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
-
-  const engineMeta = useMemo(
-    () =>
-      CURATED_LIVE_MODELS.find((m) => m.id === recording.activeModel) ??
-      CURATED_LIVE_MODELS[0],
-    [recording.activeModel]
-  );
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleInputValue, setTitleInputValue] = useState("");
 
   const knownSpeakers = useMemo(() => {
     const names = new Set<string>();
@@ -70,6 +67,16 @@ export default function RecordScreen() {
     }
     return [...names];
   }, [settings.meLabel, recording.lines, voiceprints.speakers]);
+
+  const openTitleEdit = () => {
+    setTitleInputValue(recording.meetingTitle);
+    setEditingTitle(true);
+  };
+
+  const commitTitleEdit = () => {
+    setMeetingTitleDraft(titleInputValue.trim());
+    setEditingTitle(false);
+  };
 
   const handleStart = async () => {
     if (starting || recording.isRecording) return;
@@ -126,43 +133,21 @@ export default function RecordScreen() {
           ? theme.danger
           : theme.textMuted;
 
-  const statusText =
-    recording.isPaused
-      ? "Paused"
-      : recording.sessionStatus === "live"
-        ? "Live"
-        : recording.sessionStatus === "connecting"
-          ? "Connecting"
-          : recording.sessionStatus === "reconnecting"
-            ? "Reconnecting"
-            : recording.sessionStatus === "fallback"
-              ? "Nova Fallback"
-              : recording.sessionStatus === "stopping"
-                ? "Finishing"
-                : recording.sessionStatus === "offline"
-                  ? "Offline"
-                  : "Ready";
+  const displayTitle = recording.meetingTitle.trim() || "New recording";
 
   const renderLine = ({ item }: { item: TranscriptRow }) => (
-    <View
-      style={[
-        styles.turnCard,
-        {
-          backgroundColor: theme.surface,
-          borderColor: theme.border,
-        },
-      ]}
-    >
-      <View style={styles.turnHeader}>
+    <View style={styles.turnRow}>
+      <View style={styles.turnMeta}>
         {item.speaker ? (
-          <SpeakerChip
-            speaker={item.speaker}
-            meLabel={settings.meLabel}
-            onPress={() => setRenameTarget(item.speaker)}
-          />
-        ) : (
-          <View />
-        )}
+          <>
+            <SpeakerChip
+              speaker={item.speaker}
+              meLabel={settings.meLabel}
+              onPress={() => setRenameTarget(item.speaker)}
+            />
+            <Text style={[styles.metaDot, { color: theme.textMuted }]}>·</Text>
+          </>
+        ) : null}
         <Text style={[styles.timestamp, { color: theme.textMuted }]}>
           {formatRecordingTime(item.audio_start_time)}
         </Text>
@@ -186,32 +171,28 @@ export default function RecordScreen() {
     return (
       <View
         style={[
-          styles.interimCard,
-          {
-            backgroundColor: theme.primarySoft,
-            borderColor: theme.primary,
-          },
+          styles.interimWrap,
+          { borderLeftColor: theme.success },
         ]}
       >
-        <View style={styles.turnHeader}>
-          <View style={styles.liveChipRow}>
-            <View style={[styles.livePulse, { backgroundColor: theme.primary }]} />
-            <Text style={[styles.interimBadge, { color: theme.primary }]}>
-              {recording.preview.speaker ?? "Speaking…"}
-            </Text>
-          </View>
-          <Text style={[styles.timestamp, { color: theme.primary }]}>Live</Text>
+        <View style={styles.turnMeta}>
+          {recording.preview.speaker ? (
+            <>
+              <SpeakerChip
+                speaker={recording.preview.speaker}
+                meLabel={settings.meLabel}
+                onPress={() => setRenameTarget(recording.preview!.speaker)}
+              />
+              <Text style={[styles.metaDot, { color: theme.textMuted }]}>·</Text>
+            </>
+          ) : null}
+          <Text style={[styles.liveLabel, { color: theme.success }]}>Live</Text>
         </View>
         <Text style={[styles.interimText, { color: theme.text }]}>
           {recording.preview.text}
         </Text>
         {recording.interimTranslations.length > 0 && (
-          <View
-            style={[
-              styles.interimTransWrap,
-              { borderLeftColor: theme.accent },
-            ]}
-          >
+          <View style={styles.interimTransWrap}>
             {recording.interimTranslations.map((item, idx) => (
               <Text
                 key={`${item.targetLang}-${idx}`}
@@ -234,68 +215,73 @@ export default function RecordScreen() {
       edges={["top"]}
       style={[styles.safe, { backgroundColor: theme.bg }]}
     >
-      {/* Top Bar */}
+      {/* Single 52px native top bar */}
       <View
         style={[
           styles.topBar,
           {
-            backgroundColor: theme.surface,
+            backgroundColor: theme.bg,
             borderBottomColor: theme.border,
           },
         ]}
       >
-        <View style={styles.titleRow}>
-          <TextInput
-            value={recording.meetingTitle}
-            onChangeText={setMeetingTitleDraft}
-            placeholder="Meeting title"
-            placeholderTextColor={theme.textMuted}
-            style={[styles.titleInput, { color: theme.text }]}
-            returnKeyType="done"
+        <View style={styles.titleWrap}>
+          {editingTitle ? (
+            <TextInput
+              value={titleInputValue}
+              onChangeText={setTitleInputValue}
+              placeholder="New recording"
+              placeholderTextColor={theme.textMuted}
+              autoFocus
+              returnKeyType="done"
+              onSubmitEditing={commitTitleEdit}
+              onBlur={commitTitleEdit}
+              style={[styles.titleInput, { color: theme.text }]}
+            />
+          ) : (
+            <Pressable
+              onPress={openTitleEdit}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.titleTrigger,
+                { opacity: pressed ? 0.65 : 1 },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="Edit recording title"
+            >
+              <Text
+                style={[
+                  styles.titleText,
+                  {
+                    color: recording.meetingTitle.trim()
+                      ? theme.text
+                      : theme.textSecondary,
+                  },
+                ]}
+                numberOfLines={1}
+              >
+                {displayTitle}
+              </Text>
+              <Ionicons name="pencil" size={12} color={theme.textMuted} />
+            </Pressable>
+          )}
+        </View>
+
+        <View style={styles.topPills}>
+          <EnginePickerButton
+            modelId={recording.activeModel}
+            statusColor={statusColor}
+            disabled={recording.isRecording}
+            onSelect={(modelId) => void updateSettings({ liveModel: modelId })}
           />
           <TranslationModeButton
             mode={settings.captionTranslationMode}
             onSelect={(mode) => void setTranslationMode(mode)}
           />
         </View>
-
-        <View style={styles.metaRow}>
-          <View
-            style={[
-              styles.engineBadge,
-              { backgroundColor: theme.surfaceMuted },
-            ]}
-          >
-            <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
-            <Text
-              style={[styles.engineBadgeText, { color: theme.textSecondary }]}
-              numberOfLines={1}
-            >
-              {engineMeta.shortLabel} • {statusText}
-            </Text>
-          </View>
-
-          <View
-            style={[
-              styles.engineBadge,
-              { backgroundColor: theme.surfaceMuted },
-            ]}
-          >
-            <Ionicons
-              name="people-outline"
-              size={13}
-              color={theme.textSecondary}
-            />
-            <Text
-              style={[styles.engineBadgeText, { color: theme.textSecondary }]}
-            >
-              {voiceprints.speakerCount} voices
-            </Text>
-          </View>
-        </View>
       </View>
 
-      {/* Live Voiceprint Auto-Name & Suggestion Banners */}
+      {/* Live Voiceprint Auto-Name & Suggestion Strips */}
       {recording.lastAutoNamedBanner && recording.isRecording && (
         <View
           style={[
@@ -306,7 +292,7 @@ export default function RecordScreen() {
             },
           ]}
         >
-          <Ionicons name="sparkles" size={15} color={theme.success} />
+          <View style={[styles.bannerDot, { backgroundColor: theme.success }]} />
           <Text
             style={[styles.bannerText, { color: theme.success }]}
             numberOfLines={2}
@@ -321,7 +307,7 @@ export default function RecordScreen() {
           style={[
             styles.suggestionsWrap,
             {
-              backgroundColor: theme.warningSoft,
+              backgroundColor: theme.surface,
               borderBottomColor: theme.border,
             },
           ]}
@@ -329,21 +315,26 @@ export default function RecordScreen() {
           {recording.suggestions.map((sug) => (
             <View key={sug.speaker} style={styles.suggestionRow}>
               <Text
-                style={[styles.suggestionText, { color: theme.text }]}
+                style={[styles.suggestionText, { color: theme.textSecondary }]}
                 numberOfLines={1}
               >
                 {sug.speaker} sounds like{" "}
-                <Text style={{ fontWeight: "700" }}>{sug.candidateName}</Text> (
-                {Math.round(sug.score * 100)}%)
+                <Text style={{ fontWeight: "600", color: theme.text }}>
+                  {sug.candidateName}
+                </Text>{" "}
+                ({Math.round(sug.score * 100)}%)
               </Text>
               <View style={styles.suggestionBtns}>
                 <Pressable
                   onPress={() =>
                     void renameLiveSpeaker(sug.speaker, sug.candidateName)
                   }
-                  style={[
+                  style={({ pressed }) => [
                     styles.sugBtn,
-                    { backgroundColor: theme.primary },
+                    {
+                      backgroundColor: theme.primary,
+                      opacity: pressed ? 0.8 : 1,
+                    },
                   ]}
                 >
                   <Text
@@ -356,7 +347,7 @@ export default function RecordScreen() {
                   onPress={() => dismissSuggestion(sug.speaker)}
                   hitSlop={8}
                 >
-                  <Ionicons name="close" size={18} color={theme.textMuted} />
+                  <Ionicons name="close" size={17} color={theme.textMuted} />
                 </Pressable>
               </View>
             </View>
@@ -375,38 +366,41 @@ export default function RecordScreen() {
             },
           ]}
         >
-          <Ionicons name="key-outline" size={15} color={theme.warning} />
+          <Ionicons name="key-outline" size={14} color={theme.warning} />
           <Text style={[styles.bannerText, { color: theme.warning }]}>
-            Activate in Settings for live transcription & EN ↔ 繁中 translation
+            Activate in Settings for live transcription & bilingual captions
           </Text>
         </Pressable>
       )}
 
-      {/* Live Transcript Feed (LegendList) */}
+      {/* Cardless Editorial Transcript Stream */}
       <View style={styles.listWrap}>
         {recording.lines.length === 0 && !recording.preview?.text ? (
           <View style={styles.emptyState}>
             <View
               style={[
-                styles.emptyIconCircle,
-                { backgroundColor: theme.primarySoft },
+                styles.emptyEmblem,
+                {
+                  backgroundColor: theme.surface,
+                  borderColor: theme.borderStrong,
+                },
               ]}
             >
               <Ionicons
-                name={recording.isRecording ? "radio" : "mic-outline"}
-                size={34}
-                color={theme.primary}
+                name={recording.isRecording ? "radio-outline" : "mic-outline"}
+                size={21}
+                color={
+                  recording.isRecording ? theme.success : theme.textSecondary
+                }
               />
             </View>
             <Text style={[styles.emptyTitle, { color: theme.text }]}>
-              {recording.isRecording
-                ? "Listening for speech…"
-                : "Ready to record"}
+              {recording.isRecording ? "Listening..." : "Ready to record"}
             </Text>
             <Text style={[styles.emptySub, { color: theme.textMuted }]}>
               {recording.isRecording
-                ? "Live diarized lines, real-time EN ↔ 繁體中文 captions, and automatic speaker recognition will appear here."
-                : "Tap Start Recording to capture 16 kHz audio in the foreground or background with instant bilingual captions."}
+                ? "Speak naturally. Live captions and speaker labels will appear here."
+                : "Tap record to capture clear audio with live captions and speaker recognition."}
             </Text>
           </View>
         ) : (
@@ -414,7 +408,7 @@ export default function RecordScreen() {
             data={recording.lines}
             renderItem={renderLine}
             keyExtractor={(item) => item.id}
-            estimatedItemSize={110}
+            estimatedItemSize={96}
             maintainScrollAtEnd
             maintainScrollAtEndThreshold={0.25}
             contentContainerStyle={styles.listContent}
@@ -423,123 +417,140 @@ export default function RecordScreen() {
         )}
       </View>
 
-      {/* Bottom Recording Dock */}
+      {/* Voice Memos Studio Bottom Dock */}
       <View
         style={[
           styles.dock,
           {
-            backgroundColor: theme.surface,
+            backgroundColor: theme.bg,
             borderTopColor: theme.border,
           },
         ]}
       >
-        <View style={styles.meterRow}>
-          <AudioLevelMeter
-            level={recording.audioLevel}
-            active={recording.isRecording}
-            paused={recording.isPaused}
-          />
-          <Text style={[styles.clock, { color: theme.text }]}>
-            {formatClockDuration(recording.recordingSeconds)}
-          </Text>
-        </View>
-
         {!recording.isRecording ? (
-          <Pressable
-            onPress={() => void handleStart()}
-            disabled={starting}
-            style={({ pressed }) => [
-              styles.startButton,
-              {
-                backgroundColor: theme.primary,
-                opacity: pressed || starting ? 0.85 : 1,
-              },
-            ]}
-          >
-            {starting ? (
-              <ActivityIndicator color={theme.primaryText} />
-            ) : (
-              <>
-                <Ionicons name="mic" size={20} color={theme.primaryText} />
-                <Text
-                  style={[styles.startButtonText, { color: theme.primaryText }]}
-                >
-                  Start Recording
-                </Text>
-              </>
-            )}
-          </Pressable>
-        ) : (
-          <View style={styles.activeControls}>
-            <Pressable
-              onPress={handleDiscard}
-              disabled={recording.isStopping}
-              style={({ pressed }) => [
-                styles.iconActionBtn,
-                {
-                  backgroundColor: theme.surfaceMuted,
-                  opacity: pressed ? 0.75 : 1,
-                },
+          <View style={styles.idleDockWrap}>
+            <ScalePressable
+              onPress={() => void handleStart()}
+              disabled={starting}
+              pressScale={0.94}
+              style={[
+                styles.recordOuterRing,
+                { borderColor: theme.borderStrong },
               ]}
-              accessibilityLabel="Discard recording"
+              accessibilityRole="button"
+              accessibilityLabel="Start recording"
             >
-              <Ionicons name="trash-outline" size={20} color={theme.danger} />
-            </Pressable>
-
-            <Pressable
-              onPress={() =>
-                void (recording.isPaused ? resumeRecording() : pauseRecording())
-              }
-              disabled={recording.isStopping}
-              style={({ pressed }) => [
-                styles.pauseBtn,
-                {
-                  backgroundColor: recording.isPaused
-                    ? theme.warningSoft
-                    : theme.surfaceMuted,
-                  borderColor: recording.isPaused
-                    ? theme.warning
-                    : theme.border,
-                  opacity: pressed ? 0.8 : 1,
-                },
-              ]}
-            >
-              <Ionicons
-                name={recording.isPaused ? "play" : "pause"}
-                size={18}
-                color={recording.isPaused ? theme.warning : theme.text}
-              />
-              <Text
-                style={[
-                  styles.pauseBtnText,
-                  { color: recording.isPaused ? theme.warning : theme.text },
-                ]}
-              >
-                {recording.isPaused ? "Resume" : "Pause"}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={() => void handleStop()}
-              disabled={recording.isStopping}
-              style={({ pressed }) => [
-                styles.stopBtn,
-                {
-                  backgroundColor: theme.danger,
-                  opacity: pressed || recording.isStopping ? 0.8 : 1,
-                },
-              ]}
-            >
-              {recording.isStopping ? (
-                <ActivityIndicator color="#FFFFFF" size="small" />
+              {starting ? (
+                <ActivityIndicator color={theme.danger} />
               ) : (
-                <>
-                  <Ionicons name="stop" size={18} color="#FFFFFF" />
-                  <Text style={styles.stopBtnText}>Stop & Save</Text>
-                </>
+                <View
+                  style={[
+                    styles.recordInnerDisc,
+                    { backgroundColor: theme.danger },
+                  ]}
+                />
               )}
-            </Pressable>
+            </ScalePressable>
           </View>
+        ) : (
+          <>
+            <View style={styles.meterRow}>
+              <AudioLevelMeter
+                active={recording.isRecording}
+                paused={recording.isPaused}
+              />
+              <View style={styles.timerGroup}>
+                <View
+                  style={[
+                    styles.timerDot,
+                    {
+                      backgroundColor: recording.isPaused
+                        ? theme.warning
+                        : theme.danger,
+                    },
+                  ]}
+                />
+                <Text style={[styles.clock, { color: theme.text }]}>
+                  {formatClockDuration(recording.recordingSeconds)}
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.activeControls}>
+              <ScalePressable
+                onPress={handleDiscard}
+                disabled={recording.isStopping}
+                style={[
+                  styles.sideCircleBtn,
+                  {
+                    backgroundColor: theme.surfaceMuted,
+                    borderColor: theme.border,
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel="Discard recording"
+              >
+                <Ionicons
+                  name="trash-outline"
+                  size={20}
+                  color={theme.textSecondary}
+                />
+              </ScalePressable>
+
+              <ScalePressable
+                onPress={() => void handleStop()}
+                disabled={recording.isStopping}
+                pressScale={0.94}
+                style={[
+                  styles.recordOuterRing,
+                  { borderColor: theme.borderStrong },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel="Stop and save recording"
+              >
+                {recording.isStopping ? (
+                  <ActivityIndicator color={theme.danger} />
+                ) : (
+                  <View
+                    style={[
+                      styles.stopInnerSquare,
+                      { backgroundColor: theme.danger },
+                    ]}
+                  />
+                )}
+              </ScalePressable>
+
+              <ScalePressable
+                onPress={() =>
+                  void (recording.isPaused
+                    ? resumeRecording()
+                    : pauseRecording())
+                }
+                disabled={recording.isStopping}
+                style={[
+                  styles.sideCircleBtn,
+                  {
+                    backgroundColor: recording.isPaused
+                      ? theme.warningSoft
+                      : theme.surfaceMuted,
+                    borderColor: recording.isPaused
+                      ? theme.warning
+                      : theme.border,
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  recording.isPaused ? "Resume recording" : "Pause recording"
+                }
+              >
+                <Ionicons
+                  name={recording.isPaused ? "play" : "pause"}
+                  size={20}
+                  color={recording.isPaused ? theme.warning : theme.text}
+                />
+              </ScalePressable>
+            </View>
+          </>
         )}
       </View>
 
@@ -559,52 +570,52 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   topBar: {
+    height: 52,
     paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: 8,
-  },
-  titleRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    gap: 8,
   },
-  titleInput: {
+  titleWrap: {
     flex: 1,
-    fontSize: 18,
-    fontWeight: "700",
-    paddingVertical: 4,
+    minWidth: 0,
   },
-  metaRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  engineBadge: {
+  titleTrigger: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 999,
+    paddingVertical: 6,
   },
-  statusDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-  },
-  engineBadgeText: {
-    fontSize: 12,
+  titleText: {
+    fontSize: 16.5,
     fontWeight: "600",
+    letterSpacing: -0.3,
+    flexShrink: 1,
+  },
+  titleInput: {
+    fontSize: 16.5,
+    fontWeight: "600",
+    letterSpacing: -0.3,
+    paddingVertical: 4,
+  },
+  topPills: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
   banner: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    paddingHorizontal: 16,
-    paddingVertical: 9,
+    paddingHorizontal: 20,
+    paddingVertical: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  bannerDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   bannerText: {
     flex: 1,
@@ -612,16 +623,16 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   suggestionsWrap: {
-    paddingHorizontal: 16,
+    paddingHorizontal: 20,
     paddingVertical: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: 6,
+    gap: 8,
   },
   suggestionRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    gap: 10,
   },
   suggestionText: {
     flex: 1,
@@ -630,12 +641,12 @@ const styles = StyleSheet.create({
   suggestionBtns: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 10,
   },
   sugBtn: {
-    paddingHorizontal: 10,
+    paddingHorizontal: 11,
     paddingVertical: 5,
-    borderRadius: 8,
+    borderRadius: 999,
   },
   sugBtnText: {
     fontSize: 12,
@@ -645,158 +656,147 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   listContent: {
-    padding: 14,
-    gap: 10,
+    paddingTop: 8,
+    paddingBottom: 16,
   },
-  turnCard: {
-    padding: 14,
-    borderRadius: 14,
-    borderWidth: 1,
-    marginBottom: 10,
+  turnRow: {
+    paddingHorizontal: 20,
+    paddingVertical: 11,
   },
-  turnHeader: {
+  turnMeta: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    marginBottom: 7,
+    gap: 6,
+    marginBottom: 4,
+  },
+  metaDot: {
+    fontSize: 12,
   },
   timestamp: {
     fontSize: 12,
     fontVariant: ["tabular-nums"],
   },
   turnText: {
-    fontSize: 15.5,
-    lineHeight: 22.5,
+    fontSize: 16,
+    lineHeight: 24,
+    letterSpacing: -0.1,
   },
-  interimCard: {
-    padding: 14,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderStyle: "dashed",
+  interimWrap: {
+    marginHorizontal: 20,
+    marginTop: 6,
     marginBottom: 24,
+    paddingLeft: 12,
+    paddingVertical: 4,
+    borderLeftWidth: 2,
   },
-  liveChipRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  livePulse: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-  },
-  interimBadge: {
-    fontSize: 12.5,
-    fontWeight: "700",
+  liveLabel: {
+    fontSize: 12,
+    fontWeight: "600",
   },
   interimText: {
-    fontSize: 15.5,
-    lineHeight: 22,
-    opacity: 0.9,
+    fontSize: 16,
+    lineHeight: 24,
+    letterSpacing: -0.1,
+    opacity: 0.72,
   },
   interimTransWrap: {
-    marginTop: 6,
-    paddingLeft: 10,
-    borderLeftWidth: 2,
+    marginTop: 5,
     gap: 2,
   },
   interimTransText: {
-    fontSize: 14,
-    lineHeight: 20,
+    fontSize: 14.5,
+    lineHeight: 21,
     fontStyle: "italic",
   },
   emptyState: {
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: 32,
+    paddingHorizontal: 36,
   },
-  emptyIconCircle: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
+  emptyEmblem: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
-    marginBottom: 16,
+    marginBottom: 14,
   },
   emptyTitle: {
-    fontSize: 19,
-    fontWeight: "700",
-    marginBottom: 8,
+    fontSize: 17,
+    fontWeight: "600",
+    letterSpacing: -0.2,
+    marginBottom: 6,
   },
   emptySub: {
     fontSize: 14,
-    lineHeight: 21,
+    lineHeight: 20,
     textAlign: "center",
-    maxWidth: 320,
+    maxWidth: 280,
   },
   dock: {
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    paddingBottom: 14,
+    paddingHorizontal: 20,
+    paddingTop: 14,
+    paddingBottom: 16,
     borderTopWidth: StyleSheet.hairlineWidth,
-    gap: 12,
+  },
+  idleDockWrap: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 4,
   },
   meterRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    marginBottom: 16,
   },
-  clock: {
-    fontSize: 22,
-    fontWeight: "700",
-    fontVariant: ["tabular-nums"],
-  },
-  startButton: {
+  timerGroup: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
-    gap: 8,
-    height: 52,
-    borderRadius: 16,
+    gap: 7,
   },
-  startButtonText: {
-    fontSize: 16,
-    fontWeight: "700",
+  timerDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  clock: {
+    fontSize: 18,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
+    letterSpacing: -0.2,
   },
   activeControls: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    justifyContent: "space-around",
   },
-  iconActionBtn: {
+  recordOuterRing: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    borderWidth: 2.5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  recordInnerDisc: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+  },
+  stopInnerSquare: {
+    width: 26,
+    height: 26,
+    borderRadius: 6,
+  },
+  sideCircleBtn: {
     width: 48,
     height: 48,
-    borderRadius: 14,
+    borderRadius: 24,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
-  },
-  pauseBtn: {
-    flex: 1,
-    height: 48,
-    borderRadius: 14,
-    borderWidth: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-  },
-  pauseBtnText: {
-    fontSize: 15,
-    fontWeight: "600",
-  },
-  stopBtn: {
-    flex: 1.3,
-    height: 48,
-    borderRadius: 14,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-  },
-  stopBtnText: {
-    color: "#FFFFFF",
-    fontSize: 15,
-    fontWeight: "700",
   },
 });

@@ -2,28 +2,37 @@ import React from "react";
 import { StyleSheet, View } from "react-native";
 import { Tabs } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { useApp } from "../../src/state/AppContext";
 import { useTheme } from "../../src/theme/tokens";
 
 export default function TabsLayout() {
   const theme = useTheme();
+  const insets = useSafeAreaInsets();
   const { recording } = useApp();
+  const bottomPad = Math.max(insets.bottom, 8);
 
   return (
     <Tabs
       screenOptions={{
         headerShown: false,
-        tabBarActiveTintColor: theme.primary,
+        animation: "none",
+        tabBarActiveTintColor: theme.text,
         tabBarInactiveTintColor: theme.textMuted,
         tabBarStyle: {
           backgroundColor: theme.tabBarBg,
           borderTopColor: theme.border,
           borderTopWidth: StyleSheet.hairlineWidth,
+          height: 54 + bottomPad,
+          paddingBottom: bottomPad,
+          paddingTop: 6,
+          elevation: 0,
         },
         tabBarLabelStyle: {
-          fontSize: 11.5,
+          fontSize: 11,
           fontWeight: "600",
+          letterSpacing: -0.1,
         },
       }}
     >
@@ -31,12 +40,12 @@ export default function TabsLayout() {
         name="index"
         options={{
           title: "Record",
-          tabBarIcon: ({ color, size, focused }) => (
+          tabBarIcon: ({ color, focused }) => (
             <View>
               <Ionicons
                 name={focused ? "mic" : "mic-outline"}
-                size={size}
-                color={typeof color === "string" ? color : theme.primary}
+                size={21}
+                color={typeof color === "string" ? color : theme.text}
               />
               {recording.isRecording && (
                 <View
@@ -46,6 +55,7 @@ export default function TabsLayout() {
                       backgroundColor: recording.isPaused
                         ? theme.warning
                         : theme.danger,
+                      borderColor: theme.tabBarBg,
                     },
                   ]}
                 />
@@ -58,11 +68,11 @@ export default function TabsLayout() {
         name="meetings"
         options={{
           title: "Meetings",
-          tabBarIcon: ({ color, size, focused }) => (
+          tabBarIcon: ({ color, focused }) => (
             <Ionicons
               name={focused ? "document-text" : "document-text-outline"}
-              size={size}
-              color={typeof color === "string" ? color : theme.primary}
+              size={21}
+              color={typeof color === "string" ? color : theme.text}
             />
           ),
         }}
@@ -71,11 +81,11 @@ export default function TabsLayout() {
         name="settings"
         options={{
           title: "Settings",
-          tabBarIcon: ({ color, size, focused }) => (
+          tabBarIcon: ({ color, focused }) => (
             <Ionicons
               name={focused ? "settings" : "settings-outline"}
-              size={size}
-              color={typeof color === "string" ? color : theme.primary}
+              size={21}
+              color={typeof color === "string" ? color : theme.text}
             />
           ),
         }}
@@ -87,10 +97,11 @@ export default function TabsLayout() {
 const styles = StyleSheet.create({
   recDot: {
     position: "absolute",
-    top: -1,
-    right: -3,
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+    top: -2,
+    right: -4,
+    width: 9,
+    height: 9,
+    borderRadius: 4.5,
+    borderWidth: 1.5,
   },
 });

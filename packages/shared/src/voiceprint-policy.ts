@@ -14,7 +14,8 @@ export const AUTO_MIN_MARGIN = 0.06;
 export const PRIOR_THRESHOLD = 0.50;
 export const PRIOR_MIN_MARGIN = 0.08;
 
-export const MIN_LIVE_PROBE_SPEECH_S = 12;
+export const MIN_LIVE_PROBE_SPEECH_S = 6;
+export const LIVE_MID_PROBE_SPEECH_S = 14;
 export const LIVE_REPROBE_SPEECH_S = 30;
 export const MIN_IDENTIFY_SPEECH_S = 3;
 export const MIN_ENROLL_SPEECH_S = 12;
@@ -429,17 +430,21 @@ export function selectStridedSegments(
 }
 
 /**
- * Determine which live probe tier a speaker qualifies for (`0`, `12`, or `30`).
+ * Determine which live probe tier a speaker qualifies for (`0`, `6`, `14`, or `30`).
  */
 export function liveProbeTier(
   speechSeconds: number,
   alreadyProbedTier: number
-): 0 | 12 | 30 {
+): 0 | 6 | 14 | 30 {
   if (speechSeconds < MIN_LIVE_PROBE_SPEECH_S) {
     return 0;
   }
-  const candidateTier: 12 | 30 =
-    speechSeconds >= LIVE_REPROBE_SPEECH_S ? 30 : 12;
+  const candidateTier: 6 | 14 | 30 =
+    speechSeconds >= LIVE_REPROBE_SPEECH_S
+      ? 30
+      : speechSeconds >= LIVE_MID_PROBE_SPEECH_S
+        ? 14
+        : 6;
   return candidateTier > alreadyProbedTier ? candidateTier : 0;
 }
 

@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Modal,
   Pressable,
   ScrollView,
   Share,
@@ -9,10 +10,16 @@ import {
   Text,
   TextInput,
   View,
+  type GestureResponderEvent,
+  type LayoutChangeEvent,
 } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { useAudioPlayer, useAudioPlayerStatus } from "expo-audio";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
+import {
+  setAudioModeAsync,
+  useAudioPlayer,
+  useAudioPlayerStatus,
+} from "expo-audio";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { Ionicons } from "@expo/vector-icons";
@@ -24,12 +31,14 @@ import {
   formatTranscriptText,
 } from "@peacockery-meetily/shared";
 
+import { ScalePressable } from "../../src/components/ScalePressable";
 import { SimpleMarkdown } from "../../src/components/SimpleMarkdown";
 import { SpeakerChip } from "../../src/components/SpeakerChip";
 import { SpeakerRenameModal } from "../../src/components/SpeakerRenameModal";
 import { TranslatedCaptionLine } from "../../src/components/TranslatedCaptionLine";
 import { TranslationModeButton } from "../../src/components/TranslationModeButton";
 import {
+  deleteMeeting,
   getMeeting,
   getMeetingTranscripts,
   renameSpeakerInMeeting,
@@ -46,10 +55,27 @@ import {
 import { useApp } from "../../src/state/AppContext";
 import { useTheme } from "../../src/theme/tokens";
 
+const PLAYBACK_RATES = [1, 1.25, 1.5, 2] as const;
+
+async function configureSpeakerPlaybackMode(): Promise<void> {
+  await setAudioModeAsync({
+    playsInSilentMode: true,
+    allowsRecording: false,
+    shouldPlayInBackground: false,
+    interruptionMode: "doNotMix",
+    shouldRouteThroughEarpiece: false,
+  });
+}
+
+function formatRateLabel(rate: number): string {
+  return `${rate}×`;
+}
+
 export default function MeetingDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const theme = useTheme();
+  const insets = useSafeAreaInsets();
   const {
     settings,
     voiceClient,
@@ -66,9 +92,16 @@ export default function MeetingDetailScreen() {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [renameTarget, setRenameTarget] = useState<string | null>(null);
+  const [actionsOpen, setActionsOpen] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
   const [identifying, setIdentifying] = useState(false);
   const [suggestions, setSuggestions] = useState<SuggestedSpeakerMatch[]>([]);
+  const [rateIndex, setRateIndex] = useState(0);
+
+  // Scrubber state
+  const scrubberWidthRef = useRef(0);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubSeconds, setScrubSeconds] = useState<number | null>(null);
 
   const loadData = useCallback(async () => {
     if (!id) return;
@@ -86,18 +119,34 @@ export default function MeetingDetailScreen() {
     void loadData();
   }, [loadData]);
 
+  // Route meeting playback cleanly to media speakers on enter.
+  useEffect(() => {
+    void configureSpeakerPlaybackMode().catch(() => {});
+  }, []);
+
   const audioUri = useMemo(() => {
     const p = meeting?.audio_path;
     if (!p) return null;
     return p.startsWith("file://") ? p : `file://${p}`;
   }, [meeting?.audio_path]);
 
-  const player = useAudioPlayer(audioUri);
+  const player = useAudioPlayer(audioUri, { updateInterval: 150 });
   const playerStatus = useAudioPlayerStatus(player);
 
-  const currentPlaybackSec = playerStatus.playing || playerStatus.currentTime > 0
-    ? playerStatus.currentTime
-    : null;
+  const durationSec = Math.max(
+    playerStatus.duration || 0,
+    meeting?.duration_seconds || 0
+  );
+
+  const displayTimeSec =
+    isScrubbing && scrubSeconds !== null
+      ? scrubSeconds
+      : playerStatus.currentTime || 0;
+
+  const currentPlaybackSec =
+    playerStatus.playing || playerStatus.currentTime > 0
+      ? playerStatus.currentTime
+      : null;
 
   const activeRowId = useMemo(
     () =>
@@ -122,12 +171,16 @@ export default function MeetingDetailScreen() {
     return [...names];
   }, [settings.meLabel, rows, voiceprints.speakers]);
 
-  const handleSeekTo = async (seconds: number) => {
+  const handleSeekTo = async (seconds: number, autoPlay = true) => {
     if (!audioUri) return;
-    void Haptics.selectionAsync().catch(() => {});
+    const clamped = Math.max(
+      0,
+      durationSec > 0 ? Math.min(durationSec, seconds) : seconds
+    );
     try {
-      await player.seekTo(Math.max(0, seconds));
-      if (!playerStatus.playing) {
+      await player.seekTo(clamped);
+      if (autoPlay && !playerStatus.playing) {
+        await configureSpeakerPlaybackMode().catch(() => {});
         player.play();
       }
     } catch {
@@ -135,14 +188,64 @@ export default function MeetingDetailScreen() {
     }
   };
 
-  const handleTogglePlay = () => {
+  const handleTogglePlay = async () => {
     if (!audioUri) return;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     if (playerStatus.playing) {
       player.pause();
     } else {
+      await configureSpeakerPlaybackMode().catch(() => {});
       player.play();
     }
+  };
+
+  const handleCyclePlaybackRate = () => {
+    if (!audioUri) return;
+    void Haptics.selectionAsync().catch(() => {});
+    const nextIdx = (rateIndex + 1) % PLAYBACK_RATES.length;
+    const nextRate = PLAYBACK_RATES[nextIdx];
+    setRateIndex(nextIdx);
+    try {
+      player.shouldCorrectPitch = true;
+      player.setPlaybackRate(nextRate);
+    } catch {
+      // Non-fatal if player not ready yet.
+    }
+  };
+
+  const positionToSeconds = (locationX: number): number => {
+    const w = scrubberWidthRef.current;
+    if (w <= 0 || durationSec <= 0) return 0;
+    const ratio = Math.max(0, Math.min(1, locationX / w));
+    return ratio * durationSec;
+  };
+
+  const handleScrubLayout = (e: LayoutChangeEvent) => {
+    scrubberWidthRef.current = e.nativeEvent.layout.width;
+  };
+
+  const handleScrubGrant = (e: GestureResponderEvent) => {
+    if (!audioUri || durationSec <= 0) return;
+    setIsScrubbing(true);
+    setScrubSeconds(positionToSeconds(e.nativeEvent.locationX));
+  };
+
+  const handleScrubMove = (e: GestureResponderEvent) => {
+    if (!audioUri || durationSec <= 0) return;
+    setScrubSeconds(positionToSeconds(e.nativeEvent.locationX));
+  };
+
+  const handleScrubRelease = (e: GestureResponderEvent) => {
+    if (!audioUri || durationSec <= 0) {
+      setIsScrubbing(false);
+      setScrubSeconds(null);
+      return;
+    }
+    const target = positionToSeconds(e.nativeEvent.locationX);
+    setIsScrubbing(false);
+    setScrubSeconds(null);
+    void Haptics.selectionAsync().catch(() => {});
+    void handleSeekTo(target, playerStatus.playing);
   };
 
   const handleRenameSpeaker = async (fromSpeaker: string, toSpeaker: string) => {
@@ -177,7 +280,10 @@ export default function MeetingDetailScreen() {
 
   const handleIdentifySpeakers = async () => {
     if (!meeting || !meeting.audio_path) {
-      Alert.alert("No audio", "Audio file is unavailable for speaker matching.");
+      Alert.alert(
+        "No audio",
+        "Audio file is unavailable for speaker matching."
+      );
       return;
     }
     if (!voiceClient) {
@@ -280,50 +386,81 @@ export default function MeetingDetailScreen() {
     setEditingTitle(false);
   };
 
+  const handleDeleteMeeting = () => {
+    if (!meeting) return;
+    Alert.alert(
+      "Delete meeting?",
+      `Remove “${meeting.title}” and its transcript permanently?`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: async () => {
+            if (playerStatus.playing) {
+              player.pause();
+            }
+            await deleteMeeting(meeting.id);
+            await refreshMeetings();
+            router.back();
+          },
+        },
+      ]
+    );
+  };
+
   if (loading || !meeting) {
     return (
       <SafeAreaView
         style={[styles.safe, styles.center, { backgroundColor: theme.bg }]}
       >
-        <ActivityIndicator color={theme.primary} />
+        <ActivityIndicator color={theme.text} />
       </SafeAreaView>
     );
   }
 
-  const durationSec = Math.max(
-    playerStatus.duration || 0,
-    meeting.duration_seconds || 0
-  );
   const progressRatio =
-    durationSec > 0 ? Math.min(1, (playerStatus.currentTime || 0) / durationSec) : 0;
+    durationSec > 0 ? Math.max(0, Math.min(1, displayTimeSec / durationSec)) : 0;
+  const remainingSec = Math.max(0, durationSec - displayTimeSec);
+  const currentRate = PLAYBACK_RATES[rateIndex];
+  const hasSummary = Boolean(
+    meeting.summary_markdown && meeting.summary_markdown.trim()
+  );
 
   const renderTranscriptRow = ({ item }: { item: TranscriptRow }) => {
     const isActive = activeRowId === item.id;
     return (
       <Pressable
-        onPress={() => void handleSeekTo(item.audio_start_time)}
-        style={[
-          styles.turnCard,
-          {
-            backgroundColor: isActive ? theme.primarySoft : theme.surface,
-            borderColor: isActive ? theme.primary : theme.border,
+        onPress={() => {
+          void Haptics.selectionAsync().catch(() => {});
+          void handleSeekTo(item.audio_start_time, true);
+        }}
+        style={({ pressed }) => [
+          styles.turnRow,
+          isActive && {
+            backgroundColor: theme.surfacePressed,
+            borderLeftWidth: 2.5,
+            borderLeftColor: theme.text,
+            paddingLeft: 17.5,
           },
+          !isActive && pressed && { backgroundColor: theme.surfacePressed },
         ]}
       >
-        <View style={styles.turnHeader}>
+        <View style={styles.turnMeta}>
           {item.speaker ? (
-            <SpeakerChip
-              speaker={item.speaker}
-              meLabel={settings.meLabel}
-              onPress={() => setRenameTarget(item.speaker)}
-            />
-          ) : (
-            <View />
-          )}
+            <>
+              <SpeakerChip
+                speaker={item.speaker}
+                meLabel={settings.meLabel}
+                onPress={() => setRenameTarget(item.speaker)}
+              />
+              <Text style={[styles.metaDot, { color: theme.textMuted }]}>·</Text>
+            </>
+          ) : null}
           <Text
             style={[
               styles.timestamp,
-              { color: isActive ? theme.primary : theme.textMuted },
+              { color: isActive ? theme.text : theme.textMuted },
             ]}
           >
             {formatRecordingTime(item.audio_start_time)}
@@ -346,20 +483,24 @@ export default function MeetingDetailScreen() {
       edges={["top", "bottom"]}
       style={[styles.safe, { backgroundColor: theme.bg }]}
     >
-      {/* Top Header */}
+      {/* Collapsed 2-row header (~88px total) directly on theme.bg */}
       <View
         style={[
           styles.header,
-          { backgroundColor: theme.surface, borderBottomColor: theme.border },
+          { backgroundColor: theme.bg, borderBottomColor: theme.border },
         ]}
       >
         <View style={styles.navRow}>
           <Pressable
             onPress={() => router.back()}
-            hitSlop={10}
-            style={styles.backBtn}
+            style={({ pressed }) => [
+              styles.iconHit,
+              { opacity: pressed ? 0.6 : 1 },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel="Back"
           >
-            <Ionicons name="chevron-back" size={24} color={theme.text} />
+            <Ionicons name="chevron-back" size={23} color={theme.text} />
           </Pressable>
 
           {editingTitle ? (
@@ -375,7 +516,7 @@ export default function MeetingDetailScreen() {
           ) : (
             <Pressable
               onPress={() => setEditingTitle(true)}
-              style={{ flex: 1 }}
+              style={styles.titleWrap}
             >
               <Text
                 style={[styles.title, { color: theme.text }]}
@@ -391,118 +532,75 @@ export default function MeetingDetailScreen() {
             onSelect={(mode) => void setTranslationMode(mode)}
             compact
           />
-        </View>
-
-        {/* Action Toolbar */}
-        <View style={styles.actionRow}>
-          <Pressable
-            onPress={() => void handleSummarize()}
-            disabled={summarizing}
-            style={[
-              styles.toolBtn,
-              {
-                backgroundColor: theme.primarySoft,
-                borderColor: theme.primary,
-              },
-            ]}
-          >
-            {summarizing ? (
-              <ActivityIndicator size="small" color={theme.primary} />
-            ) : (
-              <>
-                <Ionicons name="sparkles" size={14} color={theme.primary} />
-                <Text style={[styles.toolBtnText, { color: theme.primary }]}>
-                  Summarize
-                </Text>
-              </>
-            )}
-          </Pressable>
 
           <Pressable
-            onPress={() => void handleIdentifySpeakers()}
-            disabled={identifying}
-            style={[
-              styles.toolBtn,
-              {
-                backgroundColor: theme.surfaceMuted,
-                borderColor: theme.border,
-              },
+            onPress={() => setActionsOpen(true)}
+            style={({ pressed }) => [
+              styles.iconHit,
+              { opacity: pressed ? 0.6 : 1 },
             ]}
+            accessibilityRole="button"
+            accessibilityLabel="Meeting actions"
           >
-            {identifying ? (
+            {summarizing || identifying ? (
               <ActivityIndicator size="small" color={theme.textSecondary} />
             ) : (
-              <>
-                <Ionicons
-                  name="people-outline"
-                  size={14}
-                  color={theme.textSecondary}
-                />
-                <Text
-                  style={[styles.toolBtnText, { color: theme.textSecondary }]}
-                >
-                  Identify Speakers
-                </Text>
-              </>
+              <Ionicons
+                name="ellipsis-horizontal"
+                size={21}
+                color={theme.text}
+              />
             )}
-          </Pressable>
-
-          <Pressable
-            onPress={() => void handleShareOrCopy()}
-            style={[
-              styles.toolIconBtn,
-              {
-                backgroundColor: theme.surfaceMuted,
-                borderColor: theme.border,
-              },
-            ]}
-            accessibilityLabel="Share or copy transcript"
-          >
-            <Ionicons
-              name="share-outline"
-              size={16}
-              color={theme.textSecondary}
-            />
           </Pressable>
         </View>
 
-        {/* Segmented Switch: Transcript | Summary */}
-        <View
-          style={[
-            styles.segmentWrap,
-            { backgroundColor: theme.surfaceMuted },
-          ]}
-        >
-          {(["transcript", "summary"] as const).map((key) => {
-            const active = tab === key;
-            return (
-              <Pressable
-                key={key}
-                onPress={() => setTab(key)}
+        {/* 40px underline tab bar */}
+        <View style={styles.tabRow}>
+          <Pressable
+            onPress={() => setTab("transcript")}
+            style={styles.tabItem}
+          >
+            <Text
+              style={[
+                styles.tabLabel,
+                {
+                  color: tab === "transcript" ? theme.text : theme.textMuted,
+                },
+              ]}
+            >
+              Transcript ({rows.length})
+            </Text>
+            {tab === "transcript" && (
+              <View
+                style={[styles.tabIndicator, { backgroundColor: theme.text }]}
+              />
+            )}
+          </Pressable>
+
+          <Pressable onPress={() => setTab("summary")} style={styles.tabItem}>
+            <View style={styles.tabSummaryInner}>
+              <Text
                 style={[
-                  styles.segmentBtn,
-                  active && {
-                    backgroundColor: theme.surface,
-                    shadowColor: theme.shadowColor,
-                    shadowOpacity: 0.08,
-                    shadowRadius: 4,
-                    elevation: 2,
+                  styles.tabLabel,
+                  {
+                    color: tab === "summary" ? theme.text : theme.textMuted,
                   },
                 ]}
               >
-                <Text
-                  style={[
-                    styles.segmentText,
-                    { color: active ? theme.text : theme.textMuted },
-                  ]}
-                >
-                  {key === "transcript"
-                    ? `Transcript (${rows.length})`
-                    : "Summary"}
-                </Text>
-              </Pressable>
-            );
-          })}
+                Summary
+              </Text>
+              {hasSummary && (
+                <View
+                  style={[styles.summaryDot, { backgroundColor: theme.accent }]}
+                />
+              )}
+            </View>
+            {tab === "summary" && (
+              <View
+                style={[styles.tabIndicator, { backgroundColor: theme.text }]}
+              />
+            )}
+          </Pressable>
         </View>
       </View>
 
@@ -512,17 +610,21 @@ export default function MeetingDetailScreen() {
           style={[
             styles.suggestionsWrap,
             {
-              backgroundColor: theme.warningSoft,
+              backgroundColor: theme.surface,
               borderBottomColor: theme.border,
             },
           ]}
         >
           {suggestions.map((sug) => (
             <View key={sug.speaker} style={styles.suggestionRow}>
-              <Text style={[styles.suggestionText, { color: theme.text }]}>
+              <Text
+                style={[styles.suggestionText, { color: theme.textSecondary }]}
+              >
                 {sug.speaker} →{" "}
-                <Text style={{ fontWeight: "700" }}>{sug.candidateName}</Text> (
-                {Math.round(sug.score * 100)}%)
+                <Text style={{ fontWeight: "600", color: theme.text }}>
+                  {sug.candidateName}
+                </Text>{" "}
+                ({Math.round(sug.score * 100)}%)
               </Text>
               <Pressable
                 onPress={() =>
@@ -541,7 +643,7 @@ export default function MeetingDetailScreen() {
         </View>
       )}
 
-      {/* Body: Transcript or Summary */}
+      {/* Body: Cardless Transcript or Cardless Summary */}
       <View style={{ flex: 1 }}>
         {tab === "transcript" ? (
           rows.length === 0 ? (
@@ -555,36 +657,59 @@ export default function MeetingDetailScreen() {
               data={rows}
               renderItem={renderTranscriptRow}
               keyExtractor={(item) => item.id}
-              estimatedItemSize={108}
+              estimatedItemSize={96}
               contentContainerStyle={styles.listContent}
             />
           )
         ) : (
           <ScrollView contentContainerStyle={styles.summaryScroll}>
-            {meeting.summary_markdown ? (
-              <View
-                style={[
-                  styles.summaryCard,
-                  {
-                    backgroundColor: theme.surface,
-                    borderColor: theme.border,
-                  },
-                ]}
-              >
-                <SimpleMarkdown markdown={meeting.summary_markdown} />
-                {meeting.summary_model && (
+            {hasSummary ? (
+              <View style={styles.summaryBody}>
+                <SimpleMarkdown markdown={meeting.summary_markdown!} />
+                <View
+                  style={[
+                    styles.summaryFooter,
+                    { borderTopColor: theme.border },
+                  ]}
+                >
                   <Text style={[styles.summaryMeta, { color: theme.textMuted }]}>
-                    Generated with {meeting.summary_model}
+                    {meeting.summary_model
+                      ? `Generated with ${meeting.summary_model}`
+                      : "Generated summary"}
                   </Text>
-                )}
+                  <Pressable
+                    onPress={() => void handleSummarize()}
+                    disabled={summarizing}
+                    hitSlop={8}
+                  >
+                    <Text
+                      style={[
+                        styles.regenerateLink,
+                        { color: theme.textSecondary },
+                      ]}
+                    >
+                      {summarizing ? "Updating..." : "Regenerate"}
+                    </Text>
+                  </Pressable>
+                </View>
               </View>
             ) : (
               <View style={styles.emptySummary}>
-                <Ionicons
-                  name="sparkles-outline"
-                  size={36}
-                  color={theme.primary}
-                />
+                <View
+                  style={[
+                    styles.emptySummaryEmblem,
+                    {
+                      backgroundColor: theme.surface,
+                      borderColor: theme.borderStrong,
+                    },
+                  ]}
+                >
+                  <Ionicons
+                    name="sparkles-outline"
+                    size={21}
+                    color={theme.textSecondary}
+                  />
+                </View>
                 <Text style={[styles.emptyTitle, { color: theme.text }]}>
                   No summary yet
                 </Text>
@@ -592,7 +717,7 @@ export default function MeetingDetailScreen() {
                   Generate structured meeting notes, key decisions, and action
                   items from this transcript.
                 </Text>
-                <Pressable
+                <ScalePressable
                   onPress={() => void handleSummarize()}
                   disabled={summarizing}
                   style={[
@@ -612,87 +737,323 @@ export default function MeetingDetailScreen() {
                       Generate Summary
                     </Text>
                   )}
-                </Pressable>
+                </ScalePressable>
               </View>
             )}
           </ScrollView>
         )}
       </View>
 
-      {/* Audio Playback Bar */}
+      {/* Interactive Bottom Audio Player Bar */}
       {audioUri && (
         <View
           style={[
             styles.playerBar,
             {
-              backgroundColor: theme.surface,
+              backgroundColor: theme.bg,
               borderTopColor: theme.border,
             },
           ]}
         >
-          <Pressable
-            onPress={() =>
-              void handleSeekTo(Math.max(0, (playerStatus.currentTime || 0) - 10))
-            }
-            hitSlop={8}
-          >
-            <Ionicons name="play-back" size={20} color={theme.textSecondary} />
-          </Pressable>
-
-          <Pressable
-            onPress={handleTogglePlay}
-            style={[styles.playBtn, { backgroundColor: theme.primary }]}
-          >
-            <Ionicons
-              name={playerStatus.playing ? "pause" : "play"}
-              size={20}
-              color={theme.primaryText}
-            />
-          </Pressable>
-
-          <Pressable
-            onPress={() =>
-              void handleSeekTo(
-                Math.min(durationSec, (playerStatus.currentTime || 0) + 10)
-              )
-            }
-            hitSlop={8}
-          >
-            <Ionicons
-              name="play-forward"
-              size={20}
-              color={theme.textSecondary}
-            />
-          </Pressable>
-
-          <View style={styles.progressWrap}>
+          {/* Row 1: 28px touch-to-seek scrubber + elapsed/-remaining */}
+          <View style={styles.scrubberSection}>
             <View
-              style={[
-                styles.progressTrack,
-                { backgroundColor: theme.surfaceMuted },
-              ]}
+              style={styles.scrubberTouchArea}
+              onLayout={handleScrubLayout}
+              onStartShouldSetResponder={() => true}
+              onMoveShouldSetResponder={() => true}
+              onResponderGrant={handleScrubGrant}
+              onResponderMove={handleScrubMove}
+              onResponderRelease={handleScrubRelease}
+              onResponderTerminate={() => {
+                setIsScrubbing(false);
+                setScrubSeconds(null);
+              }}
             >
               <View
                 style={[
-                  styles.progressFill,
-                  {
-                    width: `${Math.round(progressRatio * 100)}%`,
-                    backgroundColor: theme.primary,
-                  },
+                  styles.scrubberTrack,
+                  { backgroundColor: theme.surfaceMuted },
                 ]}
-              />
+              >
+                <View
+                  style={[
+                    styles.scrubberFill,
+                    {
+                      width: `${progressRatio * 100}%`,
+                      backgroundColor: theme.text,
+                    },
+                  ]}
+                />
+                <View
+                  style={[
+                    styles.scrubberThumb,
+                    {
+                      left: `${progressRatio * 100}%`,
+                      width: isScrubbing ? 16 : 12,
+                      height: isScrubbing ? 16 : 12,
+                      borderRadius: isScrubbing ? 8 : 6,
+                      marginLeft: isScrubbing ? -8 : -6,
+                      marginTop: isScrubbing ? -6.5 : -4.5,
+                      backgroundColor: theme.text,
+                    },
+                  ]}
+                />
+              </View>
             </View>
+
             <View style={styles.timeRow}>
               <Text style={[styles.timeText, { color: theme.textMuted }]}>
-                {formatClockDuration(playerStatus.currentTime)}
+                {formatClockDuration(displayTimeSec)}
               </Text>
               <Text style={[styles.timeText, { color: theme.textMuted }]}>
-                {formatClockDuration(durationSec)}
+                -{formatClockDuration(remainingSec)}
               </Text>
             </View>
           </View>
+
+          {/* Row 2: Speed pill | -10s Play/Pause +10s | Share */}
+          <View style={styles.transportRow}>
+            <ScalePressable
+              onPress={handleCyclePlaybackRate}
+              style={[
+                styles.speedPill,
+                {
+                  backgroundColor: theme.surfaceMuted,
+                  borderColor: theme.border,
+                },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={`Playback speed ${formatRateLabel(currentRate)}`}
+            >
+              <Text style={[styles.speedText, { color: theme.text }]}>
+                {formatRateLabel(currentRate)}
+              </Text>
+            </ScalePressable>
+
+            <View style={styles.transportCenter}>
+              <ScalePressable
+                onPress={() => {
+                  void Haptics.selectionAsync().catch(() => {});
+                  void handleSeekTo(
+                    Math.max(0, (playerStatus.currentTime || 0) - 10),
+                    playerStatus.playing
+                  );
+                }}
+                style={styles.skipBtn}
+                accessibilityRole="button"
+                accessibilityLabel="Rewind 10 seconds"
+              >
+                <Ionicons
+                  name="play-back-outline"
+                  size={20}
+                  color={theme.textSecondary}
+                />
+                <Text style={[styles.skipLabel, { color: theme.textMuted }]}>
+                  10
+                </Text>
+              </ScalePressable>
+
+              <ScalePressable
+                onPress={() => void handleTogglePlay()}
+                pressScale={0.93}
+                style={[styles.playBtn, { backgroundColor: theme.primary }]}
+                accessibilityRole="button"
+                accessibilityLabel={playerStatus.playing ? "Pause" : "Play"}
+              >
+                <Ionicons
+                  name={playerStatus.playing ? "pause" : "play"}
+                  size={21}
+                  color={theme.primaryText}
+                  style={playerStatus.playing ? undefined : { marginLeft: 2 }}
+                />
+              </ScalePressable>
+
+              <ScalePressable
+                onPress={() => {
+                  void Haptics.selectionAsync().catch(() => {});
+                  void handleSeekTo(
+                    Math.min(durationSec, (playerStatus.currentTime || 0) + 10),
+                    playerStatus.playing
+                  );
+                }}
+                style={styles.skipBtn}
+                accessibilityRole="button"
+                accessibilityLabel="Forward 10 seconds"
+              >
+                <Ionicons
+                  name="play-forward-outline"
+                  size={20}
+                  color={theme.textSecondary}
+                />
+                <Text style={[styles.skipLabel, { color: theme.textMuted }]}>
+                  10
+                </Text>
+              </ScalePressable>
+            </View>
+
+            <ScalePressable
+              onPress={() => void handleShareOrCopy()}
+              style={styles.shareIconBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Share or copy"
+            >
+              <Ionicons
+                name="share-outline"
+                size={20}
+                color={theme.textSecondary}
+              />
+            </ScalePressable>
+          </View>
         </View>
       )}
+
+      {/* Flush Meeting Actions Bottom Sheet */}
+      <Modal
+        visible={actionsOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setActionsOpen(false)}
+      >
+        <View style={[styles.sheetBackdrop, { backgroundColor: theme.scrim }]}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => setActionsOpen(false)}
+          />
+          <View
+            style={[
+              styles.sheet,
+              {
+                backgroundColor: theme.surfaceElevated,
+                borderTopColor: theme.border,
+                paddingBottom: Math.max(insets.bottom, 16) + 8,
+              },
+            ]}
+          >
+            <View style={styles.handleWrap}>
+              <View
+                style={[styles.handle, { backgroundColor: theme.borderStrong }]}
+              />
+            </View>
+
+            <View style={styles.sheetList}>
+              <Pressable
+                onPress={() => {
+                  setActionsOpen(false);
+                  void handleSummarize();
+                }}
+                disabled={summarizing}
+                style={({ pressed }) => [
+                  styles.sheetRow,
+                  {
+                    borderBottomColor: theme.border,
+                    backgroundColor: pressed
+                      ? theme.surfacePressed
+                      : "transparent",
+                  },
+                ]}
+              >
+                <Ionicons
+                  name="sparkles-outline"
+                  size={19}
+                  color={theme.text}
+                />
+                <Text style={[styles.sheetRowText, { color: theme.text }]}>
+                  {hasSummary ? "Regenerate summary" : "Summarize meeting"}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  setActionsOpen(false);
+                  void handleIdentifySpeakers();
+                }}
+                disabled={identifying}
+                style={({ pressed }) => [
+                  styles.sheetRow,
+                  {
+                    borderBottomColor: theme.border,
+                    backgroundColor: pressed
+                      ? theme.surfacePressed
+                      : "transparent",
+                  },
+                ]}
+              >
+                <Ionicons
+                  name="people-outline"
+                  size={19}
+                  color={theme.text}
+                />
+                <Text style={[styles.sheetRowText, { color: theme.text }]}>
+                  Identify speakers
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  setActionsOpen(false);
+                  void handleShareOrCopy();
+                }}
+                style={({ pressed }) => [
+                  styles.sheetRow,
+                  {
+                    borderBottomColor: theme.border,
+                    backgroundColor: pressed
+                      ? theme.surfacePressed
+                      : "transparent",
+                  },
+                ]}
+              >
+                <Ionicons name="share-outline" size={19} color={theme.text} />
+                <Text style={[styles.sheetRowText, { color: theme.text }]}>
+                  Copy & share
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  setActionsOpen(false);
+                  setEditingTitle(true);
+                }}
+                style={({ pressed }) => [
+                  styles.sheetRow,
+                  {
+                    borderBottomColor: theme.border,
+                    backgroundColor: pressed
+                      ? theme.surfacePressed
+                      : "transparent",
+                  },
+                ]}
+              >
+                <Ionicons name="pencil-outline" size={19} color={theme.text} />
+                <Text style={[styles.sheetRowText, { color: theme.text }]}>
+                  Rename meeting
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  setActionsOpen(false);
+                  handleDeleteMeeting();
+                }}
+                style={({ pressed }) => [
+                  styles.sheetRowLast,
+                  {
+                    backgroundColor: pressed
+                      ? theme.surfacePressed
+                      : "transparent",
+                  },
+                ]}
+              >
+                <Ionicons name="trash-outline" size={19} color={theme.danger} />
+                <Text style={[styles.sheetRowText, { color: theme.danger }]}>
+                  Delete meeting
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       <SpeakerRenameModal
         visible={renameTarget !== null}
@@ -715,190 +1076,312 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   header: {
-    paddingHorizontal: 14,
-    paddingTop: 8,
-    paddingBottom: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: 10,
   },
   navRow: {
+    height: 48,
+    paddingHorizontal: 8,
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 4,
   },
-  backBtn: {
-    padding: 4,
+  iconHit: {
+    width: 40,
+    height: 40,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  titleWrap: {
+    flex: 1,
+    minWidth: 0,
+    paddingRight: 6,
   },
   title: {
-    fontSize: 17,
-    fontWeight: "700",
+    fontSize: 16.5,
+    fontWeight: "600",
+    letterSpacing: -0.3,
   },
   titleInput: {
     flex: 1,
-    fontSize: 17,
-    fontWeight: "700",
-    paddingVertical: 2,
+    fontSize: 16.5,
+    fontWeight: "600",
+    letterSpacing: -0.3,
+    paddingVertical: 4,
+    paddingRight: 6,
   },
-  actionRow: {
+  tabRow: {
+    height: 40,
     flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
+    paddingHorizontal: 16,
   },
-  toolBtn: {
+  tabItem: {
     flex: 1,
-    height: 36,
-    borderRadius: 10,
-    borderWidth: 1,
-    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
+    position: "relative",
+  },
+  tabSummaryInner: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 6,
   },
-  toolBtnText: {
-    fontSize: 13,
+  tabLabel: {
+    fontSize: 13.5,
     fontWeight: "600",
+    letterSpacing: -0.1,
   },
-  toolIconBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
-    borderWidth: 1,
-    alignItems: "center",
-    justifyContent: "center",
+  summaryDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 2.5,
   },
-  segmentWrap: {
-    flexDirection: "row",
-    padding: 3,
-    borderRadius: 11,
-    gap: 4,
-  },
-  segmentBtn: {
-    flex: 1,
-    paddingVertical: 7,
-    borderRadius: 9,
-    alignItems: "center",
-  },
-  segmentText: {
-    fontSize: 13,
-    fontWeight: "600",
+  tabIndicator: {
+    position: "absolute",
+    left: 16,
+    right: 16,
+    bottom: 0,
+    height: 2,
+    borderRadius: 1,
   },
   suggestionsWrap: {
-    paddingHorizontal: 14,
+    paddingHorizontal: 20,
     paddingVertical: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: 6,
+    gap: 8,
   },
   suggestionRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    gap: 10,
   },
   suggestionText: {
+    flex: 1,
     fontSize: 13,
   },
   confirmBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: 999,
   },
   confirmBtnText: {
     fontSize: 12,
     fontWeight: "600",
   },
   listContent: {
-    padding: 14,
+    paddingTop: 8,
+    paddingBottom: 20,
   },
-  turnCard: {
-    padding: 14,
-    borderRadius: 14,
-    borderWidth: 1,
-    marginBottom: 10,
+  turnRow: {
+    paddingHorizontal: 20,
+    paddingVertical: 11,
   },
-  turnHeader: {
+  turnMeta: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    marginBottom: 7,
+    gap: 6,
+    marginBottom: 4,
+  },
+  metaDot: {
+    fontSize: 12,
   },
   timestamp: {
     fontSize: 12,
     fontVariant: ["tabular-nums"],
   },
   turnText: {
-    fontSize: 15,
-    lineHeight: 22,
+    fontSize: 16,
+    lineHeight: 24,
+    letterSpacing: -0.1,
   },
   summaryScroll: {
-    padding: 14,
+    flexGrow: 1,
   },
-  summaryCard: {
-    padding: 16,
-    borderRadius: 16,
-    borderWidth: 1,
+  summaryBody: {
+    paddingHorizontal: 20,
+    paddingVertical: 18,
+  },
+  summaryFooter: {
+    marginTop: 22,
+    paddingTop: 14,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
   },
   summaryMeta: {
     fontSize: 12,
-    marginTop: 14,
+  },
+  regenerateLink: {
+    fontSize: 12.5,
+    fontWeight: "600",
   },
   emptySummary: {
+    flex: 1,
     alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 36,
     paddingVertical: 48,
-    paddingHorizontal: 24,
-    gap: 10,
+  },
+  emptySummaryEmblem: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 14,
   },
   emptyTitle: {
-    fontSize: 18,
-    fontWeight: "700",
+    fontSize: 17,
+    fontWeight: "600",
+    letterSpacing: -0.2,
+    marginBottom: 6,
   },
   emptySub: {
     fontSize: 14,
     lineHeight: 20,
     textAlign: "center",
+    maxWidth: 280,
+    marginBottom: 20,
   },
   generateBtn: {
-    marginTop: 8,
     paddingHorizontal: 20,
-    paddingVertical: 12,
-    borderRadius: 12,
-  },
-  generateBtnText: {
-    fontSize: 14.5,
-    fontWeight: "700",
-  },
-  playerBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  playBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    height: 42,
+    borderRadius: 999,
     alignItems: "center",
     justifyContent: "center",
   },
-  progressWrap: {
-    flex: 1,
-    gap: 5,
+  generateBtnText: {
+    fontSize: 14,
+    fontWeight: "600",
   },
-  progressTrack: {
-    height: 5,
-    borderRadius: 3,
-    overflow: "hidden",
+  playerBar: {
+    paddingHorizontal: 20,
+    paddingTop: 8,
+    paddingBottom: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
-  progressFill: {
-    height: "100%",
-    borderRadius: 3,
+  scrubberSection: {
+    marginBottom: 6,
+  },
+  scrubberTouchArea: {
+    height: 28,
+    justifyContent: "center",
+  },
+  scrubberTrack: {
+    height: 3,
+    borderRadius: 1.5,
+    position: "relative",
+    overflow: "visible",
+  },
+  scrubberFill: {
+    height: 3,
+    borderRadius: 1.5,
+  },
+  scrubberThumb: {
+    position: "absolute",
+    top: 0,
   },
   timeRow: {
     flexDirection: "row",
     justifyContent: "space-between",
+    marginTop: 1,
   },
   timeText: {
     fontSize: 11.5,
     fontVariant: ["tabular-nums"],
+  },
+  transportRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 4,
+  },
+  speedPill: {
+    minWidth: 46,
+    height: 30,
+    paddingHorizontal: 10,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  speedText: {
+    fontSize: 12.5,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
+  },
+  transportCenter: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 20,
+  },
+  skipBtn: {
+    width: 40,
+    height: 40,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  skipLabel: {
+    fontSize: 9.5,
+    fontWeight: "700",
+    marginTop: -2,
+    fontVariant: ["tabular-nums"],
+  },
+  playBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  shareIconBtn: {
+    width: 40,
+    height: 40,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  sheetBackdrop: {
+    flex: 1,
+    justifyContent: "flex-end",
+  },
+  sheet: {
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    width: "100%",
+    maxWidth: 520,
+    alignSelf: "center",
+  },
+  handleWrap: {
+    alignItems: "center",
+    paddingTop: 10,
+    paddingBottom: 6,
+  },
+  handle: {
+    width: 36,
+    height: 4,
+    borderRadius: 2,
+  },
+  sheetList: {
+    paddingHorizontal: 20,
+  },
+  sheetRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 14,
+    paddingVertical: 15,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  sheetRowLast: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 14,
+    paddingVertical: 15,
+  },
+  sheetRowText: {
+    fontSize: 15.5,
+    fontWeight: "500",
   },
 });

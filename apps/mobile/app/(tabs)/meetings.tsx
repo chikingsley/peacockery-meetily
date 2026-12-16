@@ -18,15 +18,41 @@ import { deleteMeeting, type MeetingListSummary } from "../../src/db/database";
 import { useApp } from "../../src/state/AppContext";
 import { useTheme } from "../../src/theme/tokens";
 
-function formatShortDate(iso: string): string {
+function formatSmartDate(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
+
+  const now = new Date();
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate()
+  );
+  const startOfDate = new Date(
+    date.getFullYear(),
+    date.getMonth(),
+    date.getDate()
+  );
+  const diffDays = Math.round(
+    (startOfToday.getTime() - startOfDate.getTime()) / 86_400_000
+  );
+
+  const timeStr = date.toLocaleTimeString(undefined, {
+    hour: "numeric",
     minute: "2-digit",
   });
+
+  if (diffDays === 0) {
+    return `Today, ${timeStr}`;
+  }
+  if (diffDays === 1) {
+    return `Yesterday, ${timeStr}`;
+  }
+  const dateStr = date.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+  });
+  return `${dateStr}, ${timeStr}`;
 }
 
 export default function MeetingsScreen() {
@@ -71,49 +97,34 @@ export default function MeetingsScreen() {
       onPress={() => router.push(`/meeting/${item.id}`)}
       onLongPress={() => confirmDelete(item)}
       style={({ pressed }) => [
-        styles.card,
+        styles.row,
         {
-          backgroundColor: theme.surface,
-          borderColor: theme.border,
-          opacity: pressed ? 0.85 : 1,
+          borderBottomColor: theme.border,
+          backgroundColor: pressed ? theme.surfacePressed : theme.bg,
         },
       ]}
     >
-      <View style={styles.cardTop}>
+      <View style={styles.rowTop}>
         <Text
-          style={[styles.cardTitle, { color: theme.text }]}
+          style={[styles.rowTitle, { color: theme.text }]}
           numberOfLines={1}
         >
           {item.title}
         </Text>
-        <View
-          style={[
-            styles.durationBadge,
-            { backgroundColor: theme.surfaceMuted },
-          ]}
-        >
-          <Text style={[styles.durationText, { color: theme.textSecondary }]}>
-            {formatDurationLabel(item.duration_seconds)}
-          </Text>
-        </View>
+        <Text style={[styles.durationText, { color: theme.textMuted }]}>
+          {formatDurationLabel(item.duration_seconds)}
+        </Text>
       </View>
 
       <View style={styles.metaLine}>
         <Text style={[styles.dateText, { color: theme.textMuted }]}>
-          {formatShortDate(item.created_at)} • {item.line_count} lines
+          {formatSmartDate(item.created_at)} · {item.line_count}{" "}
+          {item.line_count === 1 ? "line" : "lines"}
         </Text>
         {item.has_summary && (
-          <View
-            style={[
-              styles.summaryBadge,
-              { backgroundColor: theme.accentSoft },
-            ]}
-          >
-            <Ionicons name="sparkles" size={11} color={theme.accent} />
-            <Text style={[styles.summaryBadgeText, { color: theme.accent }]}>
-              Summary
-            </Text>
-          </View>
+          <Text style={[styles.summaryLabel, { color: theme.accent }]}>
+            Summary
+          </Text>
         )}
       </View>
 
@@ -124,6 +135,7 @@ export default function MeetingsScreen() {
               key={spk}
               speaker={spk}
               meLabel={settings.meLabel}
+              variant="inline"
               compact
             />
           ))}
@@ -142,34 +154,27 @@ export default function MeetingsScreen() {
       edges={["top"]}
       style={[styles.safe, { backgroundColor: theme.bg }]}
     >
-      <View
-        style={[
-          styles.header,
-          { backgroundColor: theme.surface, borderBottomColor: theme.border },
-        ]}
-      >
+      <View style={[styles.header, { backgroundColor: theme.bg }]}>
         <Text style={[styles.heading, { color: theme.text }]}>Meetings</Text>
         <View
-          style={[
-            styles.searchBox,
-            {
-              backgroundColor: theme.surfaceMuted,
-              borderColor: theme.border,
-            },
-          ]}
+          style={[styles.searchBox, { backgroundColor: theme.surfaceMuted }]}
         >
-          <Ionicons name="search" size={17} color={theme.textMuted} />
+          <Ionicons name="search" size={16} color={theme.textMuted} />
           <TextInput
             value={query}
             onChangeText={setQuery}
-            placeholder="Search titles, speakers, transcripts…"
+            placeholder="Search meetings, speakers, transcripts"
             placeholderTextColor={theme.textMuted}
             style={[styles.searchInput, { color: theme.text }]}
             clearButtonMode="while-editing"
           />
           {query.length > 0 && (
             <Pressable onPress={() => setQuery("")} hitSlop={8}>
-              <Ionicons name="close-circle" size={17} color={theme.textMuted} />
+              <Ionicons
+                name="close-circle"
+                size={16}
+                color={theme.textMuted}
+              />
             </Pressable>
           )}
         </View>
@@ -177,18 +182,28 @@ export default function MeetingsScreen() {
 
       {meetings.length === 0 ? (
         <View style={styles.empty}>
-          <Ionicons
-            name="document-text-outline"
-            size={42}
-            color={theme.borderStrong}
-          />
+          <View
+            style={[
+              styles.emptyEmblem,
+              {
+                backgroundColor: theme.surface,
+                borderColor: theme.borderStrong,
+              },
+            ]}
+          >
+            <Ionicons
+              name="document-text-outline"
+              size={21}
+              color={theme.textSecondary}
+            />
+          </View>
           <Text style={[styles.emptyTitle, { color: theme.text }]}>
             {query ? "No matching meetings" : "No recordings yet"}
           </Text>
           <Text style={[styles.emptySub, { color: theme.textMuted }]}>
             {query
               ? "Try another speaker name or keyword."
-              : "Recorded meetings appear here with searchable transcripts, translations, audio playback, and AI summaries."}
+              : "Recorded meetings appear here with searchable transcripts, playback, and summaries."}
           </Text>
         </View>
       ) : (
@@ -196,7 +211,7 @@ export default function MeetingsScreen() {
           data={meetings}
           renderItem={renderItem}
           keyExtractor={(item) => item.id}
-          estimatedItemSize={116}
+          estimatedItemSize={96}
           contentContainerStyle={styles.listContent}
         />
       )}
@@ -209,58 +224,53 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   header: {
-    paddingHorizontal: 16,
+    paddingHorizontal: 20,
     paddingTop: 12,
     paddingBottom: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: 10,
+    gap: 12,
   },
   heading: {
-    fontSize: 24,
-    fontWeight: "800",
+    fontSize: 26,
+    fontWeight: "700",
+    letterSpacing: -0.5,
   },
   searchBox: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
     paddingHorizontal: 12,
-    height: 40,
-    borderRadius: 12,
-    borderWidth: 1,
+    height: 38,
+    borderRadius: 10,
   },
   searchInput: {
     flex: 1,
     fontSize: 14.5,
+    paddingVertical: 0,
   },
   listContent: {
-    padding: 14,
+    paddingBottom: 24,
   },
-  card: {
-    padding: 15,
-    borderRadius: 16,
-    borderWidth: 1,
-    marginBottom: 10,
-    gap: 8,
+  row: {
+    paddingHorizontal: 20,
+    paddingVertical: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 5,
   },
-  cardTop: {
+  rowTop: {
     flexDirection: "row",
-    alignItems: "center",
+    alignItems: "baseline",
     justifyContent: "space-between",
-    gap: 10,
+    gap: 12,
   },
-  cardTitle: {
+  rowTitle: {
     flex: 1,
     fontSize: 16,
-    fontWeight: "700",
-  },
-  durationBadge: {
-    paddingHorizontal: 9,
-    paddingVertical: 3,
-    borderRadius: 999,
+    fontWeight: "600",
+    letterSpacing: -0.2,
   },
   durationText: {
-    fontSize: 12,
-    fontWeight: "600",
+    fontSize: 13,
+    fontWeight: "500",
     fontVariant: ["tabular-nums"],
   },
   metaLine: {
@@ -272,43 +282,46 @@ const styles = StyleSheet.create({
   dateText: {
     fontSize: 12.5,
   },
-  summaryBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 2.5,
-    borderRadius: 999,
-  },
-  summaryBadgeText: {
-    fontSize: 11.5,
+  summaryLabel: {
+    fontSize: 12,
     fontWeight: "600",
   },
   speakersRow: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
-    gap: 6,
+    gap: 12,
+    marginTop: 3,
   },
   moreSpeakers: {
     fontSize: 12,
-    fontWeight: "600",
+    fontWeight: "500",
   },
   empty: {
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: 32,
-    gap: 8,
+    paddingHorizontal: 36,
+  },
+  emptyEmblem: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 14,
   },
   emptyTitle: {
     fontSize: 17,
-    fontWeight: "700",
-    marginTop: 6,
+    fontWeight: "600",
+    letterSpacing: -0.2,
+    marginBottom: 6,
   },
   emptySub: {
     fontSize: 14,
     lineHeight: 20,
     textAlign: "center",
+    maxWidth: 280,
   },
 });

@@ -1,5 +1,6 @@
 import {
   captionCacheKey,
+  isUsefulCaptionTranslation,
   planCaptionTranslations,
   type CaptionTranslationMode,
   type CaptionTranslationRequest,
@@ -10,41 +11,29 @@ import {
   getCachedTranslationFromDb,
   saveTranslationToDb,
 } from "../db/database";
+import { TranslationMemoryCache } from "./translation-cache";
 
 export {
   LiveInterimTranslator,
   type InterimTranslationItem,
 } from "./live-interim-translator";
 
-const MAX_MEMORY_ENTRIES = 1024;
+const MAX_CONCURRENT_JOBS = 3;
 
 interface QueueJob {
   live: boolean;
   run: () => Promise<void>;
 }
 
-const memoryCache = new Map<string, string>();
+const memoryCache = new TranslationMemoryCache();
 const inFlight = new Map<string, Promise<string>>();
 const queue: QueueJob[] = [];
 let activeJobs = 0;
 let resumeAt = 0;
 let wakeupTimer: ReturnType<typeof setTimeout> | null = null;
 
-function rememberInMemory(key: string, value: string): void {
-  if (memoryCache.has(key)) {
-    memoryCache.delete(key);
-  }
-  memoryCache.set(key, value);
-  if (memoryCache.size > MAX_MEMORY_ENTRIES) {
-    const oldest = memoryCache.keys().next().value;
-    if (oldest !== undefined) {
-      memoryCache.delete(oldest);
-    }
-  }
-}
-
 function drainQueue(): void {
-  if (activeJobs >= 2 || queue.length === 0) {
+  if (activeJobs >= MAX_CONCURRENT_JOBS || queue.length === 0) {
     return;
   }
   const delay = resumeAt - Date.now();
@@ -70,7 +59,14 @@ function drainQueue(): void {
 export function getMemoryCachedTranslation(
   req: CaptionTranslationRequest
 ): string | undefined {
-  return memoryCache.get(captionCacheKey(req));
+  return memoryCache.get(req);
+}
+
+export function rememberTranslatedCaption(
+  req: CaptionTranslationRequest,
+  translated: string
+): void {
+  memoryCache.rememberUseful(req, translated);
 }
 
 export function translateCommittedCaption(
@@ -78,11 +74,11 @@ export function translateCommittedCaption(
   req: CaptionTranslationRequest,
   live: boolean
 ): Promise<string> {
-  const key = captionCacheKey(req);
-  const mem = memoryCache.get(key);
+  const mem = memoryCache.get(req);
   if (mem !== undefined) {
     return Promise.resolve(mem);
   }
+  const key = captionCacheKey(req);
   const existing = inFlight.get(key);
   if (existing) {
     return existing;
@@ -96,8 +92,11 @@ export function translateCommittedCaption(
           req.targetLang,
           req.sourceText
         );
-        if (dbHit !== null) {
-          rememberInMemory(key, dbHit);
+        if (
+          dbHit !== null &&
+          isUsefulCaptionTranslation(req.sourceText, dbHit, req.targetLang)
+        ) {
+          memoryCache.set(req, dbHit);
           inFlight.delete(key);
           resolve(dbHit);
           return;
@@ -110,22 +109,31 @@ export function translateCommittedCaption(
         live,
         run: async () => {
           try {
-            const translated = await client.translateCaption(
+            const rawTranslated = await client.translateCaption(
               req.sourceLang,
               req.targetLang,
               req.sourceText
             );
-            rememberInMemory(key, translated);
-            inFlight.delete(key);
-            void saveTranslationToDb(
-              req.sourceLang,
-              req.targetLang,
+            const translated = isUsefulCaptionTranslation(
               req.sourceText,
-              translated
-            ).catch(() => {});
+              rawTranslated,
+              req.targetLang
+            )
+              ? rawTranslated.trim()
+              : "";
+            memoryCache.set(req, translated);
+            inFlight.delete(key);
+            if (translated) {
+              void saveTranslationToDb(
+                req.sourceLang,
+                req.targetLang,
+                req.sourceText,
+                translated
+              ).catch(() => {});
+            }
             resolve(translated);
           } catch (error) {
-            resumeAt = Date.now() + 8_000;
+            resumeAt = Date.now() + 3_000;
             inFlight.delete(key);
             reject(error);
           }

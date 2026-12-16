@@ -208,6 +208,35 @@ export function captionCacheKey(request: CaptionTranslationRequest): string {
   return `${request.targetLang}:${request.sourceLang}:${request.sourceText}`;
 }
 
+const stripPunctAndSpace = /[\s\p{P}\p{S}]+/gu;
+
+/**
+ * Guard against MT models occasionally echoing the untranslated source text
+ * verbatim (or only swapping `.` for `。`) on short/incomplete ASR fragments.
+ */
+export function isUsefulCaptionTranslation(
+  sourceText: string,
+  translatedText: string,
+  targetLang: CaptionTargetLanguage
+): boolean {
+  const trimmed = translatedText.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const normSource = sourceText.replace(stripPunctAndSpace, "").toLowerCase();
+  const normTarget = trimmed.replace(stripPunctAndSpace, "").toLowerCase();
+  if (!normTarget || normSource === normTarget) {
+    return false;
+  }
+  if (targetLang === "zh-TW" && !han.test(trimmed)) {
+    return false;
+  }
+  if (targetLang === "en" && !latinText.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Count approximate spoken units (Latin words + CJK characters) for live interim
  * translation debouncing (e.g., refresh after 5+ new words/units).

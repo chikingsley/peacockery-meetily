@@ -22,6 +22,7 @@ import {
   type TranscriptRow,
 } from "../db/database";
 import { prefetchCommittedLine } from "./translations";
+import { SpeakerAliasMap } from "./speaker-aliases";
 import {
   identifyMeetingSpeakers,
   type AutoNamedSpeaker,
@@ -90,6 +91,8 @@ export class LiveRecordingController {
   private isRunning = false;
 
   private committedRows: TranscriptRow[] = [];
+  private speakerAliases = new SpeakerAliasMap();
+  private speakerNumberOffset = 0;
   private probedTiers = new Map<string, number>();
   private voiceprintProbeInFlight = false;
   private lastProbeCheckMs = 0;
@@ -112,8 +115,13 @@ export class LiveRecordingController {
     return this.committedRows;
   }
 
+  resolveSpeaker(rawSpeaker: string | null): string | null {
+    return this.speakerAliases.resolve(rawSpeaker);
+  }
+
   updateSpeakerLocally(fromSpeaker: string, toSpeaker: string): void {
-    const trimmed = toSpeaker.trim();
+    const trimmed = this.speakerAliases.rename(fromSpeaker, toSpeaker);
+    if (!trimmed) return;
     this.committedRows = this.committedRows.map((row) =>
       row.speaker === fromSpeaker ? { ...row, speaker: trimmed } : row
     );
@@ -159,6 +167,8 @@ export class LiveRecordingController {
     this.isStopping = false;
     this.isRunning = true;
     this.committedRows = [];
+    this.speakerAliases.clear();
+    this.speakerNumberOffset = 0;
     this.probedTiers.clear();
     this.voiceprintProbeInFlight = false;
     this.lastProbeCheckMs = 0;
@@ -196,7 +206,7 @@ export class LiveRecordingController {
       this.callbacks.onStatusChange(
         "offline",
         this.activeModel,
-        "No API key configured — recording audio locally"
+        "No API key configured. Recording audio locally."
       );
     }
 
@@ -271,6 +281,7 @@ export class LiveRecordingController {
     this.isRunning = false;
     this.isStopping = false;
     this.isPaused = false;
+    this.speakerAliases.clear();
     this.callbacks.onPreview(null);
     this.callbacks.onStatusChange("idle", this.primaryModel, null);
 
@@ -303,6 +314,7 @@ export class LiveRecordingController {
     this.meetingId = null;
     this.audioPath = null;
     this.committedRows = [];
+    this.speakerAliases.clear();
     this.isRunning = false;
     this.isStopping = false;
     this.isPaused = false;
@@ -334,7 +346,10 @@ export class LiveRecordingController {
       "Them"
     );
     this.lineBuilder = new LineBuilder(
-      createLineBuilderConfig("mixed", model, speakers, { sessionOffset })
+      createLineBuilderConfig("mixed", model, speakers, {
+        sessionOffset,
+        speakerNumberOffset: this.speakerNumberOffset,
+      })
     );
 
     const statusKind: LiveSessionStatus =
@@ -356,6 +371,7 @@ export class LiveRecordingController {
       {
         onOpen: () => {
           if (this.wsConn !== conn) return;
+          console.info(`[MeetilyLive] ws.open model=${model} diarize=${diarize}`);
           this.sessionFailures = 0;
           this.callbacks.onStatusChange(
             model !== this.primaryModel ? "fallback" : "live",
@@ -366,6 +382,17 @@ export class LiveRecordingController {
         },
         onEvent: (event) => {
           if (this.wsConn !== conn || !this.lineBuilder) return;
+          if (event.type === "session.started") {
+            console.info(
+              `[MeetilyLive] session.started model=${model} sessionId=${event.sessionId}`
+            );
+          } else if (event.type === "session.completed") {
+            console.info(`[MeetilyLive] session.completed model=${model}`);
+          } else if (event.type === "session.failed") {
+            console.warn(
+              `[MeetilyLive] session.failed model=${model} code=${event.error.code} message=${event.error.message}`
+            );
+          }
           const updates = this.lineBuilder.onEvent(event, this.sentSeconds);
           this.applyLineUpdates(updates);
           if (event.type === "session.failed") {
@@ -376,10 +403,14 @@ export class LiveRecordingController {
         },
         onError: (err) => {
           if (this.wsConn !== conn) return;
+          console.warn(`[MeetilyLive] ws.error model=${model}: ${err.message}`);
           this.handleRealtimeDisconnect(err.message);
         },
-        onClose: () => {
+        onClose: (info) => {
           if (this.wsConn !== conn) return;
+          console.info(
+            `[MeetilyLive] ws.close model=${model} code=${info?.code ?? 0}`
+          );
           if (!this.isStopping && this.isRunning) {
             this.handleRealtimeDisconnect("Live connection interrupted");
           }
@@ -401,6 +432,7 @@ export class LiveRecordingController {
     if (this.lineBuilder) {
       const flushed = this.lineBuilder.finish(this.sentSeconds);
       this.applyLineUpdates(flushed);
+      this.speakerNumberOffset += this.lineBuilder.numberedSpeakerCount();
       this.lineBuilder = null;
     }
 
@@ -417,7 +449,7 @@ export class LiveRecordingController {
     this.callbacks.onStatusChange(
       "reconnecting",
       nextModel,
-      `${reason} — reconnecting…`
+      `${reason}. Reconnecting…`
     );
 
     if (this.reconnectTimer) {
@@ -478,9 +510,10 @@ export class LiveRecordingController {
     if (!this.meetingId) return;
 
     for (const upd of updates) {
+      const resolvedSpeaker = this.resolveSpeaker(upd.speaker);
       if (upd.kind === "preview") {
         this.callbacks.onPreview(
-          upd.text ? { speaker: upd.speaker, text: upd.text } : null
+          upd.text ? { speaker: resolvedSpeaker, text: upd.text } : null
         );
       } else {
         const seq = this.sequence++;
@@ -488,7 +521,7 @@ export class LiveRecordingController {
           id: `${this.meetingId}_live_${seq}`,
           meeting_id: this.meetingId,
           source: "live",
-          speaker: upd.speaker,
+          speaker: resolvedSpeaker,
           transcript: upd.text,
           timestamp: formatLocalWallClock(),
           audio_start_time: upd.start,
@@ -516,7 +549,7 @@ export class LiveRecordingController {
     }
 
     const now = Date.now();
-    if (now - this.lastProbeCheckMs < 4_000) {
+    if (now - this.lastProbeCheckMs < 2_500) {
       return;
     }
     this.lastProbeCheckMs = now;
@@ -536,6 +569,9 @@ export class LiveRecordingController {
       selfCanonical: this.meLabel,
     })
       .then((result) => {
+        if (!this.isRunning || this.meetingId !== meetingId) {
+          return;
+        }
         for (const p of result.probedSpeakers) {
           this.probedTiers.set(p.speaker, p.tier);
         }

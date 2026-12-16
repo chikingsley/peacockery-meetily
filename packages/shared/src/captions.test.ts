@@ -7,6 +7,7 @@ import {
   countSpokenUnits,
   englishSource,
   hasEnglishSpeech,
+  isUsefulCaptionTranslation,
   joinTranslatedChunks,
   planCaptionTranslations,
   splitCaptionChunks,
@@ -83,5 +84,31 @@ describe("captions", () => {
     );
     expect(countSpokenUnits("Hello world how are you")).toBe(5);
     expect(countSpokenUnits("請問這個報價什麼時候給我")).toBe(6);
+  });
+
+  test("filters untranslated verbatim echoes from MT output", () => {
+    expect(
+      isUsefulCaptionTranslation("The wave.", "The wave。", "zh-TW")
+    ).toBe(false);
+    expect(
+      isUsefulCaptionTranslation(
+        "Oh, some of this isn't translating right. Yeah, the",
+        "Oh, some of this isn't translating right. Yeah, the",
+        "zh-TW"
+      )
+    ).toBe(false);
+    expect(
+      isUsefulCaptionTranslation(
+        "It looks like it's working. Wow!",
+        "它看起來好像正在運作。哇！",
+        "zh-TW"
+      )
+    ).toBe(true);
+    expect(
+      isUsefulCaptionTranslation("你好。", "Hello.", "en")
+    ).toBe(true);
+    expect(
+      isUsefulCaptionTranslation("你好。", "你好。", "en")
+    ).toBe(false);
   });
 });

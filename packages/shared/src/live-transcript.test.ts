@@ -210,4 +210,47 @@ describe("live-transcript LineBuilder", () => {
       { speaker: "Speaker 2", start: 1.0, end: 1.6, text: "Hey!" },
     ]);
   });
+
+  test("offsets speaker numbering across reconnected sessions to avoid label collisions", () => {
+    const session1 = new LineBuilder(
+      createLineBuilderConfig(
+        "mixed",
+        "elevenlabs-scribe_v3",
+        speakerLabelsForSession("mixed", "mixed", true)
+      )
+    );
+    session1.onEvent(
+      parseRealtimeEvent({
+        type: "transcript.committed",
+        text: "Hello there.",
+        speaker_turns: [
+          { text: "Hello there.", speaker: "speaker_0", startSeconds: 0, endSeconds: 2 },
+          { text: "Hi back.", speaker: "speaker_1", startSeconds: 2.2, endSeconds: 4 },
+        ],
+      }),
+      4.5
+    );
+    expect(session1.numberedSpeakerCount()).toBe(2);
+
+    const session2 = new LineBuilder(
+      createLineBuilderConfig(
+        "mixed",
+        "elevenlabs-scribe_v3",
+        speakerLabelsForSession("mixed", "mixed", true),
+        { sessionOffset: 5.0, speakerNumberOffset: session1.numberedSpeakerCount() }
+      )
+    );
+    const updates = session2.onEvent(
+      parseRealtimeEvent({
+        type: "transcript.committed",
+        text: "Back online.",
+        speaker_turns: [
+          { text: "Back online.", speaker: "speaker_0", startSeconds: 0, endSeconds: 1.5 },
+        ],
+      }),
+      7.0
+    );
+    const finals = updates.filter((u) => u.kind === "final");
+    expect(finals[0]?.speaker).toBe("Speaker 3");
+  });
 });

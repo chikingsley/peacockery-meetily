@@ -1,24 +1,13 @@
 import {
-  AUTO_MIN_MARGIN,
-  AUTO_THRESHOLD,
   buildSpeakerGallery,
   canonicalPersonName,
-  isGenericSpeakerLabel,
-  isUsableSpeechTurn,
-  liveProbeTier,
   MAX_ENROLL_SPEECH_S,
-  MAX_IDENTIFY_SPEECH_S,
-  MIN_IDENTIFY_SPEECH_S,
   parseSyncedVoiceprintsFile,
-  PRIOR_MIN_MARGIN,
-  PRIOR_THRESHOLD,
   removeSpeakerOverlaps,
   selectStridedSegments,
-  SUGGEST_THRESHOLD,
   totalIntervalSeconds,
   type VoiceApiClient,
   type VoiceprintEntry,
-  type VoiceprintSegment,
 } from "@peacockery-meetily/shared";
 
 import { packSpeakerSegmentsWavBase64 } from "../../modules/pcm-recorder";
@@ -33,26 +22,21 @@ import {
   upsertLocalVoiceprint,
   upsertSeededVoiceprints,
 } from "../db/database";
+import {
+  collectTurnsBySpeaker,
+  identifyMeetingSpeakersCore,
+  type AutoNamedSpeaker,
+  type IdentifySpeakersResult,
+  type LiveProbeTier,
+  type SuggestedSpeakerMatch,
+} from "./voiceprint-matcher";
 
-export interface AutoNamedSpeaker {
-  speaker: string;
-  matchedName: string;
-  score: number;
-  margin: number;
-}
-
-export interface SuggestedSpeakerMatch {
-  speaker: string;
-  candidateName: string;
-  score: number;
-  margin: number;
-}
-
-export interface IdentifySpeakersResult {
-  autoNamed: AutoNamedSpeaker[];
-  suggestions: SuggestedSpeakerMatch[];
-  probedSpeakers: { speaker: string; tier: 12 | 30 }[];
-}
+export type {
+  AutoNamedSpeaker,
+  IdentifySpeakersResult,
+  LiveProbeTier,
+  SuggestedSpeakerMatch,
+};
 
 /**
  * Auto-import GMK seeded voiceprints from local-seed.generated.ts on startup
@@ -121,33 +105,10 @@ export async function buildActiveGallery(
   return buildSpeakerGallery(rows, selfCanonical);
 }
 
-function collectTurnsBySpeaker(
-  rows: readonly Pick<
-    TranscriptRow,
-    "speaker" | "transcript" | "audio_start_time" | "audio_end_time"
-  >[]
-): Record<string, VoiceprintSegment[]> {
-  const map: Record<string, VoiceprintSegment[]> = {};
-  for (const row of rows) {
-    const label = row.speaker?.trim();
-    if (!label) continue;
-    const dur = row.audio_end_time - row.audio_start_time;
-    if (!isUsableSpeechTurn(row.transcript, dur)) continue;
-    if (!map[label]) {
-      map[label] = [];
-    }
-    map[label].push({
-      start: Math.max(0, row.audio_start_time),
-      end: Math.max(row.audio_start_time, row.audio_end_time),
-    });
-  }
-  return map;
-}
-
 /**
  * Identify unknown diarized speakers (`Speaker 1`, `Speaker 2`, ...) against
  * the local seeded + enrolled voiceprint gallery via POST /v1/voiceprints/identify.
- * Supports both live periodic probing (12s / 30s tiers) and post-meeting identification.
+ * Supports both live periodic probing (6s / 14s / 30s tiers) and post-meeting identification.
  */
 export async function identifyMeetingSpeakers(params: {
   client: VoiceApiClient;
@@ -172,103 +133,19 @@ export async function identifyMeetingSpeakers(params: {
   } = params;
 
   const gallery = await buildActiveGallery(selfCanonical);
-  if (gallery.length === 0) {
-    return { autoNamed: [], suggestions: [], probedSpeakers: [] };
-  }
-
-  const rawTurns = collectTurnsBySpeaker(rows);
-  const cleanTurns = removeSpeakerOverlaps(rawTurns);
-
-  // Exclude people already named in this meeting from stealing another slot.
-  const usedNames = new Set<string>();
-  for (const speaker of Object.keys(rawTurns)) {
-    const canon = canonicalPersonName(speaker, selfCanonical);
-    if (canon) {
-      usedNames.add(canon.toLowerCase());
-    }
-  }
-
-  const probeSegments: Record<string, VoiceprintSegment[]> = {};
-  const probedSpeakers: { speaker: string; tier: 12 | 30 }[] = [];
-
-  for (const [label, segs] of Object.entries(cleanTurns)) {
-    if (!isGenericSpeakerLabel(label)) {
-      continue;
-    }
-    const secs = totalIntervalSeconds(segs);
-    if (isLiveProbe) {
-      const prevTier = alreadyProbedTiers?.get(label) ?? 0;
-      const tier = liveProbeTier(secs, prevTier);
-      if (tier === 0) continue;
-      probedSpeakers.push({ speaker: label, tier });
-    } else if (secs < MIN_IDENTIFY_SPEECH_S) {
-      continue;
-    }
-
-    probeSegments[label] = selectStridedSegments(segs, MAX_IDENTIFY_SPEECH_S);
-  }
-
-  if (Object.keys(probeSegments).length === 0) {
-    return { autoNamed: [], suggestions: [], probedSpeakers: [] };
-  }
-
-  const availableGallery = gallery.filter(
-    (entry) => !usedNames.has(entry.label.toLowerCase())
-  );
-  if (availableGallery.length === 0) {
-    return { autoNamed: [], suggestions: [], probedSpeakers };
-  }
-
-  const packed = await packSpeakerSegmentsWavBase64(audioPath, probeSegments);
-  if (!packed.wavBase64 || Object.keys(packed.segmentsBySpeaker).length === 0) {
-    return { autoNamed: [], suggestions: [], probedSpeakers };
-  }
-
-  const response = await client.identifyVoiceprints({
-    audio_base64: packed.wavBase64,
-    segments_by_speaker: packed.segmentsBySpeaker,
-    voiceprints: availableGallery,
-    matching: {
-      threshold: AUTO_THRESHOLD,
-      suggestion_threshold: SUGGEST_THRESHOLD,
-      min_margin: AUTO_MIN_MARGIN,
-      prior_threshold: PRIOR_THRESHOLD,
-      prior_min_margin: PRIOR_MIN_MARGIN,
-      exclusive: true,
+  return identifyMeetingSpeakersCore({
+    client,
+    gallery,
+    rows,
+    isLiveProbe,
+    alreadyProbedTiers,
+    selfCanonical,
+    packSegments: (segmentsBySpeaker) =>
+      packSpeakerSegmentsWavBase64(audioPath, segmentsBySpeaker),
+    onAutoNamed: async (speaker, matched) => {
+      await renameSpeakerInMeeting(meetingId, speaker, matched);
     },
-    max_speech_seconds: MAX_IDENTIFY_SPEECH_S,
-    include_embeddings: false,
-    remove_speaker_overlaps: false,
   });
-
-  const autoNamed: AutoNamedSpeaker[] = [];
-  const suggestions: SuggestedSpeakerMatch[] = [];
-
-  for (const spk of response.speakers) {
-    const matched = spk.matched_label?.trim();
-    if (!matched) continue;
-    const score = spk.score ?? 0;
-    const margin = spk.margin ?? 0;
-
-    if (spk.tier === "auto") {
-      await renameSpeakerInMeeting(meetingId, spk.speaker, matched);
-      autoNamed.push({
-        speaker: spk.speaker,
-        matchedName: matched,
-        score,
-        margin,
-      });
-    } else if (spk.tier === "suggest") {
-      suggestions.push({
-        speaker: spk.speaker,
-        candidateName: matched,
-        score,
-        margin,
-      });
-    }
-  }
-
-  return { autoNamed, suggestions, probedSpeakers };
 }
 
 /**

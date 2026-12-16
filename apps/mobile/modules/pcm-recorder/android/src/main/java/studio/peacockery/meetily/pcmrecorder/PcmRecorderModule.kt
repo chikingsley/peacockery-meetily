@@ -16,28 +16,39 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 class PcmRecorderModule : Module() {
   private val running = AtomicBoolean(false)
   private val paused = AtomicBoolean(false)
-  private val bytesWritten = AtomicLong(0L)
+  private val writerRunning = AtomicBoolean(false)
+  private val capturedBytes = AtomicLong(0L)
+  private val diskBytesWritten = AtomicLong(0L)
   private val fileLock = Any()
 
   @Volatile private var captureThread: Thread? = null
+  @Volatile private var writerThread: Thread? = null
+  @Volatile private var writeQueue: LinkedBlockingQueue<ByteArray>? = null
   @Volatile private var activeFilePath: String? = null
   @Volatile private var activeTitle: String = "Recording meeting"
-  @Volatile private var wavFile: RandomAccessFile? = null
 
   override fun definition() = ModuleDefinition {
     Name("PcmRecorder")
@@ -112,52 +123,87 @@ class PcmRecorderModule : Module() {
       outFile.delete()
     }
 
-    val raf = RandomAccessFile(outFile, "rw")
-    raf.setLength(0L)
-    raf.write(buildWavHeader(0L))
-
     val minBuf = AudioRecord.getMinBufferSize(
-      SAMPLE_RATE,
+      CAPTURE_SAMPLE_RATE,
       AudioFormat.CHANNEL_IN_MONO,
       AudioFormat.ENCODING_PCM_16BIT
     )
     if (minBuf <= 0) {
-      raf.close()
-      throw IllegalStateException("AudioRecord unavailable for 16kHz mono PCM")
+      throw IllegalStateException("AudioRecord unavailable for 48kHz mono PCM")
     }
-    val bufferBytes = max(minBuf * 2, FRAME_BYTES * 8)
+    val bufferBytes = max(minBuf * 4, CAPTURE_FRAME_BYTES * 8)
 
     val audioRecord = createAudioRecord(bufferBytes)
     if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
       audioRecord.release()
-      raf.close()
       throw IllegalStateException("Failed to initialize Android AudioRecord")
     }
 
+    val fos = FileOutputStream(outFile)
+    val bos = BufferedOutputStream(fos, FILE_BUFFER_BYTES)
+    try {
+      // Flush the initial 48 kHz RIFF header into page cache immediately so live
+      // voiceprint probing can read the sample rate while recording is active.
+      bos.write(buildWavHeader(0L, CAPTURE_SAMPLE_RATE, CHANNELS))
+      bos.flush()
+    } catch (t: Throwable) {
+      runCatching { bos.close() }
+      audioRecord.release()
+      throw t
+    }
+
+    val queue = LinkedBlockingQueue<ByteArray>(WRITER_QUEUE_CAPACITY)
     synchronized(fileLock) {
-      wavFile = raf
       activeFilePath = cleanPath
       activeTitle = title.ifBlank { "Recording meeting" }
-      bytesWritten.set(0L)
+      writeQueue = queue
+      capturedBytes.set(0L)
+      diskBytesWritten.set(0L)
       paused.set(false)
+      writerRunning.set(true)
       running.set(true)
     }
 
     startForegroundServiceSafe(context, activeTitle)
 
-    val thread = Thread({
+    val wThread = Thread({
+      Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+      try {
+        while (writerRunning.get() || queue.isNotEmpty()) {
+          val chunk = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+          if (chunk.isEmpty()) {
+            break
+          }
+          bos.write(chunk)
+          diskBytesWritten.addAndGet(chunk.size.toLong())
+          // Flush buffered bytes to OS page cache once caught up (no fsync stall).
+          if (queue.isEmpty()) {
+            bos.flush()
+          }
+        }
+        bos.flush()
+      } catch (t: Throwable) {
+        sendEvent("onRecorderError", bundleOf("message" to (t.message ?: "Audio write error")))
+      } finally {
+        runCatching { bos.close() }
+      }
+    }, "MeetilyWavWriter")
+
+    val cThread = Thread({
       Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-      val frameBuf = ByteArray(FRAME_BYTES)
-      val silenceBase64 = Base64.encodeToString(ByteArray(FRAME_BYTES), Base64.NO_WRAP)
+      val captureBuf = ByteArray(CAPTURE_FRAME_BYTES)
+      val streamBuf = ByteArray(STREAM_FRAME_BYTES)
+      val silenceBase64 = Base64.encodeToString(ByteArray(STREAM_FRAME_BYTES), Base64.NO_WRAP)
+      val decimator = Decimator3x()
       var seq = 0L
-      var framesSinceSync = 0
+      var wasPaused = false
 
       try {
         audioRecord.startRecording()
         while (running.get()) {
           var offset = 0
-          while (offset < FRAME_BYTES && running.get()) {
-            val read = audioRecord.read(frameBuf, offset, FRAME_BYTES - offset)
+          while (offset < CAPTURE_FRAME_BYTES && running.get()) {
+            val read = audioRecord.read(captureBuf, offset, CAPTURE_FRAME_BYTES - offset)
             if (read > 0) {
               offset += read
             } else if (read < 0) {
@@ -166,11 +212,15 @@ class PcmRecorderModule : Module() {
             }
           }
           if (!running.get()) break
-          if (offset < FRAME_BYTES) continue
+          if (offset < CAPTURE_FRAME_BYTES) continue
 
           seq += 1
           if (paused.get()) {
-            val recSecs = bytesWritten.get().toDouble() / BYTES_PER_SECOND
+            if (!wasPaused) {
+              decimator.reset()
+              wasPaused = true
+            }
+            val recSecs = capturedBytes.get().toDouble() / BYTES_PER_SECOND_FILE.toDouble()
             sendEvent(
               "onAudioFrame",
               bundleOf(
@@ -183,19 +233,17 @@ class PcmRecorderModule : Module() {
             )
             continue
           }
+          wasPaused = false
 
-          synchronized(fileLock) {
-            wavFile?.write(frameBuf, 0, FRAME_BYTES)
-            framesSinceSync += 1
-            if (framesSinceSync >= 10) {
-              framesSinceSync = 0
-              runCatching { wavFile?.fd?.sync() }
-            }
-          }
-          val totalWritten = bytesWritten.addAndGet(FRAME_BYTES.toLong())
-          val rms = computeNormalizedLevel(frameBuf, FRAME_BYTES)
-          val b64 = Base64.encodeToString(frameBuf, Base64.NO_WRAP)
-          val recSecs = totalWritten.toDouble() / BYTES_PER_SECOND
+          // Hand off full-band 48 kHz PCM to the non-blocking background writer queue.
+          queue.offer(captureBuf.copyOf())
+          val totalWritten = capturedBytes.addAndGet(CAPTURE_FRAME_BYTES.toLong())
+
+          // Anti-aliased 3:1 decimation (48 kHz -> 16 kHz) for realtime ASR streaming.
+          val streamBytes = decimator.downsamplePcm16(captureBuf, CAPTURE_FRAME_BYTES, streamBuf)
+          val rms = computeNormalizedLevel(streamBuf, streamBytes)
+          val b64 = Base64.encodeToString(streamBuf, 0, streamBytes, Base64.NO_WRAP)
+          val recSecs = totalWritten.toDouble() / BYTES_PER_SECOND_FILE.toDouble()
 
           sendEvent(
             "onAudioFrame",
@@ -216,25 +264,28 @@ class PcmRecorderModule : Module() {
       }
     }, "MeetilyPcmCapture")
 
-    captureThread = thread
-    thread.start()
+    writerThread = wThread
+    captureThread = cThread
+    wThread.start()
+    cThread.start()
 
     return mapOf(
       "filePath" to cleanPath,
-      "sampleRate" to SAMPLE_RATE
+      "sampleRate" to CAPTURE_SAMPLE_RATE
     )
   }
 
   private fun createAudioRecord(bufferBytes: Int): AudioRecord {
     val sources = intArrayOf(
-      MediaRecorder.AudioSource.VOICE_RECOGNITION,
-      MediaRecorder.AudioSource.MIC
+      MediaRecorder.AudioSource.MIC,
+      MediaRecorder.AudioSource.CAMCORDER,
+      MediaRecorder.AudioSource.VOICE_RECOGNITION
     )
     for (src in sources) {
       try {
         val rec = AudioRecord(
           src,
-          SAMPLE_RATE,
+          CAPTURE_SAMPLE_RATE,
           AudioFormat.CHANNEL_IN_MONO,
           AudioFormat.ENCODING_PCM_16BIT,
           bufferBytes
@@ -249,7 +300,7 @@ class PcmRecorderModule : Module() {
     }
     return AudioRecord(
       MediaRecorder.AudioSource.MIC,
-      SAMPLE_RATE,
+      CAPTURE_SAMPLE_RATE,
       AudioFormat.CHANNEL_IN_MONO,
       AudioFormat.ENCODING_PCM_16BIT,
       bufferBytes
@@ -259,40 +310,52 @@ class PcmRecorderModule : Module() {
   private fun stopRecording(discardFile: Boolean): Map<String, Any> {
     running.set(false)
     paused.set(false)
-    val thread = captureThread
+
+    val cThread = captureThread
     captureThread = null
-    if (thread != null && thread != Thread.currentThread()) {
-      runCatching { thread.join(3000) }
+    if (cThread != null && cThread != Thread.currentThread()) {
+      runCatching { cThread.join(3000) }
+    }
+
+    writerRunning.set(false)
+    writeQueue?.offer(ByteArray(0))
+    val wThread = writerThread
+    writerThread = null
+    if (wThread != null && wThread != Thread.currentThread()) {
+      runCatching { wThread.join(5000) }
     }
 
     val finalPath: String
     val finalBytes: Long
     synchronized(fileLock) {
       finalPath = activeFilePath ?: ""
-      finalBytes = bytesWritten.get()
-      val raf = wavFile
-      wavFile = null
-      if (raf != null) {
-        runCatching {
-          if (!discardFile) {
-            raf.seek(0L)
-            raf.write(buildWavHeader(finalBytes))
-            raf.fd.sync()
+      writeQueue = null
+      activeFilePath = null
+      finalBytes = diskBytesWritten.get()
+
+      if (finalPath.isNotEmpty()) {
+        val file = File(finalPath)
+        if (discardFile) {
+          runCatching { file.delete() }
+        } else if (file.exists()) {
+          runCatching {
+            RandomAccessFile(file, "rw").use { raf ->
+              val actualDataBytes = max(0L, raf.length() - WAV_HEADER_BYTES)
+              val headerBytes = if (finalBytes > 0L) min(finalBytes, actualDataBytes) else actualDataBytes
+              raf.seek(0L)
+              raf.write(buildWavHeader(headerBytes, CAPTURE_SAMPLE_RATE, CHANNELS))
+              raf.fd.sync()
+            }
           }
         }
-        runCatching { raf.close() }
       }
-      if (discardFile && finalPath.isNotEmpty()) {
-        runCatching { File(finalPath).delete() }
-      }
-      activeFilePath = null
     }
 
     stopForegroundServiceSafe()
 
     return mapOf(
       "filePath" to if (discardFile) "" else finalPath,
-      "durationSeconds" to (finalBytes.toDouble() / BYTES_PER_SECOND),
+      "durationSeconds" to (finalBytes.toDouble() / BYTES_PER_SECOND_FILE.toDouble()),
       "bytesWritten" to finalBytes
     )
   }
@@ -341,9 +404,10 @@ class PcmRecorderModule : Module() {
   }
 
   /**
-   * Slices clean time segments per speaker out of a 16kHz mono s16le WAV file (even while
-   * recording is still active!) and packs them into one compact WAV base64 payload with
-   * remapped contiguous timestamps for POST /v1/voiceprints/identify or /v1/voiceprint.
+   * Slices clean time segments per speaker out of a mono or stereo s16le WAV file
+   * (48 kHz or legacy 16 kHz, even while recording is active) and packs them into
+   * one compact 16 kHz mono WAV base64 payload with remapped contiguous timestamps
+   * for POST /v1/voiceprints/identify or /v1/voiceprint.
    */
   private fun packSpeakerSegments(
     rawFilePath: String,
@@ -363,6 +427,32 @@ class PcmRecorderModule : Module() {
     RandomAccessFile(file, "r").use { reader ->
       val fileLen = reader.length()
       val availablePcmBytes = max(0L, fileLen - WAV_HEADER_BYTES)
+
+      var fileSampleRate = STREAM_SAMPLE_RATE
+      var fileChannels = CHANNELS
+      if (fileLen >= WAV_HEADER_BYTES) {
+        val hdr = ByteArray(WAV_HEADER_BYTES.toInt())
+        reader.seek(0L)
+        val hdrRead = reader.read(hdr)
+        if (hdrRead >= 28 &&
+          hdr[0] == 'R'.code.toByte() && hdr[1] == 'I'.code.toByte() &&
+          hdr[2] == 'F'.code.toByte() && hdr[3] == 'F'.code.toByte() &&
+          hdr[8] == 'W'.code.toByte() && hdr[9] == 'A'.code.toByte() &&
+          hdr[10] == 'V'.code.toByte() && hdr[11] == 'E'.code.toByte()
+        ) {
+          val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+          val parsedChannels = bb.getShort(22).toInt() and 0xFFFF
+          val parsedRate = bb.getInt(24)
+          if (parsedChannels in 1..2) {
+            fileChannels = parsedChannels
+          }
+          if (parsedRate in 8_000..192_000) {
+            fileSampleRate = parsedRate
+          }
+        }
+      }
+
+      val bytesPerFrame = fileChannels * 2L
       val keys = inputMap.keys()
 
       while (keys.hasNext()) {
@@ -375,21 +465,47 @@ class PcmRecorderModule : Module() {
           val startSec = max(0.0, segObj.optDouble("start", 0.0))
           val endSec = max(startSec, segObj.optDouble("end", startSec))
 
-          val startByte = ((startSec * SAMPLE_RATE).toLong() * 2L).coerceIn(0L, availablePcmBytes)
-          val endByte = ((endSec * SAMPLE_RATE).toLong() * 2L).coerceIn(startByte, availablePcmBytes)
+          val rawStartByte = (startSec * fileSampleRate).toLong() * bytesPerFrame
+          val rawEndByte = (endSec * fileSampleRate).toLong() * bytesPerFrame
+          val startByte = (rawStartByte - (rawStartByte % bytesPerFrame)).coerceIn(0L, availablePcmBytes)
+          val endByte = (rawEndByte - (rawEndByte % bytesPerFrame)).coerceIn(startByte, availablePcmBytes)
           val sliceLen = (endByte - startByte).toInt()
-          if (sliceLen < 2) continue
+          if (sliceLen < bytesPerFrame.toInt()) continue
 
           val buf = ByteArray(sliceLen)
           reader.seek(WAV_HEADER_BYTES + startByte)
-          val read = reader.read(buf, 0, sliceLen)
-          if (read < 2) continue
-          val evenRead = read - (read % 2)
-          pcmOut.write(buf, 0, evenRead)
+          var read = 0
+          while (read < sliceLen) {
+            val n = reader.read(buf, read, sliceLen - read)
+            if (n <= 0) break
+            read += n
+          }
+          if (read < bytesPerFrame.toInt()) continue
+          val alignedRead = read - (read % bytesPerFrame.toInt())
 
-          val segStartOut = outCursorSamples.toDouble() / SAMPLE_RATE.toDouble()
-          outCursorSamples += (evenRead / 2).toLong()
-          val segEndOut = outCursorSamples.toDouble() / SAMPLE_RATE.toDouble()
+          val monoBytes = if (fileChannels == 1) {
+            if (alignedRead == buf.size) buf else buf.copyOf(alignedRead)
+          } else {
+            mixToMonoPcm16(buf, alignedRead, fileChannels)
+          }
+
+          val out16kBytes = when (fileSampleRate) {
+            STREAM_SAMPLE_RATE -> monoBytes
+            CAPTURE_SAMPLE_RATE -> {
+              val dec = Decimator3x()
+              val outBuf = ByteArray((monoBytes.size / 6) * 2)
+              val written = dec.downsamplePcm16(monoBytes, monoBytes.size, outBuf)
+              if (written == outBuf.size) outBuf else outBuf.copyOf(written)
+            }
+            else -> resampleMonoLinearPcm16(monoBytes, fileSampleRate, STREAM_SAMPLE_RATE)
+          }
+
+          if (out16kBytes.size < 2) continue
+          pcmOut.write(out16kBytes, 0, out16kBytes.size)
+
+          val segStartOut = outCursorSamples.toDouble() / STREAM_SAMPLE_RATE.toDouble()
+          outCursorSamples += (out16kBytes.size / 2).toLong()
+          val segEndOut = outCursorSamples.toDouble() / STREAM_SAMPLE_RATE.toDouble()
 
           remappedList.put(
             JSONObject()
@@ -405,13 +521,13 @@ class PcmRecorderModule : Module() {
     }
 
     val pcmBytes = pcmOut.toByteArray()
-    val header = buildWavHeader(pcmBytes.size.toLong())
+    val header = buildWavHeader(pcmBytes.size.toLong(), STREAM_SAMPLE_RATE, CHANNELS)
     val wavBytes = ByteArray(header.size + pcmBytes.size)
     System.arraycopy(header, 0, wavBytes, 0, header.size)
     System.arraycopy(pcmBytes, 0, wavBytes, header.size, pcmBytes.size)
 
     val wavBase64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
-    val totalSeconds = outCursorSamples.toDouble() / SAMPLE_RATE.toDouble()
+    val totalSeconds = outCursorSamples.toDouble() / STREAM_SAMPLE_RATE.toDouble()
 
     return mapOf(
       "wavBase64" to wavBase64,
@@ -420,18 +536,115 @@ class PcmRecorderModule : Module() {
     )
   }
 
+  /**
+   * Anti-aliased 3:1 decimator (48 kHz -> 16 kHz) using a 15-tap symmetric
+   * Hamming-windowed sinc low-pass FIR filter (fc = 7200 Hz at fs = 48000 Hz).
+   * Preserves overlap history across frame boundaries for click-free streaming.
+   */
+  internal class Decimator3x {
+    private val history = FloatArray(HISTORY_LEN)
+
+    fun reset() {
+      history.fill(0f)
+    }
+
+    fun downsamplePcm16(input: ByteArray, inputLenBytes: Int, output: ByteArray): Int {
+      val inSamples = inputLenBytes / 2
+      val outSamples = inSamples / DECIMATION_FACTOR
+      if (outSamples <= 0) {
+        return 0
+      }
+
+      val work = FloatArray(HISTORY_LEN + inSamples)
+      System.arraycopy(history, 0, work, 0, HISTORY_LEN)
+
+      var byteIdx = 0
+      for (i in 0 until inSamples) {
+        val lo = input[byteIdx].toInt() and 0xFF
+        val hi = input[byteIdx + 1].toInt()
+        work[HISTORY_LEN + i] = ((hi shl 8) or lo).toFloat()
+        byteIdx += 2
+      }
+
+      var outByteIdx = 0
+      for (j in 0 until outSamples) {
+        val endIdx = HISTORY_LEN + j * DECIMATION_FACTOR
+        var acc = 0.0
+        for (k in 0 until FIR_TAPS) {
+          acc += FIR_COEFFS[k] * work[endIdx - k]
+        }
+        val clamped = acc.roundToInt().coerceIn(-32768, 32767)
+        output[outByteIdx] = (clamped and 0xFF).toByte()
+        output[outByteIdx + 1] = ((clamped shr 8) and 0xFF).toByte()
+        outByteIdx += 2
+      }
+
+      System.arraycopy(work, inSamples, history, 0, HISTORY_LEN)
+      return outByteIdx
+    }
+
+    companion object {
+      private const val FIR_TAPS = 15
+      private const val HISTORY_LEN = FIR_TAPS - 1
+      private val FIR_COEFFS: DoubleArray = buildLowPassSincCoeffs(
+        taps = FIR_TAPS,
+        cutoffHz = 7_200.0,
+        sampleRateHz = CAPTURE_SAMPLE_RATE.toDouble()
+      )
+
+      private fun buildLowPassSincCoeffs(
+        taps: Int,
+        cutoffHz: Double,
+        sampleRateHz: Double
+      ): DoubleArray {
+        val fc = cutoffHz / sampleRateHz
+        val half = (taps - 1) / 2
+        val raw = DoubleArray(taps)
+        var sum = 0.0
+        for (k in 0 until taps) {
+          val m = k - half
+          val sinc = if (m == 0) {
+            2.0 * fc
+          } else {
+            sin(2.0 * PI * fc * m) / (PI * m)
+          }
+          val window = 0.54 - 0.46 * cos(2.0 * PI * k / (taps - 1))
+          val v = sinc * window
+          raw[k] = v
+          sum += v
+        }
+        for (k in 0 until taps) {
+          raw[k] /= sum
+        }
+        return raw
+      }
+    }
+  }
+
   companion object {
-    const val SAMPLE_RATE = 16_000
+    const val CAPTURE_SAMPLE_RATE = 48_000
+    const val STREAM_SAMPLE_RATE = 16_000
+    const val DECIMATION_FACTOR = 3
     const val CHANNELS = 1
     const val BITS_PER_SAMPLE = 16
-    const val BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * (BITS_PER_SAMPLE / 8)
-    const val FRAME_SAMPLES = 1_600 // 100 ms
-    const val FRAME_BYTES = FRAME_SAMPLES * 2
+    const val BYTES_PER_SECOND_FILE = CAPTURE_SAMPLE_RATE * CHANNELS * (BITS_PER_SAMPLE / 8)
+    const val CAPTURE_FRAME_SAMPLES = 4_800 // 100 ms at 48 kHz
+    const val CAPTURE_FRAME_BYTES = CAPTURE_FRAME_SAMPLES * 2
+    const val STREAM_FRAME_SAMPLES = 1_600 // 100 ms at 16 kHz
+    const val STREAM_FRAME_BYTES = STREAM_FRAME_SAMPLES * 2
+    const val FILE_BUFFER_BYTES = 32 * 1024
+    const val WRITER_QUEUE_CAPACITY = 256
     const val WAV_HEADER_BYTES = 44L
 
-    fun buildWavHeader(dataBytes: Long): ByteArray {
+    fun buildWavHeader(
+      dataBytes: Long,
+      sampleRate: Int = CAPTURE_SAMPLE_RATE,
+      channels: Int = CHANNELS
+    ): ByteArray {
       val clampedData = min(dataBytes, 0x7FFF_FFC0L).toInt()
       val riffSize = 36 + clampedData
+      val blockAlign = channels * (BITS_PER_SAMPLE / 8)
+      val byteRate = sampleRate * blockAlign
       val bb = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
       bb.put("RIFF".toByteArray(Charsets.US_ASCII))
       bb.putInt(riffSize)
@@ -439,14 +652,56 @@ class PcmRecorderModule : Module() {
       bb.put("fmt ".toByteArray(Charsets.US_ASCII))
       bb.putInt(16) // PCM chunk size
       bb.putShort(1) // PCM format
-      bb.putShort(CHANNELS.toShort())
-      bb.putInt(SAMPLE_RATE)
-      bb.putInt(BYTES_PER_SECOND)
-      bb.putShort((CHANNELS * (BITS_PER_SAMPLE / 8)).toShort())
+      bb.putShort(channels.toShort())
+      bb.putInt(sampleRate)
+      bb.putInt(byteRate)
+      bb.putShort(blockAlign.toShort())
       bb.putShort(BITS_PER_SAMPLE.toShort())
       bb.put("data".toByteArray(Charsets.US_ASCII))
       bb.putInt(clampedData)
       return bb.array()
+    }
+
+    fun mixToMonoPcm16(input: ByteArray, lengthBytes: Int, channels: Int): ByteArray {
+      val frameBytes = channels * 2
+      val frames = lengthBytes / frameBytes
+      val out = ByteArray(frames * 2)
+      var inIdx = 0
+      var outIdx = 0
+      for (f in 0 until frames) {
+        var sum = 0
+        for (ch in 0 until channels) {
+          val lo = input[inIdx].toInt() and 0xFF
+          val hi = input[inIdx + 1].toInt()
+          sum += (hi shl 8) or lo
+          inIdx += 2
+        }
+        val avg = (sum / channels).coerceIn(-32768, 32767)
+        out[outIdx] = (avg and 0xFF).toByte()
+        out[outIdx + 1] = ((avg shr 8) and 0xFF).toByte()
+        outIdx += 2
+      }
+      return out
+    }
+
+    fun resampleMonoLinearPcm16(input: ByteArray, srcRate: Int, dstRate: Int): ByteArray {
+      val inSamples = input.size / 2
+      if (inSamples < 2 || srcRate <= 0 || dstRate <= 0) return ByteArray(0)
+      val outSamples = ((inSamples.toLong() * dstRate.toLong()) / srcRate.toLong()).toInt()
+      if (outSamples <= 0) return ByteArray(0)
+      val out = ByteArray(outSamples * 2)
+      val ratio = srcRate.toDouble() / dstRate.toDouble()
+      for (j in 0 until outSamples) {
+        val pos = j * ratio
+        val idx = pos.toInt().coerceIn(0, inSamples - 2)
+        val frac = pos - idx
+        val s0 = ((input[idx * 2 + 1].toInt() shl 8) or (input[idx * 2].toInt() and 0xFF)).toDouble()
+        val s1 = ((input[(idx + 1) * 2 + 1].toInt() shl 8) or (input[(idx + 1) * 2].toInt() and 0xFF)).toDouble()
+        val interp = (s0 + (s1 - s0) * frac).roundToInt().coerceIn(-32768, 32767)
+        out[j * 2] = (interp and 0xFF).toByte()
+        out[j * 2 + 1] = ((interp shr 8) and 0xFF).toByte()
+      }
+      return out
     }
 
     fun computeNormalizedLevel(pcm: ByteArray, length: Int): Double {
@@ -464,7 +719,7 @@ class PcmRecorderModule : Module() {
       val rms = sqrt(sumSq / samples)
       if (rms <= 1e-6) return 0.0
       val db = 20.0 * log10(rms)
-      // Map [-60 dBFS .. 0 dBFS] -> [0 .. 1] (matches desktop ARCHITECTURE.md §9)
+      // Map [-60 dBFS .. 0 dBFS] -> [0 .. 1] (matches desktop ARCHITECTURE.md section 9)
       return ((db + 60.0) / 60.0).coerceIn(0.0, 1.0)
     }
   }

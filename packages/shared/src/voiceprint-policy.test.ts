@@ -9,6 +9,7 @@ import {
   isGenericSpeakerLabel,
   isUsableSpeechTurn,
   l2Normalize,
+  LIVE_MID_PROBE_SPEECH_S,
   LIVE_REPROBE_SPEECH_S,
   liveProbeTier,
   matchEmbeddingLocally,
@@ -26,15 +27,18 @@ describe("voiceprint-policy", () => {
     expect(AUTO_THRESHOLD).toBe(0.56);
     expect(SUGGEST_THRESHOLD).toBe(0.46);
     expect(AUTO_MIN_MARGIN).toBe(0.06);
-    expect(MIN_LIVE_PROBE_SPEECH_S).toBe(12);
+    expect(MIN_LIVE_PROBE_SPEECH_S).toBe(6);
+    expect(LIVE_MID_PROBE_SPEECH_S).toBe(14);
     expect(LIVE_REPROBE_SPEECH_S).toBe(30);
   });
 
-  test("validates live probe tiers at 12s and 30s", () => {
-    expect(liveProbeTier(11.9, 0)).toBe(0);
-    expect(liveProbeTier(12.0, 0)).toBe(12);
-    expect(liveProbeTier(20.0, 12)).toBe(0);
-    expect(liveProbeTier(30.0, 12)).toBe(30);
+  test("validates live probe tiers at 6s, 14s, and 30s", () => {
+    expect(liveProbeTier(5.9, 0)).toBe(0);
+    expect(liveProbeTier(6.0, 0)).toBe(6);
+    expect(liveProbeTier(10.0, 6)).toBe(0);
+    expect(liveProbeTier(14.0, 6)).toBe(14);
+    expect(liveProbeTier(20.0, 14)).toBe(0);
+    expect(liveProbeTier(30.0, 14)).toBe(30);
     expect(liveProbeTier(45.0, 30)).toBe(0);
   });
 

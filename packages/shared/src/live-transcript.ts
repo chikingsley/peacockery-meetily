@@ -171,13 +171,18 @@ export interface LineBuilderConfig {
   speakers: SpeakerLabels;
   streamingDelay: number;
   sessionOffset: number;
+  speakerNumberOffset?: number;
 }
 
 export function createLineBuilderConfig(
   channel: Channel,
   modelId: string,
   speakers: SpeakerLabels,
-  options?: { streamingDelay?: number; sessionOffset?: number }
+  options?: {
+    streamingDelay?: number;
+    sessionOffset?: number;
+    speakerNumberOffset?: number;
+  }
 ): LineBuilderConfig {
   return {
     channel,
@@ -185,6 +190,7 @@ export function createLineBuilderConfig(
     speakers,
     streamingDelay: options?.streamingDelay ?? DEFAULT_STREAMING_DELAY,
     sessionOffset: options?.sessionOffset ?? 0,
+    speakerNumberOffset: options?.speakerNumberOffset ?? 0,
   };
 }
 
@@ -660,6 +666,10 @@ export class LineBuilder {
     );
   }
 
+  numberedSpeakerCount(): number {
+    return this.numbering.size;
+  }
+
   private label(provider: string | null): string | null {
     const cfg = this.config.speakers;
     if (cfg.kind === "none") {
@@ -671,7 +681,7 @@ export class LineBuilder {
     if (provider !== null) {
       let n = this.numbering.get(provider);
       if (n === undefined) {
-        n = this.numbering.size + 1;
+        n = (this.config.speakerNumberOffset ?? 0) + this.numbering.size + 1;
         this.numbering.set(provider, n);
       }
       return `${cfg.prefix} ${n}`;

@@ -1,12 +1,7 @@
 import React, { useState } from "react";
-import {
-  Modal,
-  Pressable,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
+import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   CAPTION_TRANSLATION_OPTIONS,
   type CaptionTranslationMode,
@@ -20,14 +15,32 @@ interface Props {
   compact?: boolean;
 }
 
-export function TranslationModeButton({ mode, onSelect, compact = false }: Props) {
+function compactModeLabel(mode: CaptionTranslationMode): string {
+  switch (mode) {
+    case "both":
+      return "EN↔繁";
+    case "zh-TW":
+      return "繁中";
+    case "en":
+      return "EN";
+    case "off":
+      return "Off";
+  }
+}
+
+export function TranslationModeButton({
+  mode,
+  onSelect,
+  compact = false,
+}: Props) {
   const theme = useTheme();
+  const insets = useSafeAreaInsets();
   const [open, setOpen] = useState(false);
 
   const active =
     CAPTION_TRANSLATION_OPTIONS.find((opt) => opt.value === mode) ??
     CAPTION_TRANSLATION_OPTIONS[0];
-  const highlighted = mode === "both" || mode === "zh-TW" || mode === "en";
+  const highlighted = mode !== "off";
 
   return (
     <>
@@ -37,9 +50,9 @@ export function TranslationModeButton({ mode, onSelect, compact = false }: Props
           styles.pill,
           compact && styles.pillCompact,
           {
-            backgroundColor: highlighted ? theme.primarySoft : theme.surfaceMuted,
-            borderColor: highlighted ? theme.primary : theme.border,
-            opacity: pressed ? 0.8 : 1,
+            backgroundColor: highlighted ? theme.accentSoft : theme.surface,
+            borderColor: highlighted ? theme.accentBorder : theme.borderStrong,
+            opacity: pressed ? 0.75 : 1,
           },
         ]}
         accessibilityRole="button"
@@ -47,57 +60,60 @@ export function TranslationModeButton({ mode, onSelect, compact = false }: Props
       >
         <Ionicons
           name="language"
-          size={15}
-          color={highlighted ? theme.primary : theme.textMuted}
+          size={14}
+          color={highlighted ? theme.accent : theme.textMuted}
         />
         <Text
           style={[
             styles.pillText,
-            { color: highlighted ? theme.primary : theme.textSecondary },
+            { color: highlighted ? theme.accent : theme.textSecondary },
           ]}
           numberOfLines={1}
         >
-          {active.buttonLabel}
+          {compactModeLabel(mode)}
         </Text>
-        <Ionicons
-          name="chevron-down"
-          size={13}
-          color={highlighted ? theme.primary : theme.textMuted}
-        />
       </Pressable>
 
       <Modal
         visible={open}
         transparent
-        animationType="fade"
+        animationType="slide"
         onRequestClose={() => setOpen(false)}
       >
-        <Pressable style={styles.backdrop} onPress={() => setOpen(false)}>
+        <View style={[styles.backdrop, { backgroundColor: theme.scrim }]}>
           <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => setOpen(false)}
+          />
+          <View
             style={[
               styles.sheet,
               {
                 backgroundColor: theme.surfaceElevated,
-                borderColor: theme.border,
+                borderTopColor: theme.border,
+                paddingBottom: Math.max(insets.bottom, 16) + 8,
               },
             ]}
-            onPress={(e) => e.stopPropagation()}
           >
+            <View style={styles.handleWrap}>
+              <View
+                style={[styles.handle, { backgroundColor: theme.borderStrong }]}
+              />
+            </View>
+
             <View style={styles.sheetHeader}>
               <Text style={[styles.sheetTitle, { color: theme.text }]}>
                 Caption Translation
               </Text>
-              <Pressable onPress={() => setOpen(false)} hitSlop={10}>
-                <Ionicons name="close" size={22} color={theme.textMuted} />
-              </Pressable>
+              <Text style={[styles.sheetSub, { color: theme.textMuted }]}>
+                Applies across live recording and past meetings
+              </Text>
             </View>
-            <Text style={[styles.sheetSub, { color: theme.textMuted }]}>
-              Applies across live recording and past meetings
-            </Text>
 
             <View style={styles.optionsList}>
-              {CAPTION_TRANSLATION_OPTIONS.map((option) => {
+              {CAPTION_TRANSLATION_OPTIONS.map((option, idx) => {
                 const selected = option.value === mode;
+                const isLast = idx === CAPTION_TRANSLATION_OPTIONS.length - 1;
                 return (
                   <Pressable
                     key={option.value}
@@ -107,42 +123,22 @@ export function TranslationModeButton({ mode, onSelect, compact = false }: Props
                     }}
                     style={({ pressed }) => [
                       styles.optionRow,
-                      {
-                        backgroundColor: selected
-                          ? theme.primarySoft
-                          : pressed
-                            ? theme.surfaceMuted
-                            : "transparent",
-                        borderColor: selected ? theme.primary : theme.border,
+                      !isLast && {
+                        borderBottomWidth: StyleSheet.hairlineWidth,
+                        borderBottomColor: theme.border,
                       },
+                      pressed && { backgroundColor: theme.surfacePressed },
                     ]}
                   >
                     <View style={styles.optionTextWrap}>
-                      <View style={styles.optionTitleRow}>
-                        <Text
-                          style={[
-                            styles.optionTitle,
-                            { color: selected ? theme.primary : theme.text },
-                          ]}
-                        >
-                          {option.menuLabel}
-                        </Text>
-                        <View
-                          style={[
-                            styles.badge,
-                            { backgroundColor: theme.surfaceMuted },
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.badgeText,
-                              { color: theme.textSecondary },
-                            ]}
-                          >
-                            {option.buttonLabel}
-                          </Text>
-                        </View>
-                      </View>
+                      <Text
+                        style={[
+                          styles.optionTitle,
+                          { color: theme.text },
+                        ]}
+                      >
+                        {option.menuLabel}
+                      </Text>
                       <Text
                         style={[
                           styles.optionDesc,
@@ -152,25 +148,19 @@ export function TranslationModeButton({ mode, onSelect, compact = false }: Props
                         {option.description}
                       </Text>
                     </View>
-                    {selected ? (
+                    {selected && (
                       <Ionicons
-                        name="checkmark-circle"
-                        size={22}
-                        color={theme.primary}
-                      />
-                    ) : (
-                      <Ionicons
-                        name="ellipse-outline"
-                        size={22}
-                        color={theme.borderStrong}
+                        name="checkmark"
+                        size={20}
+                        color={theme.accent}
                       />
                     )}
                   </Pressable>
                 );
               })}
             </View>
-          </Pressable>
-        </Pressable>
+          </View>
+        </View>
       </Modal>
     </>
   );
@@ -178,85 +168,79 @@ export function TranslationModeButton({ mode, onSelect, compact = false }: Props
 
 const styles = StyleSheet.create({
   pill: {
+    height: 30,
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
-    paddingHorizontal: 11,
-    paddingVertical: 6,
+    paddingHorizontal: 10,
     borderRadius: 999,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   pillCompact: {
     paddingHorizontal: 9,
-    paddingVertical: 5,
   },
   pillText: {
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: "600",
+    letterSpacing: -0.1,
   },
   backdrop: {
     flex: 1,
-    backgroundColor: "rgba(0,0,0,0.45)",
     justifyContent: "flex-end",
-    padding: 16,
   },
   sheet: {
-    borderRadius: 20,
-    borderWidth: 1,
-    padding: 20,
-    maxWidth: 480,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    borderTopWidth: StyleSheet.hairlineWidth,
     width: "100%",
+    maxWidth: 520,
     alignSelf: "center",
   },
-  sheetHeader: {
-    flexDirection: "row",
+  handleWrap: {
     alignItems: "center",
-    justifyContent: "space-between",
+    paddingTop: 10,
+    paddingBottom: 6,
+  },
+  handle: {
+    width: 36,
+    height: 4,
+    borderRadius: 2,
+  },
+  sheetHeader: {
+    paddingHorizontal: 20,
+    paddingTop: 6,
+    paddingBottom: 12,
   },
   sheetTitle: {
-    fontSize: 18,
+    fontSize: 17,
     fontWeight: "700",
+    letterSpacing: -0.3,
   },
   sheetSub: {
     fontSize: 13,
-    marginTop: 4,
-    marginBottom: 14,
+    marginTop: 2,
   },
   optionsList: {
-    gap: 10,
+    paddingHorizontal: 20,
   },
   optionRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    padding: 14,
-    borderRadius: 14,
-    borderWidth: 1,
+    paddingVertical: 14,
     gap: 12,
   },
   optionTextWrap: {
     flex: 1,
   },
-  optionTitleRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
   optionTitle: {
     fontSize: 15,
     fontWeight: "600",
-  },
-  badge: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 6,
-  },
-  badgeText: {
-    fontSize: 11,
-    fontWeight: "600",
+    letterSpacing: -0.1,
   },
   optionDesc: {
     fontSize: 12.5,
-    marginTop: 3,
+    lineHeight: 17,
+    marginTop: 2,
   },
 });

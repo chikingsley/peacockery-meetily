@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import {
   buildRealtimeUrl,
+  CURATED_LIVE_MODELS,
   maskApiKey,
   redeemActivationCode,
   VoiceApiClient,
@@ -40,6 +41,26 @@ describe("voice-api", () => {
     });
     expect(cohereUrl).toBe(
       "wss://voice-lab.peacockery.studio/v1/realtime?model=cohere-transcribe&encoding=linear16&sample_rate=16000&language=en"
+    );
+
+    expect(CURATED_LIVE_MODELS[1]?.id).toBe("cohere-transcribe-nano");
+    expect(CURATED_LIVE_MODELS[1]?.shortLabel).toBe("Cohere Nano");
+    expect(CURATED_LIVE_MODELS[2]?.id).toBe("cohere-transcribe");
+    expect(CURATED_LIVE_MODELS[2]?.shortLabel).toBe("Cohere 2.0");
+
+    expect(() =>
+      buildRealtimeUrl("https://voice-lab.peacockery.studio", {
+        model: "cohere-transcribe-nano",
+        diarize: true,
+      })
+    ).toThrow(/does not support live speaker labels/i);
+
+    const nanoUrl = buildRealtimeUrl("https://voice-lab.peacockery.studio", {
+      model: "cohere-transcribe-nano",
+      diarize: false,
+    });
+    expect(nanoUrl).toBe(
+      "wss://voice-lab.peacockery.studio/v1/realtime?model=cohere-transcribe-nano&encoding=linear16&sample_rate=16000"
     );
   });
 

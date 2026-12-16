@@ -114,7 +114,7 @@ class PcmRecorderService : Service() {
       null
     }
 
-    val statusText = if (paused) "Recording paused — tap to return" else "Live transcription active"
+    val statusText = if (paused) "Recording paused. Tap to return." else "Live transcription active"
     val builder = NotificationCompat.Builder(this, CHANNEL_ID)
       .setContentTitle(title)
       .setContentText(statusText)

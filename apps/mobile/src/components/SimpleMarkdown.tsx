@@ -50,7 +50,9 @@ export function SimpleMarkdown({ markdown }: Props) {
         if (line.startsWith("- ") || line.startsWith("* ")) {
           return (
             <View key={idx} style={styles.bulletRow}>
-              <Text style={[styles.bulletDot, { color: theme.primary }]}>•</Text>
+              <Text style={[styles.bulletDot, { color: theme.textMuted }]}>
+                •
+              </Text>
               <Text style={[styles.body, { color: theme.textSecondary }]}>
                 {renderInlineBold(line.slice(2), theme.text)}
               </Text>
@@ -69,39 +71,41 @@ export function SimpleMarkdown({ markdown }: Props) {
 
 const styles = StyleSheet.create({
   container: {
-    gap: 6,
+    gap: 7,
   },
   spacer: {
     height: 6,
   },
   h2: {
-    fontSize: 17,
+    fontSize: 17.5,
     fontWeight: "700",
-    marginTop: 8,
+    letterSpacing: -0.3,
+    marginTop: 10,
     marginBottom: 2,
   },
   h3: {
     fontSize: 15,
-    fontWeight: "700",
+    fontWeight: "600",
+    letterSpacing: -0.1,
     marginTop: 6,
   },
   bulletRow: {
     flexDirection: "row",
     alignItems: "flex-start",
     gap: 8,
-    paddingLeft: 4,
+    paddingLeft: 2,
   },
   bulletDot: {
-    fontSize: 16,
-    lineHeight: 22,
+    fontSize: 15,
+    lineHeight: 23,
     fontWeight: "700",
   },
   body: {
     flex: 1,
-    fontSize: 14.5,
-    lineHeight: 22,
+    fontSize: 15.5,
+    lineHeight: 23.5,
   },
   bold: {
-    fontWeight: "700",
+    fontWeight: "600",
   },
 });

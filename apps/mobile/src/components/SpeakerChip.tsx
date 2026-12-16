@@ -8,6 +8,7 @@ interface Props {
   meLabel?: string;
   onPress?: () => void;
   compact?: boolean;
+  variant?: "inline" | "pill";
 }
 
 export function SpeakerChip({
@@ -15,31 +16,52 @@ export function SpeakerChip({
   meLabel = "Me",
   onPress,
   compact = false,
+  variant = "inline",
 }: Props) {
   const theme = useTheme();
   const colors = getSpeakerChipColors(speaker, theme.isDark, meLabel);
 
-  const inner = (
-    <View
-      style={[
-        styles.chip,
-        compact && styles.chipCompact,
-        { backgroundColor: colors.bg },
-      ]}
-    >
-      <View style={[styles.dot, { backgroundColor: colors.dot }]} />
-      <Text
+  const inner =
+    variant === "pill" ? (
+      <View
         style={[
-          styles.label,
-          compact && styles.labelCompact,
-          { color: colors.text },
+          styles.pill,
+          compact && styles.pillCompact,
+          { backgroundColor: colors.bg },
         ]}
-        numberOfLines={1}
       >
-        {speaker}
-      </Text>
-    </View>
-  );
+        <View style={[styles.dotSmall, { backgroundColor: colors.dot }]} />
+        <Text
+          style={[
+            styles.label,
+            compact && styles.labelCompact,
+            { color: colors.text },
+          ]}
+          numberOfLines={1}
+        >
+          {speaker}
+        </Text>
+      </View>
+    ) : (
+      <View style={styles.inline}>
+        <View
+          style={[
+            compact ? styles.dotSmall : styles.dot,
+            { backgroundColor: colors.dot },
+          ]}
+        />
+        <Text
+          style={[
+            styles.inlineLabel,
+            compact && styles.inlineLabelCompact,
+            { color: colors.text },
+          ]}
+          numberOfLines={1}
+        >
+          {speaker}
+        </Text>
+      </View>
+    );
 
   if (!onPress) {
     return inner;
@@ -48,8 +70,8 @@ export function SpeakerChip({
   return (
     <Pressable
       onPress={onPress}
-      hitSlop={6}
-      style={({ pressed }) => ({ opacity: pressed ? 0.72 : 1 })}
+      hitSlop={8}
+      style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
       accessibilityRole="button"
       accessibilityLabel={`Rename speaker ${speaker}`}
     >
@@ -59,7 +81,33 @@ export function SpeakerChip({
 }
 
 const styles = StyleSheet.create({
-  chip: {
+  inline: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    alignSelf: "flex-start",
+    maxWidth: 220,
+  },
+  dot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+  },
+  dotSmall: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  inlineLabel: {
+    fontSize: 13,
+    fontWeight: "600",
+    letterSpacing: -0.1,
+  },
+  inlineLabelCompact: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  pill: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
@@ -69,14 +117,9 @@ const styles = StyleSheet.create({
     alignSelf: "flex-start",
     maxWidth: 220,
   },
-  chipCompact: {
+  pillCompact: {
     paddingHorizontal: 8,
     paddingVertical: 2.5,
-  },
-  dot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
   },
   label: {
     fontSize: 12.5,

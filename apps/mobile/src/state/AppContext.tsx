@@ -37,8 +37,10 @@ import {
   type LivePreviewState,
   type LiveSessionStatus,
 } from "../services/live-recorder";
+import { remapPreviewSpeaker } from "../services/speaker-aliases";
 import {
   LiveInterimTranslator,
+  rememberTranslatedCaption,
   type InterimTranslationItem,
 } from "../services/translations";
 import {
@@ -64,7 +66,6 @@ export interface LiveRecordingState {
   meetingTitle: string;
   audioPath: string | null;
   recordingSeconds: number;
-  audioLevel: number;
   sessionStatus: LiveSessionStatus;
   activeModel: string;
   statusMessage: string | null;
@@ -75,6 +76,8 @@ export interface LiveRecordingState {
   lastAutoNamedBanner: string | null;
 }
 
+export type AudioLevelListener = (rms: number) => void;
+
 interface AppContextValue {
   ready: boolean;
   settings: MobileSettings;
@@ -83,6 +86,7 @@ interface AppContextValue {
   voiceprints: VoiceprintLibraryStats;
   meetings: MeetingListSummary[];
   recording: LiveRecordingState;
+  subscribeAudioLevel: (listener: AudioLevelListener) => () => void;
   updateSettings: (patch: Partial<MobileSettings>) => Promise<void>;
   setTranslationMode: (mode: CaptionTranslationMode) => Promise<void>;
   refreshCredentials: () => Promise<void>;
@@ -144,10 +148,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     isPaused: false,
     isStopping: false,
     meetingId: null,
-    meetingTitle: defaultMeetingTitle(),
+    meetingTitle: "",
     audioPath: null,
     recordingSeconds: 0,
-    audioLevel: 0,
     sessionStatus: "idle",
     activeModel: DEFAULT_MOBILE_SETTINGS.liveModel,
     statusMessage: null,
@@ -163,11 +166,33 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const voiceClientRef = useRef(voiceClient);
   voiceClientRef.current = voiceClient;
 
+  // High-frequency 10 Hz audio level bus isolated from React state.
+  const audioLevelListenersRef = useRef<Set<AudioLevelListener>>(new Set());
+  const lastWholeSecondRef = useRef<number>(-1);
+
+  const emitAudioLevel = useCallback((rms: number) => {
+    for (const listener of audioLevelListenersRef.current) {
+      listener(rms);
+    }
+  }, []);
+
+  const subscribeAudioLevel = useCallback((listener: AudioLevelListener) => {
+    audioLevelListenersRef.current.add(listener);
+    return () => {
+      audioLevelListenersRef.current.delete(listener);
+    };
+  }, []);
+
   const interimTranslatorRef = useRef<LiveInterimTranslator | null>(null);
   if (!interimTranslatorRef.current) {
-    interimTranslatorRef.current = new LiveInterimTranslator((items) => {
-      setRecording((prev) => ({ ...prev, interimTranslations: items }));
-    });
+    interimTranslatorRef.current = new LiveInterimTranslator(
+      (items) => {
+        setRecording((prev) => ({ ...prev, interimTranslations: items }));
+      },
+      (req, translated) => {
+        rememberTranslatedCaption(req, translated);
+      }
+    );
   }
 
   const controllerRef = useRef<LiveRecordingController | null>(null);
@@ -182,11 +207,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }));
       },
       onAudioLevel: (rms, secs) => {
-        setRecording((prev) => ({
-          ...prev,
-          audioLevel: rms,
-          recordingSeconds: secs,
-        }));
+        for (const listener of audioLevelListenersRef.current) {
+          listener(rms);
+        }
+        const whole = Math.floor(secs);
+        if (whole !== lastWholeSecondRef.current) {
+          lastWholeSecondRef.current = whole;
+          setRecording((prev) =>
+            prev.recordingSeconds === whole
+              ? prev
+              : { ...prev, recordingSeconds: whole }
+          );
+        }
       },
       onPreview: (preview) => {
         setRecording((prev) => ({ ...prev, preview }));
@@ -216,8 +248,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           autoNamed.map((a) => [a.speaker, a.matchedName])
         );
         const bannerText = autoNamed
-          .map((a) => `${a.speaker} → ${a.matchedName} (${Math.round(a.score * 100)}%)`)
-          .join(" • ");
+          .map(
+            (a) =>
+              `${a.speaker} → ${a.matchedName} (${Math.round(a.score * 100)}%)`
+          )
+          .join(" · ");
         setRecording((prev) => ({
           ...prev,
           lines: prev.lines.map((line) =>
@@ -225,6 +260,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               ? { ...line, speaker: renamedMap.get(line.speaker)! }
               : line
           ),
+          preview: remapPreviewSpeaker(prev.preview, renamedMap),
           suggestions: prev.suggestions.filter(
             (s) => !renamedMap.has(s.speaker)
           ),
@@ -343,13 +379,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const startRecording = useCallback(
     async (titleArg?: string) => {
       await requestMobileRecordingPermissions();
-      const title =
-        (titleArg ?? recording.meetingTitle).trim() || defaultMeetingTitle();
+      const rawTitle = (titleArg ?? recording.meetingTitle).trim();
+      const title = rawTitle || defaultMeetingTitle();
 
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(
         () => {}
       );
       await activateKeepAwakeAsync("meetily-live-recording").catch(() => {});
+      lastWholeSecondRef.current = 0;
+      emitAudioLevel(0);
 
       const started = await controllerRef.current!.start({
         title,
@@ -361,7 +399,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         translationMode: settingsRef.current.captionTranslationMode,
       });
 
-      setRecording({
+      setRecording((prev) => ({
         isRecording: true,
         isPaused: false,
         isStopping: false,
@@ -369,27 +407,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         meetingTitle: title,
         audioPath: started.audioPath,
         recordingSeconds: 0,
-        audioLevel: 0,
-        sessionStatus: voiceClientRef.current ? "connecting" : "offline",
+        sessionStatus:
+          prev.sessionStatus === "live" || prev.sessionStatus === "fallback"
+            ? prev.sessionStatus
+            : voiceClientRef.current
+              ? "connecting"
+              : "offline",
         activeModel: settingsRef.current.liveModel,
-        statusMessage: voiceClientRef.current
-          ? "Connecting live speech…"
-          : "Offline local recording",
+        statusMessage:
+          prev.sessionStatus === "live" || prev.sessionStatus === "fallback"
+            ? prev.statusMessage
+            : voiceClientRef.current
+              ? "Connecting live speech…"
+              : "Offline local recording",
         lines: [],
         preview: null,
         interimTranslations: [],
         suggestions: [],
         lastAutoNamedBanner: null,
-      });
+      }));
     },
-    [recording.meetingTitle]
+    [recording.meetingTitle, emitAudioLevel]
   );
 
   const pauseRecording = useCallback(async () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     await controllerRef.current!.pause();
-    setRecording((prev) => ({ ...prev, isPaused: true, audioLevel: 0 }));
-  }, []);
+    emitAudioLevel(0);
+    setRecording((prev) => ({ ...prev, isPaused: true }));
+  }, [emitAudioLevel]);
 
   const resumeRecording = useCallback(async () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -409,16 +455,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       );
       await deactivateKeepAwake("meetily-live-recording").catch(() => {});
       interimTranslatorRef.current?.reset();
+      lastWholeSecondRef.current = -1;
+      emitAudioLevel(0);
       await refreshMeetings();
       setRecording({
         isRecording: false,
         isPaused: false,
         isStopping: false,
         meetingId: null,
-        meetingTitle: defaultMeetingTitle(),
+        meetingTitle: "",
         audioPath: null,
         recordingSeconds: 0,
-        audioLevel: 0,
         sessionStatus: "idle",
         activeModel: settingsRef.current.liveModel,
         statusMessage: null,
@@ -433,7 +480,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setRecording((prev) => ({ ...prev, isStopping: false }));
       throw error;
     }
-  }, [recording.isRecording, recording.meetingTitle, refreshMeetings]);
+  }, [
+    recording.isRecording,
+    recording.meetingTitle,
+    refreshMeetings,
+    emitAudioLevel,
+  ]);
 
   const discardRecording = useCallback(async () => {
     if (!recording.isRecording) return;
@@ -443,16 +495,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await controllerRef.current!.discard();
     await deactivateKeepAwake("meetily-live-recording").catch(() => {});
     interimTranslatorRef.current?.reset();
+    lastWholeSecondRef.current = -1;
+    emitAudioLevel(0);
     await refreshMeetings();
     setRecording({
       isRecording: false,
       isPaused: false,
       isStopping: false,
       meetingId: null,
-      meetingTitle: defaultMeetingTitle(),
+      meetingTitle: "",
       audioPath: null,
       recordingSeconds: 0,
-      audioLevel: 0,
       sessionStatus: "idle",
       activeModel: settingsRef.current.liveModel,
       statusMessage: null,
@@ -462,7 +515,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       suggestions: [],
       lastAutoNamedBanner: null,
     });
-  }, [recording.isRecording, refreshMeetings]);
+  }, [recording.isRecording, refreshMeetings, emitAudioLevel]);
 
   const renameLiveSpeaker = useCallback(
     async (fromSpeaker: string, toSpeaker: string) => {
@@ -474,15 +527,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       await renameSpeakerInMeeting(meetingId, fromSpeaker, nextName);
       controllerRef.current?.updateSpeakerLocally(fromSpeaker, nextName);
 
+      const renamedMap = new Map([[fromSpeaker, nextName]]);
       setRecording((prev) => ({
         ...prev,
         lines: prev.lines.map((line) =>
           line.speaker === fromSpeaker ? { ...line, speaker: nextName } : line
         ),
+        preview: remapPreviewSpeaker(prev.preview, renamedMap),
         suggestions: prev.suggestions.filter((s) => s.speaker !== fromSpeaker),
       }));
 
-      // Passively enroll the speaker's voiceprint in the background!
+      // Passively enroll the speaker's voiceprint in the background.
       const client = voiceClientRef.current;
       if (client && audioPath) {
         const rows = controllerRef.current?.getCommittedRows() ?? [];
@@ -521,6 +576,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       voiceprints,
       meetings,
       recording,
+      subscribeAudioLevel,
       updateSettings,
       setTranslationMode,
       refreshCredentials,
@@ -543,6 +599,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       voiceprints,
       meetings,
       recording,
+      subscribeAudioLevel,
       updateSettings,
       setTranslationMode,
       refreshCredentials,
