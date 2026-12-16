@@ -121,6 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         RealtimeTerminal::Failed {
             session_id, error, ..
         } => println!("failed {session_id}: {} {}", error.code, error.message),
+        RealtimeTerminal::Discarded { session_id } => println!("discarded {session_id}"),
     }
     Ok(())
 }

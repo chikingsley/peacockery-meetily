@@ -19,6 +19,7 @@ interface Props {
   mode: CaptionTranslationMode;
   client: VoiceApiClient | null;
   live?: boolean;
+  meetingId?: string;
 }
 
 export const TranslatedCaptionLine = React.memo(function TranslatedCaptionLine({
@@ -26,6 +27,7 @@ export const TranslatedCaptionLine = React.memo(function TranslatedCaptionLine({
   mode,
   client,
   live = false,
+  meetingId,
 }: Props) {
   const theme = useTheme();
   const plans = useMemo(
@@ -49,7 +51,7 @@ export const TranslatedCaptionLine = React.memo(function TranslatedCaptionLine({
         continue;
       }
 
-      void translateCommittedCaption(client, plan, live)
+      void translateCommittedCaption(client, plan, live, meetingId)
         .then((translated) => {
           if (!mounted) return;
           setResolved((prev) =>
@@ -64,7 +66,7 @@ export const TranslatedCaptionLine = React.memo(function TranslatedCaptionLine({
     return () => {
       mounted = false;
     };
-  }, [client, plans, live]);
+  }, [client, plans, live, meetingId]);
 
   if (plans.length === 0) {
     return null;

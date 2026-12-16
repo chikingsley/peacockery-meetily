@@ -51,8 +51,46 @@ export function lineStyleForModel(modelId: string): LineStyle {
     : "interim";
 }
 
-export function modelSupportsLiveDiarization(modelId: string): boolean {
-  return modelFamilyOf(modelId) !== "cohere";
+const LIVE_DIARIZATION_MODELS = new Set([
+  "elevenlabs-scribe_v3",
+  "deepgram-nova-3",
+  "cohere-transcribe",
+  "cohere-transcribe-nano",
+  "mistral-voxtral-mini-transcribe-realtime-3",
+]);
+
+export interface LiveDiarizationCatalogEntry {
+  id: string;
+  supportsDiarization?: boolean;
+  routes?: {
+    realtime?: { supports_diarization?: boolean } | null;
+  };
+}
+
+export function modelSupportsLiveDiarization(
+  modelId: string,
+  catalog?: readonly LiveDiarizationCatalogEntry[]
+): boolean {
+  const trimmed = modelId.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (catalog) {
+    const match = catalog.find((entry) => entry.id === trimmed);
+    if (match) {
+      if (typeof match.supportsDiarization === "boolean") {
+        return match.supportsDiarization;
+      }
+      if (typeof match.routes?.realtime?.supports_diarization === "boolean") {
+        return match.routes.realtime.supports_diarization;
+      }
+    }
+  }
+  if (LIVE_DIARIZATION_MODELS.has(trimmed)) {
+    return true;
+  }
+  const family = modelFamilyOf(trimmed);
+  return family === "voxtral_realtime_3" || family === "cohere";
 }
 
 export type SpeakerLabels =
@@ -161,6 +199,10 @@ export type RealtimeEvent =
       sessionId: string;
       error: SessionError;
       result: TranscriptArtifact | null;
+    }
+  | {
+      type: "session.discarded";
+      sessionId: string;
     }
   | { type: "pong" }
   | { type: "other"; kind: string; raw: Record<string, unknown> };
@@ -441,6 +483,11 @@ export function parseRealtimeEvent(
             : null,
       };
     }
+    case "session.discarded":
+      return {
+        type: "session.discarded",
+        sessionId: asString(raw.session_id ?? raw.sessionId),
+      };
     case "pong":
       return { type: "pong" };
     default:
@@ -580,6 +627,15 @@ export class LineBuilder {
   onEvent(event: RealtimeEvent, sent: number): LineUpdate[] {
     const out: LineUpdate[] = [];
     if (this.finished) {
+      return out;
+    }
+
+    if (event.type === "session.discarded") {
+      this.open = null;
+      this.interimText = "";
+      this.interimStart = null;
+      this.finished = true;
+      this.setPreview(null, "", out);
       return out;
     }
 

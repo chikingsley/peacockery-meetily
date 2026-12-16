@@ -140,6 +140,15 @@ export function isGenericSpeakerLabel(label: string): boolean {
   });
 }
 
+const CHI_ALIASES = new Set([
+  "chi",
+  "chi ejimofor",
+  "chibuzor",
+  "chibuzor ejimofor",
+  "simon",
+  "simon peacocks",
+]);
+
 export function canonicalPersonName(
   raw: string,
   selfCanonical?: string | null
@@ -157,21 +166,30 @@ export function canonicalPersonName(
   ) {
     return null;
   }
+
+  if (CHI_ALIASES.has(lowered)) {
+    return "Chi Ejimofor";
+  }
+
   if (selfCanonical && selfCanonical.trim()) {
-    const selfName = selfCanonical.trim();
+    const selfName = selfCanonical.trim().replace(COMPANY_SUFFIX_RE, "").trim();
     const selfLow = selfName.toLowerCase();
-    const selfFirst = selfLow.split(/\s+/u)[0] ?? "";
-    if (
-      lowered === selfLow ||
-      (selfFirst.length > 0 && lowered === selfFirst) ||
-      ((lowered === "chi" ||
-        lowered === "chi ejimofor" ||
-        lowered === "chibuzor ejimofor") &&
-        (selfLow.includes("chi") || selfLow.includes("ejimofor")))
-    ) {
-      return selfName;
+    if (selfName && !isGenericSpeakerLabel(selfName)) {
+      const resolvedSelf = CHI_ALIASES.has(selfLow)
+        ? "Chi Ejimofor"
+        : selfName;
+      const resolvedSelfLow = resolvedSelf.toLowerCase();
+      const selfFirst = resolvedSelfLow.split(/\s+/u)[0] ?? "";
+      if (
+        lowered === selfLow ||
+        lowered === resolvedSelfLow ||
+        (selfFirst.length > 0 && lowered === selfFirst)
+      ) {
+        return resolvedSelf;
+      }
     }
   }
+
   return stripped;
 }
 

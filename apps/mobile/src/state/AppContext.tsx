@@ -39,6 +39,8 @@ import {
 } from "../services/live-recorder";
 import { remapPreviewSpeaker } from "../services/speaker-aliases";
 import {
+  clearLiveTranslationsForMeeting,
+  isMeetingDiscarded,
   LiveInterimTranslator,
   rememberTranslatedCaption,
   type InterimTranslationItem,
@@ -100,6 +102,7 @@ interface AppContextValue {
   discardRecording: () => Promise<void>;
   renameLiveSpeaker: (fromSpeaker: string, toSpeaker: string) => Promise<void>;
   dismissSuggestion: (speaker: string) => void;
+  dismissStatusMessage: () => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -165,6 +168,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   settingsRef.current = settings;
   const voiceClientRef = useRef(voiceClient);
   voiceClientRef.current = voiceClient;
+  const recordingRef = useRef(recording);
+  recordingRef.current = recording;
+  const uiSessionGenRef = useRef(0);
+  const discardedMeetingIdsRef = useRef<Set<string>>(new Set());
+  const pendingOpErrorRef = useRef<string | null>(null);
 
   // High-frequency 10 Hz audio level bus isolated from React state.
   const audioLevelListenersRef = useRef<Set<AudioLevelListener>>(new Set());
@@ -189,8 +197,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       (items) => {
         setRecording((prev) => ({ ...prev, interimTranslations: items }));
       },
-      (req, translated) => {
-        rememberTranslatedCaption(req, translated);
+      (req, translated, meetingId) => {
+        const trimmedId = meetingId?.trim();
+        if (
+          !trimmedId ||
+          trimmedId !== controllerRef.current?.getMeetingId() ||
+          discardedMeetingIdsRef.current.has(trimmedId) ||
+          isMeetingDiscarded(trimmedId)
+        ) {
+          return;
+        }
+        rememberTranslatedCaption(req, translated, trimmedId);
       }
     );
   }
@@ -203,7 +220,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ...prev,
           sessionStatus: status,
           activeModel,
-          statusMessage: message ?? null,
+          statusMessage:
+            status === "idle"
+              ? (message ?? pendingOpErrorRef.current ?? null)
+              : (message ?? null),
         }));
       },
       onAudioLevel: (rms, secs) => {
@@ -229,7 +249,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             voiceClientRef.current,
             preview.text,
             settingsRef.current.captionTranslationMode,
-            settingsRef.current.translateLiveInterim
+            settingsRef.current.translateLiveInterim,
+            controllerRef.current?.getMeetingId() ?? null
           );
         }
       },
@@ -277,6 +298,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
       },
       onError: (message) => {
+        pendingOpErrorRef.current = message;
         setRecording((prev) => ({ ...prev, statusMessage: message }));
       },
     });
@@ -379,8 +401,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const startRecording = useCallback(
     async (titleArg?: string) => {
       await requestMobileRecordingPermissions();
-      const rawTitle = (titleArg ?? recording.meetingTitle).trim();
+      const rawTitle = (titleArg ?? recordingRef.current.meetingTitle).trim();
       const title = rawTitle || defaultMeetingTitle();
+      const uiGen = ++uiSessionGenRef.current;
+      pendingOpErrorRef.current = null;
+      setRecording((prev) =>
+        prev.statusMessage === null ? prev : { ...prev, statusMessage: null }
+      );
 
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(
         () => {}
@@ -389,15 +416,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       lastWholeSecondRef.current = 0;
       emitAudioLevel(0);
 
-      const started = await controllerRef.current!.start({
-        title,
-        client: voiceClientRef.current,
-        liveModel: settingsRef.current.liveModel,
-        novaFallback: settingsRef.current.novaFallback,
-        language: settingsRef.current.language,
-        meLabel: settingsRef.current.meLabel,
-        translationMode: settingsRef.current.captionTranslationMode,
-      });
+      let started: { meetingId: string; audioPath: string };
+      try {
+        started = await controllerRef.current!.start({
+          title,
+          client: voiceClientRef.current,
+          liveModel: settingsRef.current.liveModel,
+          novaFallback: settingsRef.current.novaFallback,
+          language: settingsRef.current.language,
+          meLabel: settingsRef.current.meLabel,
+          translationMode: settingsRef.current.captionTranslationMode,
+        });
+      } catch (error) {
+        await deactivateKeepAwake("meetily-live-recording").catch(() => {});
+        throw error;
+      }
+
+      if (uiGen !== uiSessionGenRef.current) {
+        return;
+      }
 
       setRecording((prev) => ({
         isRecording: true,
@@ -408,18 +445,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         audioPath: started.audioPath,
         recordingSeconds: 0,
         sessionStatus:
-          prev.sessionStatus === "live" || prev.sessionStatus === "fallback"
+          prev.sessionStatus === "live" ||
+          prev.sessionStatus === "fallback" ||
+          prev.sessionStatus === "reconnecting"
             ? prev.sessionStatus
             : voiceClientRef.current
               ? "connecting"
               : "offline",
         activeModel: settingsRef.current.liveModel,
         statusMessage:
-          prev.sessionStatus === "live" || prev.sessionStatus === "fallback"
+          pendingOpErrorRef.current ??
+          (prev.sessionStatus === "live" ||
+          prev.sessionStatus === "fallback" ||
+          prev.sessionStatus === "reconnecting"
             ? prev.statusMessage
             : voiceClientRef.current
-              ? "Connecting live speech…"
-              : "Offline local recording",
+              ? "Connecting live speech..."
+              : "Offline local recording"),
         lines: [],
         preview: null,
         interimTranslations: [],
@@ -427,7 +469,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         lastAutoNamedBanner: null,
       }));
     },
-    [recording.meetingTitle, emitAudioLevel]
+    [emitAudioLevel]
   );
 
   const pauseRecording = useCallback(async () => {
@@ -444,21 +486,124 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const stopRecording = useCallback(async (): Promise<string | null> => {
-    if (!recording.isRecording) return null;
+    if (!recordingRef.current.isRecording || recordingRef.current.isStopping) {
+      return null;
+    }
+    const uiGen = ++uiSessionGenRef.current;
+    pendingOpErrorRef.current = null;
     void Haptics.notificationAsync(
       Haptics.NotificationFeedbackType.Success
     ).catch(() => {});
     setRecording((prev) => ({ ...prev, isStopping: true }));
     try {
       const result = await controllerRef.current!.stop(
-        recording.meetingTitle.trim() || defaultMeetingTitle()
+        recordingRef.current.meetingTitle.trim() || defaultMeetingTitle()
       );
       await deactivateKeepAwake("meetily-live-recording").catch(() => {});
       interimTranslatorRef.current?.reset();
       lastWholeSecondRef.current = -1;
       emitAudioLevel(0);
       await refreshMeetings();
-      setRecording({
+      if (uiGen === uiSessionGenRef.current) {
+        const partialWarning =
+          result.failedTranscriptCount > 0
+            ? `Recording saved with ${result.failedTranscriptCount} unsaved transcript line(s).`
+            : null;
+        const opError = pendingOpErrorRef.current;
+        pendingOpErrorRef.current = null;
+        setRecording((prev) => ({
+          isRecording: false,
+          isPaused: false,
+          isStopping: false,
+          meetingId: null,
+          meetingTitle: "",
+          audioPath: null,
+          recordingSeconds: 0,
+          sessionStatus: "idle",
+          activeModel: settingsRef.current.liveModel,
+          statusMessage:
+            partialWarning ??
+            opError ??
+            (prev.sessionStatus === "idle" ? prev.statusMessage : null),
+          lines: [],
+          preview: null,
+          interimTranslations: [],
+          suggestions: [],
+          lastAutoNamedBanner: null,
+        }));
+      }
+      return result.meetingId;
+    } catch (error) {
+      const stillActive = controllerRef.current?.isActive() ?? false;
+      if (!stillActive) {
+        await deactivateKeepAwake("meetily-live-recording").catch(() => {});
+        interimTranslatorRef.current?.reset();
+        lastWholeSecondRef.current = -1;
+        emitAudioLevel(0);
+      }
+      if (uiGen === uiSessionGenRef.current) {
+        const detail = error instanceof Error ? error.message : String(error);
+        const opError = pendingOpErrorRef.current;
+        pendingOpErrorRef.current = null;
+        setRecording((prev) => ({
+          ...prev,
+          isRecording: stillActive,
+          isStopping: false,
+          ...(stillActive
+            ? {}
+            : {
+                isPaused: false,
+                meetingId: null,
+                meetingTitle: "",
+                audioPath: null,
+                recordingSeconds: 0,
+                sessionStatus: "idle" as const,
+                lines: [],
+                preview: null,
+                interimTranslations: [],
+                suggestions: [],
+                lastAutoNamedBanner: null,
+              }),
+          statusMessage: prev.statusMessage ?? opError ?? detail,
+        }));
+      }
+      throw error;
+    }
+  }, [refreshMeetings, emitAudioLevel]);
+
+  const discardRecording = useCallback(async () => {
+    if (!recordingRef.current.isRecording) return;
+    const uiGen = ++uiSessionGenRef.current;
+    pendingOpErrorRef.current = null;
+    const discardedId =
+      controllerRef.current?.getMeetingId() ?? recordingRef.current.meetingId;
+    const discardedTexts = recordingRef.current.lines.map(
+      (line) => line.transcript
+    );
+    if (discardedId) {
+      discardedMeetingIdsRef.current.add(discardedId);
+      clearLiveTranslationsForMeeting(discardedId, discardedTexts);
+    }
+    interimTranslatorRef.current?.reset();
+    void Haptics.notificationAsync(
+      Haptics.NotificationFeedbackType.Warning
+    ).catch(() => {});
+    setRecording((prev) => ({ ...prev, isStopping: true }));
+    const discardResult = await controllerRef.current!.discard();
+    await deactivateKeepAwake("meetily-live-recording").catch(() => {});
+    interimTranslatorRef.current?.reset();
+    lastWholeSecondRef.current = -1;
+    emitAudioLevel(0);
+    await Promise.all([refreshMeetings(), refreshVoiceprints()]);
+    if (uiGen === uiSessionGenRef.current) {
+      const fallbackDiscardWarning = !discardResult.remoteConfirmed
+        ? discardResult.pendingSessionIds.length > 0
+          ? `Remote session cleanup unconfirmed for: ${discardResult.pendingSessionIds.join(", ")}`
+          : "Remote session discard was not confirmed by server."
+        : null;
+      const opError = pendingOpErrorRef.current;
+      pendingOpErrorRef.current = null;
+      setRecording((prev) => ({
         isRecording: false,
         isPaused: false,
         isStopping: false,
@@ -468,79 +613,68 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         recordingSeconds: 0,
         sessionStatus: "idle",
         activeModel: settingsRef.current.liveModel,
-        statusMessage: null,
+        statusMessage:
+          (prev.sessionStatus === "idle" ? prev.statusMessage : null) ??
+          opError ??
+          fallbackDiscardWarning,
         lines: [],
         preview: null,
         interimTranslations: [],
         suggestions: [],
         lastAutoNamedBanner: null,
-      });
-      return result.meetingId;
-    } catch (error) {
-      setRecording((prev) => ({ ...prev, isStopping: false }));
-      throw error;
+      }));
     }
-  }, [
-    recording.isRecording,
-    recording.meetingTitle,
-    refreshMeetings,
-    emitAudioLevel,
-  ]);
-
-  const discardRecording = useCallback(async () => {
-    if (!recording.isRecording) return;
-    void Haptics.notificationAsync(
-      Haptics.NotificationFeedbackType.Warning
-    ).catch(() => {});
-    await controllerRef.current!.discard();
-    await deactivateKeepAwake("meetily-live-recording").catch(() => {});
-    interimTranslatorRef.current?.reset();
-    lastWholeSecondRef.current = -1;
-    emitAudioLevel(0);
-    await refreshMeetings();
-    setRecording({
-      isRecording: false,
-      isPaused: false,
-      isStopping: false,
-      meetingId: null,
-      meetingTitle: "",
-      audioPath: null,
-      recordingSeconds: 0,
-      sessionStatus: "idle",
-      activeModel: settingsRef.current.liveModel,
-      statusMessage: null,
-      lines: [],
-      preview: null,
-      interimTranslations: [],
-      suggestions: [],
-      lastAutoNamedBanner: null,
-    });
-  }, [recording.isRecording, refreshMeetings, emitAudioLevel]);
+  }, [refreshMeetings, refreshVoiceprints, emitAudioLevel]);
 
   const renameLiveSpeaker = useCallback(
     async (fromSpeaker: string, toSpeaker: string) => {
       const nextName = toSpeaker.trim();
-      const meetingId = controllerRef.current?.getMeetingId();
-      const audioPath = controllerRef.current?.getAudioPath();
-      if (!meetingId || !nextName) return;
+      const controller = controllerRef.current;
+      const meetingId = controller?.getMeetingId();
+      const audioPath = controller?.getAudioPath();
+      const sessionGen = controller?.getSessionGeneration();
+      if (!controller || !meetingId || !nextName || sessionGen === undefined) {
+        return;
+      }
+      if (discardedMeetingIdsRef.current.has(meetingId)) {
+        return;
+      }
 
       await renameSpeakerInMeeting(meetingId, fromSpeaker, nextName);
-      controllerRef.current?.updateSpeakerLocally(fromSpeaker, nextName);
+
+      // Re-verify session identity after async DB write so a discarded or
+      // superseded recording is never mutated by a late rename.
+      if (
+        discardedMeetingIdsRef.current.has(meetingId) ||
+        controller.getMeetingId() !== meetingId ||
+        controller.getSessionGeneration() !== sessionGen
+      ) {
+        return;
+      }
+
+      controller.updateSpeakerLocally(fromSpeaker, nextName);
 
       const renamedMap = new Map([[fromSpeaker, nextName]]);
-      setRecording((prev) => ({
-        ...prev,
-        lines: prev.lines.map((line) =>
-          line.speaker === fromSpeaker ? { ...line, speaker: nextName } : line
-        ),
-        preview: remapPreviewSpeaker(prev.preview, renamedMap),
-        suggestions: prev.suggestions.filter((s) => s.speaker !== fromSpeaker),
-      }));
+      setRecording((prev) =>
+        prev.meetingId !== meetingId
+          ? prev
+          : {
+              ...prev,
+              lines: prev.lines.map((line) =>
+                line.speaker === fromSpeaker ? { ...line, speaker: nextName } : line
+              ),
+              preview: remapPreviewSpeaker(prev.preview, renamedMap),
+              suggestions: prev.suggestions.filter(
+                (s) => s.speaker !== fromSpeaker
+              ),
+            }
+      );
 
-      // Passively enroll the speaker's voiceprint in the background.
+      // Passively enroll the speaker's voiceprint in the background, guarded
+      // against persisting if this meeting is discarded while enrollment is in flight.
       const client = voiceClientRef.current;
       if (client && audioPath) {
-        const rows = controllerRef.current?.getCommittedRows() ?? [];
+        const rows = controller.getCommittedRows();
         void passivelyEnrollSpeaker({
           client,
           meetingId,
@@ -548,9 +682,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           speakerName: nextName,
           rows,
           selfCanonical: settingsRef.current.meLabel,
+          shouldPersist: () => !discardedMeetingIdsRef.current.has(meetingId),
         })
           .then((res) => {
-            if (res.enrolled) {
+            if (res.enrolled && !discardedMeetingIdsRef.current.has(meetingId)) {
               void refreshVoiceprints();
             }
           })
@@ -565,6 +700,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ...prev,
       suggestions: prev.suggestions.filter((s) => s.speaker !== speaker),
     }));
+  }, []);
+
+  const dismissStatusMessage = useCallback(() => {
+    pendingOpErrorRef.current = null;
+    setRecording((prev) =>
+      prev.statusMessage === null ? prev : { ...prev, statusMessage: null }
+    );
   }, []);
 
   const value = useMemo<AppContextValue>(
@@ -590,6 +732,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       discardRecording,
       renameLiveSpeaker,
       dismissSuggestion,
+      dismissStatusMessage,
     }),
     [
       ready,
@@ -613,6 +756,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       discardRecording,
       renameLiveSpeaker,
       dismissSuggestion,
+      dismissStatusMessage,
     ]
   );
 

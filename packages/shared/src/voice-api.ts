@@ -45,16 +45,16 @@ export const CURATED_LIVE_MODELS: readonly CuratedModelOption[] = [
     id: "cohere-transcribe-nano",
     label: "Cohere Nano (Fastest Free)",
     shortLabel: "Cohere Nano",
-    note: "450M self-hosted on GMK; fastest free live captions, no speaker labels",
-    supportsDiarization: false,
+    note: "450M on GMK; fastest free live captions with live speaker labels",
+    supportsDiarization: true,
     recommended: false,
   },
   {
     id: "cohere-transcribe",
     label: "Cohere 2.0 (GMK Free)",
     shortLabel: "Cohere 2.0",
-    note: "Self-hosted on GMK; free, no live speaker labels",
-    supportsDiarization: false,
+    note: "2B on GMK; highest free accuracy with live speaker labels",
+    supportsDiarization: true,
     recommended: false,
   },
   {
@@ -294,9 +294,6 @@ export function buildRealtimeQueryPairs(
   }
 
   if (options.diarize) {
-    if (family === "cohere") {
-      throw new VoiceApiError(`${model} does not support live speaker labels.`);
-    }
     pairs.push(["diarize", "true"]);
   }
 
@@ -538,6 +535,7 @@ export interface RealtimeConnectionHandlers {
 export interface RealtimeConnection {
   sendPcm(frame: Uint8Array): boolean;
   finish(timeoutMs?: number): Promise<RealtimeEvent | null>;
+  discard(timeoutMs?: number): Promise<{ confirmed: boolean }>;
   close(): void;
   isOpen(): boolean;
   bytesSent(): number;
@@ -956,6 +954,59 @@ export class VoiceApiClient {
     });
   }
 
+  async deleteRealtimeSession(
+    sessionId: string
+  ): Promise<{ deleted: boolean }> {
+    const trimmed = sessionId.trim();
+    if (!trimmed) {
+      throw new VoiceApiError("Realtime session ID is empty.", { status: 400 });
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const url = `${this.baseUrl}/v1/realtime/sessions/${encodeURIComponent(trimmed)}`;
+      const response = await this.fetchFn(url, {
+        method: "DELETE",
+        headers: this.authHeaders(),
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      if (!response.ok) {
+        let message = `HTTP ${response.status}`;
+        try {
+          const parsed = JSON.parse(text) as {
+            error?: string;
+            message?: string;
+          };
+          message = parsed.error ?? parsed.message ?? message;
+        } catch {
+          if (text.trim()) {
+            message = text.trim().slice(0, 200);
+          }
+        }
+        throw new VoiceApiError(message, {
+          status: response.status,
+          body: text,
+        });
+      }
+      if (response.status === 204 || !text.trim()) {
+        return { deleted: true };
+      }
+      try {
+        const parsed = JSON.parse(text) as { deleted?: unknown };
+        return {
+          deleted: typeof parsed.deleted === "boolean" ? parsed.deleted : true,
+        };
+      } catch {
+        throw new VoiceApiError(
+          `Invalid JSON from v1/realtime/sessions: ${text.slice(0, 120)}`
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   openRealtime(
     options: RealtimeOptions,
     handlers: RealtimeConnectionHandlers
@@ -980,6 +1031,21 @@ export class VoiceApiClient {
     let resolveTerminal: ((ev: RealtimeEvent | null) => void) | null = null;
     let closed = false;
 
+    const detachListeners = () => {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+    };
+
+    const closeSocketSafely = (code: number, reason: string) => {
+      try {
+        ws.close(code, reason);
+      } catch {
+        // ignore close errors on already-closed sockets
+      }
+    };
+
     ws.onopen = () => {
       handlers.onOpen?.();
     };
@@ -990,15 +1056,22 @@ export class VoiceApiClient {
       }
       try {
         const event = parseRealtimeEvent(msg.data);
-        if (
+        const isTerminal =
           event.type === "session.completed" ||
-          event.type === "session.failed"
-        ) {
+          event.type === "session.failed" ||
+          event.type === "session.discarded";
+        if (isTerminal) {
           terminalEvent = event;
-          resolveTerminal?.(event);
-          resolveTerminal = null;
         }
-        handlers.onEvent(event);
+        try {
+          handlers.onEvent(event);
+        } finally {
+          if (isTerminal) {
+            const pending = resolveTerminal;
+            resolveTerminal = null;
+            pending?.(event);
+          }
+        }
       } catch (err) {
         handlers.onError?.(
           err instanceof Error ? err : new Error(String(err))
@@ -1016,8 +1089,10 @@ export class VoiceApiClient {
 
     ws.onclose = (ev) => {
       closed = true;
-      resolveTerminal?.(terminalEvent);
+      const pending = resolveTerminal;
       resolveTerminal = null;
+      detachListeners();
+      pending?.(terminalEvent);
       handlers.onClose?.({ code: ev?.code, reason: ev?.reason });
     };
 
@@ -1042,14 +1117,13 @@ export class VoiceApiClient {
       },
       async finish(timeoutMs = 15_000): Promise<RealtimeEvent | null> {
         if (terminalEvent) {
-          try {
-            ws.close(1000, "done");
-          } catch {
-            // ignore
-          }
+          closed = true;
+          detachListeners();
+          closeSocketSafely(1000, "done");
           return terminalEvent;
         }
         if (closed) {
+          detachListeners();
           return null;
         }
         return new Promise<RealtimeEvent | null>((resolve) => {
@@ -1060,11 +1134,10 @@ export class VoiceApiClient {
             }
             settled = true;
             clearTimeout(timer);
-            try {
-              ws.close(1000, "done");
-            } catch {
-              // ignore
-            }
+            resolveTerminal = null;
+            closed = true;
+            detachListeners();
+            closeSocketSafely(1000, "done");
             resolve(ev);
           };
           const timer = setTimeout(() => finishWith(terminalEvent), timeoutMs);
@@ -1080,15 +1153,55 @@ export class VoiceApiClient {
           }
         });
       },
+      async discard(timeoutMs = 2_000): Promise<{ confirmed: boolean }> {
+        if (terminalEvent?.type === "session.discarded") {
+          closed = true;
+          const pending = resolveTerminal;
+          resolveTerminal = null;
+          detachListeners();
+          pending?.(terminalEvent);
+          closeSocketSafely(1000, "discard");
+          return { confirmed: true };
+        }
+        if (closed || ws.readyState !== 1) {
+          closed = true;
+          const pending = resolveTerminal;
+          resolveTerminal = null;
+          detachListeners();
+          pending?.(terminalEvent);
+          closeSocketSafely(1000, "discard");
+          return { confirmed: false };
+        }
+        return new Promise<{ confirmed: boolean }>((resolve) => {
+          let settled = false;
+          const finishDiscard = (ev: RealtimeEvent | null) => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            resolveTerminal = null;
+            closed = true;
+            detachListeners();
+            closeSocketSafely(1000, "discard");
+            resolve({ confirmed: ev?.type === "session.discarded" });
+          };
+          const timer = setTimeout(() => finishDiscard(null), timeoutMs);
+          resolveTerminal = (ev) => finishDiscard(ev);
+          try {
+            ws.send(JSON.stringify({ type: "discard" }));
+          } catch {
+            finishDiscard(null);
+          }
+        });
+      },
       close(): void {
         closed = true;
-        resolveTerminal?.(terminalEvent);
+        const pending = resolveTerminal;
         resolveTerminal = null;
-        try {
-          ws.close(1000, "client close");
-        } catch {
-          // ignore
-        }
+        detachListeners();
+        pending?.(terminalEvent);
+        closeSocketSafely(1000, "client close");
       },
       isOpen(): boolean {
         return !closed && ws.readyState === 1;

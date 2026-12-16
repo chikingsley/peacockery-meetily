@@ -116,6 +116,18 @@ const LIVE: &[Curated] = &[
         recommended: true,
     },
     Curated {
+        id: "cohere-transcribe-nano",
+        label: "Cohere Transcribe 2 Nano (GMK)",
+        note: "450M on GMK; fastest free live captions with live speaker labels",
+        recommended: false,
+    },
+    Curated {
+        id: "cohere-transcribe",
+        label: "Cohere Transcribe 2.0 (GMK)",
+        note: "2B on GMK; highest free accuracy with live speaker labels",
+        recommended: false,
+    },
+    Curated {
         id: "deepgram-nova-3",
         label: "Deepgram Nova (via Superwhisper)",
         note: "fallback; low-latency live transcript",
@@ -125,12 +137,6 @@ const LIVE: &[Curated] = &[
         id: "mistral-voxtral-mini-transcribe-realtime-3",
         label: "Voxtral Mini Realtime 3",
         note: "more accurate, live speaker labels",
-        recommended: false,
-    },
-    Curated {
-        id: "cohere-transcribe",
-        label: "Cohere Transcribe (self-hosted on GMK)",
-        note: "free, may be offline",
         recommended: false,
     },
 ];
@@ -349,8 +355,18 @@ mod tests {
     fn curated_lists_against_live_catalog() {
         let catalog = fixture();
         let live = curated_live(&catalog);
-        assert_eq!(live.len(), 4);
-        assert!(live.iter().all(|m| m.available), "{live:?}");
+        assert_eq!(live.len(), 5);
+        assert!(
+            live.iter()
+                .filter(|m| m.id != "cohere-transcribe-nano")
+                .all(|m| m.available),
+            "{live:?}"
+        );
+        let nano = live
+            .iter()
+            .find(|m| m.id == "cohere-transcribe-nano")
+            .unwrap();
+        assert!(!nano.recommended);
         let scribe = &live[0];
         assert!(
             scribe.recommended
@@ -388,6 +404,25 @@ mod tests {
             "{summary:?}"
         );
         assert_eq!(summary.iter().filter(|m| m.recommended).count(), 1);
+    }
+
+    #[test]
+    fn curated_live_marks_cohere_nano_and_diarization_available() {
+        let catalog: Catalog = serde_json::from_str(
+            r#"{"models":[
+                {"id":"cohere-transcribe-nano","kind":"transcription","routes":{"realtime":{"model":"cohere-transcribe-nano","supports_diarization":true}}},
+                {"id":"cohere-transcribe","kind":"transcription","routes":{"realtime":{"model":"cohere-transcribe","supports_diarization":true}}}
+            ]}"#,
+        )
+        .unwrap();
+        let live = curated_live(&catalog);
+        let nano = live
+            .iter()
+            .find(|m| m.id == "cohere-transcribe-nano")
+            .unwrap();
+        assert!(nano.available && nano.supports_diarization);
+        let cohere = live.iter().find(|m| m.id == "cohere-transcribe").unwrap();
+        assert!(cohere.available && cohere.supports_diarization);
     }
 
     #[test]
@@ -431,6 +466,10 @@ mod tests {
         assert_eq!(ModelFamily::of("deepgram-nova-3"), ModelFamily::Deepgram);
         assert_eq!(ModelFamily::of("elevenlabs-scribe_v3"), ModelFamily::Scribe);
         assert_eq!(ModelFamily::of("cohere-transcribe"), ModelFamily::Cohere);
+        assert_eq!(
+            ModelFamily::of("cohere-transcribe-nano"),
+            ModelFamily::Cohere
+        );
         assert_eq!(ModelFamily::of("azure-speech"), ModelFamily::Other);
     }
 }

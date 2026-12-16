@@ -16,6 +16,9 @@
     },
     "preview": {
       "distribution": "internal",
+      "env": {
+        "MEETILY_PRODUCTION_BUILD": "1"
+      },
       "ios": {
         "resourceClass": "m-medium"
       },
@@ -25,6 +28,9 @@
     },
     "production": {
       "autoIncrement": false,
+      "env": {
+        "MEETILY_PRODUCTION_BUILD": "1"
+      },
       "ios": {
         "resourceClass": "m-medium"
       },

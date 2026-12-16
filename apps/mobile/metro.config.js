@@ -1,6 +1,9 @@
-const fs = require("fs");
 const path = require("path");
 const { getDefaultConfig } = require("expo/metro-config");
+const {
+  createSeedInterceptingResolver,
+  resolveLocalSeedPath,
+} = require("./metro-seed-resolver");
 
 const projectRoot = __dirname;
 const sharedRoot = path.resolve(projectRoot, "../../packages/shared");
@@ -12,6 +15,13 @@ const stubSeedPath = path.resolve(
   projectRoot,
   "src/config/local-seed.stub.ts"
 );
+
+const seedDecision = resolveLocalSeedPath({
+  env: process.env,
+  generatedSeedPath,
+  stubSeedPath,
+  log: (msg) => console.info(msg),
+});
 
 const config = getDefaultConfig(projectRoot);
 
@@ -25,22 +35,17 @@ config.resolver.extraNodeModules = {
 };
 
 const originalResolveRequest = config.resolver.resolveRequest;
-config.resolver.resolveRequest = (context, moduleName, platform) => {
-  if (
-    moduleName === "./local-seed.generated" ||
-    moduleName.endsWith("/local-seed.generated")
-  ) {
-    return {
-      filePath: fs.existsSync(generatedSeedPath)
-        ? generatedSeedPath
-        : stubSeedPath,
-      type: "sourceFile",
-    };
-  }
-  if (originalResolveRequest) {
-    return originalResolveRequest(context, moduleName, platform);
-  }
-  return context.resolveRequest(context, moduleName, platform);
-};
+config.resolver.resolveRequest = createSeedInterceptingResolver({
+  resolveDefault: (context, moduleName, platform) =>
+    originalResolveRequest
+      ? originalResolveRequest(context, moduleName, platform)
+      : context.resolveRequest(context, moduleName, platform),
+  getSeedDecision: () =>
+    resolveLocalSeedPath({
+      env: process.env,
+      generatedSeedPath,
+      stubSeedPath,
+    }) || seedDecision,
+});
 
 module.exports = config;

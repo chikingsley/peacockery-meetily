@@ -4,6 +4,7 @@ import {
   createLineBuilderConfig,
   LineBuilder,
   lineStyleForModel,
+  modelSupportsLiveDiarization,
   parseRealtimeEvent,
   speakerLabelsForSession,
   turnsFromArtifact,
@@ -14,9 +15,35 @@ describe("live-transcript LineBuilder", () => {
     expect(lineStyleForModel("elevenlabs-scribe_v3")).toBe("interim");
     expect(lineStyleForModel("deepgram-nova-3")).toBe("interim");
     expect(lineStyleForModel("cohere-transcribe")).toBe("interim");
+    expect(lineStyleForModel("cohere-transcribe-nano")).toBe("interim");
     expect(
       lineStyleForModel("mistral-voxtral-mini-transcribe-realtime-3")
     ).toBe("fragment");
+
+    expect(modelSupportsLiveDiarization("elevenlabs-scribe_v3")).toBe(true);
+    expect(modelSupportsLiveDiarization("deepgram-nova-3")).toBe(true);
+    expect(
+      modelSupportsLiveDiarization("mistral-voxtral-mini-transcribe-realtime-3")
+    ).toBe(true);
+    expect(modelSupportsLiveDiarization("cohere-transcribe")).toBe(true);
+    expect(modelSupportsLiveDiarization("cohere-transcribe-nano")).toBe(true);
+    expect(modelSupportsLiveDiarization("")).toBe(false);
+    expect(modelSupportsLiveDiarization("   ")).toBe(false);
+    expect(modelSupportsLiveDiarization("unknown-custom-asr")).toBe(false);
+    expect(modelSupportsLiveDiarization("elevenlabs-scribe_v2")).toBe(false);
+    expect(
+      modelSupportsLiveDiarization("mistral-voxtral-mini-transcribe-realtime-2602")
+    ).toBe(false);
+    expect(
+      modelSupportsLiveDiarization("custom-diarized", [
+        { id: "custom-diarized", supportsDiarization: true },
+      ])
+    ).toBe(true);
+    expect(
+      modelSupportsLiveDiarization("cohere-transcribe", [
+        { id: "cohere-transcribe", supportsDiarization: false },
+      ])
+    ).toBe(false);
 
     expect(speakerLabelsForSession("mixed", "mixed", true)).toEqual({
       kind: "numbered",
@@ -252,5 +279,29 @@ describe("live-transcript LineBuilder", () => {
     );
     const finals = updates.filter((u) => u.kind === "final");
     expect(finals[0]?.speaker).toBe("Speaker 3");
+  });
+
+  test("parses session.discarded and clears preview without emitting finals", () => {
+    const ev = parseRealtimeEvent(
+      JSON.stringify({ type: "session.discarded", session_id: "rt_disc_1" })
+    );
+    expect(ev).toEqual({ type: "session.discarded", sessionId: "rt_disc_1" });
+
+    const builder = new LineBuilder(
+      createLineBuilderConfig("mixed", "cohere-transcribe-nano", {
+        kind: "numbered",
+        prefix: "Speaker",
+        fallback: null,
+      })
+    );
+    builder.onEvent(
+      parseRealtimeEvent({ type: "transcript.interim", text: "Draft line" }),
+      2.0
+    );
+    const updates = builder.onEvent(ev, 2.5);
+    expect(updates.filter((u) => u.kind === "final")).toEqual([]);
+    expect(updates).toEqual([
+      { kind: "preview", channel: "mixed", speaker: null, text: "" },
+    ]);
   });
 });

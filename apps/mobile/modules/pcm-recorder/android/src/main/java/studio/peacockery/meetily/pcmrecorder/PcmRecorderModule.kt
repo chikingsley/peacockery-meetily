@@ -41,7 +41,8 @@ class PcmRecorderModule : Module() {
   private val paused = AtomicBoolean(false)
   private val writerRunning = AtomicBoolean(false)
   private val capturedBytes = AtomicLong(0L)
-  private val diskBytesWritten = AtomicLong(0L)
+  private val droppedFrames = AtomicLong(0L)
+  private val lifecycleLock = Any()
   private val fileLock = Any()
 
   @Volatile private var captureThread: Thread? = null
@@ -82,7 +83,7 @@ class PcmRecorderModule : Module() {
     }
 
     Function("isRecording") {
-      running.get()
+      running.get() || captureThread?.isAlive == true || writerThread?.isAlive == true
     }
 
     AsyncFunction("packSpeakerSegmentsWavBase64") { rawFilePath: String, speakerSegmentsJson: String ->
@@ -90,7 +91,7 @@ class PcmRecorderModule : Module() {
     }
 
     OnDestroy {
-      if (running.get()) {
+      if (running.get() || captureThread?.isAlive == true || writerThread?.isAlive == true) {
         runCatching { stopRecording(discardFile = false) }
       }
     }
@@ -101,178 +102,197 @@ class PcmRecorderModule : Module() {
   }
 
   private fun startRecording(rawFilePath: String, title: String): Map<String, Any> {
-    if (running.get()) {
-      stopRecording(discardFile = false)
-    }
+    synchronized(lifecycleLock) {
+      if (
+        running.get() ||
+        captureThread?.isAlive == true ||
+        writerThread?.isAlive == true ||
+        activeFilePath != null
+      ) {
+        stopRecordingLocked(discardFile = false)
+      }
 
-    val context = appContext.reactContext
-      ?: throw IllegalStateException("Android context unavailable")
+      val context = appContext.reactContext
+        ?: throw IllegalStateException("Android context unavailable")
 
-    val hasMic = ContextCompat.checkSelfPermission(
-      context,
-      Manifest.permission.RECORD_AUDIO
-    ) == PackageManager.PERMISSION_GRANTED
-    if (!hasMic) {
-      throw SecurityException("Microphone permission (RECORD_AUDIO) is required.")
-    }
+      val hasMic = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.RECORD_AUDIO
+      ) == PackageManager.PERMISSION_GRANTED
+      if (!hasMic) {
+        throw SecurityException("Microphone permission (RECORD_AUDIO) is required.")
+      }
 
-    val cleanPath = normalizePath(rawFilePath)
-    val outFile = File(cleanPath)
-    outFile.parentFile?.mkdirs()
-    if (outFile.exists()) {
-      outFile.delete()
-    }
+      val cleanPath = normalizePath(rawFilePath)
+      val outFile = File(cleanPath)
+      outFile.parentFile?.mkdirs()
+      if (outFile.exists()) {
+        outFile.delete()
+      }
 
-    val minBuf = AudioRecord.getMinBufferSize(
-      CAPTURE_SAMPLE_RATE,
-      AudioFormat.CHANNEL_IN_MONO,
-      AudioFormat.ENCODING_PCM_16BIT
-    )
-    if (minBuf <= 0) {
-      throw IllegalStateException("AudioRecord unavailable for 48kHz mono PCM")
-    }
-    val bufferBytes = max(minBuf * 4, CAPTURE_FRAME_BYTES * 8)
+      val minBuf = AudioRecord.getMinBufferSize(
+        CAPTURE_SAMPLE_RATE,
+        AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT
+      )
+      if (minBuf <= 0) {
+        throw IllegalStateException("AudioRecord unavailable for 48kHz mono PCM")
+      }
+      val bufferBytes = max(minBuf * 4, CAPTURE_FRAME_BYTES * 8)
 
-    val audioRecord = createAudioRecord(bufferBytes)
-    if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-      audioRecord.release()
-      throw IllegalStateException("Failed to initialize Android AudioRecord")
-    }
+      val audioRecord = createAudioRecord(bufferBytes)
+      if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+        audioRecord.release()
+        throw IllegalStateException("Failed to initialize Android AudioRecord")
+      }
 
-    val fos = FileOutputStream(outFile)
-    val bos = BufferedOutputStream(fos, FILE_BUFFER_BYTES)
-    try {
-      // Flush the initial 48 kHz RIFF header into page cache immediately so live
-      // voiceprint probing can read the sample rate while recording is active.
-      bos.write(buildWavHeader(0L, CAPTURE_SAMPLE_RATE, CHANNELS))
-      bos.flush()
-    } catch (t: Throwable) {
-      runCatching { bos.close() }
-      audioRecord.release()
-      throw t
-    }
-
-    val queue = LinkedBlockingQueue<ByteArray>(WRITER_QUEUE_CAPACITY)
-    synchronized(fileLock) {
-      activeFilePath = cleanPath
-      activeTitle = title.ifBlank { "Recording meeting" }
-      writeQueue = queue
-      capturedBytes.set(0L)
-      diskBytesWritten.set(0L)
-      paused.set(false)
-      writerRunning.set(true)
-      running.set(true)
-    }
-
-    startForegroundServiceSafe(context, activeTitle)
-
-    val wThread = Thread({
-      Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+      val fos = FileOutputStream(outFile)
+      val bos = BufferedOutputStream(fos, FILE_BUFFER_BYTES)
       try {
-        while (writerRunning.get() || queue.isNotEmpty()) {
-          val chunk = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
-          if (chunk.isEmpty()) {
-            break
-          }
-          bos.write(chunk)
-          diskBytesWritten.addAndGet(chunk.size.toLong())
-          // Flush buffered bytes to OS page cache once caught up (no fsync stall).
-          if (queue.isEmpty()) {
-            bos.flush()
-          }
-        }
+        // Flush the initial 48 kHz RIFF header into page cache immediately so live
+        // voiceprint probing can read the sample rate while recording is active.
+        bos.write(buildWavHeader(0L, CAPTURE_SAMPLE_RATE, CHANNELS))
         bos.flush()
       } catch (t: Throwable) {
-        sendEvent("onRecorderError", bundleOf("message" to (t.message ?: "Audio write error")))
-      } finally {
         runCatching { bos.close() }
+        audioRecord.release()
+        throw t
       }
-    }, "MeetilyWavWriter")
 
-    val cThread = Thread({
-      Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-      val captureBuf = ByteArray(CAPTURE_FRAME_BYTES)
-      val streamBuf = ByteArray(STREAM_FRAME_BYTES)
-      val silenceBase64 = Base64.encodeToString(ByteArray(STREAM_FRAME_BYTES), Base64.NO_WRAP)
-      val decimator = Decimator3x()
-      var seq = 0L
-      var wasPaused = false
+      val queue = LinkedBlockingQueue<ByteArray>(WRITER_QUEUE_CAPACITY)
+      synchronized(fileLock) {
+        activeFilePath = cleanPath
+        activeTitle = title.ifBlank { "Recording meeting" }
+        writeQueue = queue
+        capturedBytes.set(0L)
+        droppedFrames.set(0L)
+        paused.set(false)
+        writerRunning.set(true)
+        running.set(true)
+      }
 
-      try {
-        audioRecord.startRecording()
-        while (running.get()) {
-          var offset = 0
-          while (offset < CAPTURE_FRAME_BYTES && running.get()) {
-            val read = audioRecord.read(captureBuf, offset, CAPTURE_FRAME_BYTES - offset)
-            if (read > 0) {
-              offset += read
-            } else if (read < 0) {
-              sendEvent("onRecorderError", bundleOf("message" to "AudioRecord read error ($read)"))
+      startForegroundServiceSafe(context, activeTitle)
+
+      val wThread = Thread({
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+        try {
+          while (writerRunning.get() || queue.isNotEmpty()) {
+            val chunk = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+            if (chunk.isEmpty()) {
               break
             }
-          }
-          if (!running.get()) break
-          if (offset < CAPTURE_FRAME_BYTES) continue
-
-          seq += 1
-          if (paused.get()) {
-            if (!wasPaused) {
-              decimator.reset()
-              wasPaused = true
+            bos.write(chunk)
+            // Flush buffered bytes to OS page cache once caught up (no fsync stall).
+            if (queue.isEmpty()) {
+              bos.flush()
             }
-            val recSecs = capturedBytes.get().toDouble() / BYTES_PER_SECOND_FILE.toDouble()
+          }
+          bos.flush()
+        } catch (t: Throwable) {
+          sendEvent("onRecorderError", bundleOf("message" to (t.message ?: "Audio write error")))
+        } finally {
+          runCatching { bos.close() }
+        }
+      }, "MeetilyWavWriter")
+
+      val cThread = Thread({
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        val captureBuf = ByteArray(CAPTURE_FRAME_BYTES)
+        val streamBuf = ByteArray(STREAM_FRAME_BYTES)
+        val silenceBase64 = Base64.encodeToString(ByteArray(STREAM_FRAME_BYTES), Base64.NO_WRAP)
+        val decimator = Decimator3x()
+        var seq = 0L
+        var wasPaused = false
+
+        try {
+          audioRecord.startRecording()
+          while (running.get()) {
+            var offset = 0
+            while (offset < CAPTURE_FRAME_BYTES && running.get()) {
+              val read = audioRecord.read(captureBuf, offset, CAPTURE_FRAME_BYTES - offset)
+              if (read > 0) {
+                offset += read
+              } else if (read < 0) {
+                sendEvent("onRecorderError", bundleOf("message" to "AudioRecord read error ($read)"))
+                break
+              }
+            }
+            if (!running.get()) break
+            if (offset < CAPTURE_FRAME_BYTES) continue
+
+            seq += 1
+            if (paused.get()) {
+              if (!wasPaused) {
+                decimator.reset()
+                wasPaused = true
+              }
+              val recSecs = capturedBytes.get().toDouble() / BYTES_PER_SECOND_FILE.toDouble()
+              sendEvent(
+                "onAudioFrame",
+                bundleOf(
+                  "pcmBase64" to silenceBase64,
+                  "rms" to 0.0,
+                  "paused" to true,
+                  "recordingSeconds" to recSecs,
+                  "seq" to seq
+                )
+              )
+              continue
+            }
+            wasPaused = false
+
+            // Hand off full-band 48 kHz PCM to the non-blocking background writer queue.
+            // If the writer queue is full, skip emitting the frame to the realtime stream
+            // as well so provider timestamps stay 1:1 synchronized with the WAV on disk.
+            val enqueued = queue.offer(captureBuf.copyOf())
+            if (!enqueued) {
+              val dropped = droppedFrames.incrementAndGet()
+              decimator.reset()
+              if (dropped == 1L || dropped % 10L == 0L) {
+                sendEvent(
+                  "onRecorderError",
+                  bundleOf("message" to "Audio disk writer dropped $dropped frames")
+                )
+              }
+              continue
+            }
+            val totalWritten = capturedBytes.addAndGet(CAPTURE_FRAME_BYTES.toLong())
+
+            // Anti-aliased 3:1 decimation (48 kHz -> 16 kHz) for realtime ASR streaming.
+            val streamBytes = decimator.downsamplePcm16(captureBuf, CAPTURE_FRAME_BYTES, streamBuf)
+            val rms = computeNormalizedLevel(streamBuf, streamBytes)
+            val b64 = Base64.encodeToString(streamBuf, 0, streamBytes, Base64.NO_WRAP)
+            val recSecs = totalWritten.toDouble() / BYTES_PER_SECOND_FILE.toDouble()
+
             sendEvent(
               "onAudioFrame",
               bundleOf(
-                "pcmBase64" to silenceBase64,
-                "rms" to 0.0,
-                "paused" to true,
+                "pcmBase64" to b64,
+                "rms" to rms,
+                "paused" to false,
                 "recordingSeconds" to recSecs,
                 "seq" to seq
               )
             )
-            continue
           }
-          wasPaused = false
-
-          // Hand off full-band 48 kHz PCM to the non-blocking background writer queue.
-          queue.offer(captureBuf.copyOf())
-          val totalWritten = capturedBytes.addAndGet(CAPTURE_FRAME_BYTES.toLong())
-
-          // Anti-aliased 3:1 decimation (48 kHz -> 16 kHz) for realtime ASR streaming.
-          val streamBytes = decimator.downsamplePcm16(captureBuf, CAPTURE_FRAME_BYTES, streamBuf)
-          val rms = computeNormalizedLevel(streamBuf, streamBytes)
-          val b64 = Base64.encodeToString(streamBuf, 0, streamBytes, Base64.NO_WRAP)
-          val recSecs = totalWritten.toDouble() / BYTES_PER_SECOND_FILE.toDouble()
-
-          sendEvent(
-            "onAudioFrame",
-            bundleOf(
-              "pcmBase64" to b64,
-              "rms" to rms,
-              "paused" to false,
-              "recordingSeconds" to recSecs,
-              "seq" to seq
-            )
-          )
+        } catch (t: Throwable) {
+          sendEvent("onRecorderError", bundleOf("message" to (t.message ?: "Audio capture error")))
+        } finally {
+          runCatching { audioRecord.stop() }
+          runCatching { audioRecord.release() }
         }
-      } catch (t: Throwable) {
-        sendEvent("onRecorderError", bundleOf("message" to (t.message ?: "Audio capture error")))
-      } finally {
-        runCatching { audioRecord.stop() }
-        runCatching { audioRecord.release() }
-      }
-    }, "MeetilyPcmCapture")
+      }, "MeetilyPcmCapture")
 
-    writerThread = wThread
-    captureThread = cThread
-    wThread.start()
-    cThread.start()
+      writerThread = wThread
+      captureThread = cThread
+      wThread.start()
+      cThread.start()
 
-    return mapOf(
-      "filePath" to cleanPath,
-      "sampleRate" to CAPTURE_SAMPLE_RATE
-    )
+      return mapOf(
+        "filePath" to cleanPath,
+        "sampleRate" to CAPTURE_SAMPLE_RATE
+      )
+    }
   }
 
   private fun createAudioRecord(bufferBytes: Int): AudioRecord {
@@ -307,31 +327,79 @@ class PcmRecorderModule : Module() {
     )
   }
 
+  private fun awaitThreadExit(
+    thread: Thread?,
+    initialWaitMs: Long,
+    interruptRetries: Int = 2,
+    retryWaitMs: Long = 1500L
+  ): Boolean {
+    if (thread == null || thread == Thread.currentThread() || !thread.isAlive) {
+      return true
+    }
+    runCatching { thread.join(initialWaitMs) }
+    var attempts = 0
+    while (thread.isAlive && attempts < interruptRetries) {
+      thread.interrupt()
+      runCatching { thread.join(retryWaitMs) }
+      attempts += 1
+    }
+    return !thread.isAlive
+  }
+
   private fun stopRecording(discardFile: Boolean): Map<String, Any> {
+    synchronized(lifecycleLock) {
+      return stopRecordingLocked(discardFile)
+    }
+  }
+
+  private fun stopRecordingLocked(discardFile: Boolean): Map<String, Any> {
     running.set(false)
     paused.set(false)
 
     val cThread = captureThread
-    captureThread = null
-    if (cThread != null && cThread != Thread.currentThread()) {
-      runCatching { cThread.join(3000) }
+    val captureExited = awaitThreadExit(
+      cThread,
+      initialWaitMs = 5000L,
+      interruptRetries = 2,
+      retryWaitMs = 1500L
+    )
+    if (captureExited) {
+      captureThread = null
     }
 
     writerRunning.set(false)
-    writeQueue?.offer(ByteArray(0))
+    if (captureExited) {
+      runCatching { writeQueue?.offer(ByteArray(0), 1000, TimeUnit.MILLISECONDS) }
+    }
     val wThread = writerThread
-    writerThread = null
-    if (wThread != null && wThread != Thread.currentThread()) {
-      runCatching { wThread.join(5000) }
+    val writerExited = if (captureExited) {
+      awaitThreadExit(
+        wThread,
+        initialWaitMs = 10000L,
+        interruptRetries = 2,
+        retryWaitMs = 1500L
+      )
+    } else {
+      wThread == null || !wThread.isAlive
+    }
+    if (writerExited) {
+      writerThread = null
+    }
+
+    if (!captureExited || !writerExited) {
+      val msg = "Audio recorder thread timed out during stop"
+      sendEvent("onRecorderError", bundleOf("message" to msg))
+      throw IllegalStateException(msg)
     }
 
     val finalPath: String
-    val finalBytes: Long
+    var verifiedBytes = 0L
+    val finalDropped: Long
     synchronized(fileLock) {
       finalPath = activeFilePath ?: ""
       writeQueue = null
       activeFilePath = null
-      finalBytes = diskBytesWritten.get()
+      finalDropped = droppedFrames.get()
 
       if (finalPath.isNotEmpty()) {
         val file = File(finalPath)
@@ -341,11 +409,17 @@ class PcmRecorderModule : Module() {
           runCatching {
             RandomAccessFile(file, "rw").use { raf ->
               val actualDataBytes = max(0L, raf.length() - WAV_HEADER_BYTES)
-              val headerBytes = if (finalBytes > 0L) min(finalBytes, actualDataBytes) else actualDataBytes
+              val alignedDataBytes = actualDataBytes - (actualDataBytes % 2L)
               raf.seek(0L)
-              raf.write(buildWavHeader(headerBytes, CAPTURE_SAMPLE_RATE, CHANNELS))
+              raf.write(buildWavHeader(alignedDataBytes, CAPTURE_SAMPLE_RATE, CHANNELS))
               raf.fd.sync()
+              verifiedBytes = alignedDataBytes
             }
+          }.onFailure { err ->
+            sendEvent(
+              "onRecorderError",
+              bundleOf("message" to (err.message ?: "Failed to finalize WAV header"))
+            )
           }
         }
       }
@@ -355,8 +429,9 @@ class PcmRecorderModule : Module() {
 
     return mapOf(
       "filePath" to if (discardFile) "" else finalPath,
-      "durationSeconds" to (finalBytes.toDouble() / BYTES_PER_SECOND_FILE.toDouble()),
-      "bytesWritten" to finalBytes
+      "durationSeconds" to (verifiedBytes.toDouble() / BYTES_PER_SECOND_FILE.toDouble()),
+      "bytesWritten" to verifiedBytes,
+      "droppedFrames" to finalDropped
     )
   }
 
@@ -633,7 +708,7 @@ class PcmRecorderModule : Module() {
     const val STREAM_FRAME_SAMPLES = 1_600 // 100 ms at 16 kHz
     const val STREAM_FRAME_BYTES = STREAM_FRAME_SAMPLES * 2
     const val FILE_BUFFER_BYTES = 32 * 1024
-    const val WRITER_QUEUE_CAPACITY = 256
+    const val WRITER_QUEUE_CAPACITY = 640 // 64 s of 48 kHz mono PCM (~6.1 MB max burst)
     const val WAV_HEADER_BYTES = 44L
 
     fun buildWavHeader(

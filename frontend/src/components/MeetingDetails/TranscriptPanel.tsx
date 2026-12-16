@@ -91,7 +91,10 @@ export function TranscriptPanel({
 
   const liveLabel = meeting.has_final
     ? "Live transcript"
-    : liveTranscriptLabel(meeting, voiceModels?.final);
+    : liveTranscriptLabel(
+        meeting,
+        voiceModels ? [...voiceModels.live, ...voiceModels.final] : undefined
+      );
 
   const speakerSuggestions = useMemo(() => {
     const calendarEvents = calendarEventsForMeeting({

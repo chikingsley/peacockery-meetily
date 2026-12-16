@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn failed_catalog_still_lists_curated_models() {
         let lists = ModelLists::from_catalog(&Catalog::default(), Some("offline".into()));
-        assert_eq!(lists.live.len(), 4);
+        assert_eq!(lists.live.len(), 5);
         assert_eq!(lists.final_models.len(), 5);
         assert_eq!(lists.summary.len(), 5);
         assert!(lists

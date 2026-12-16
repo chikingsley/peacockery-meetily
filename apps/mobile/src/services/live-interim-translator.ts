@@ -17,6 +17,7 @@ interface PendingInterimJob {
   text: string;
   plans: CaptionTranslationRequest[];
   units: number;
+  meetingId: string | null;
 }
 
 /**
@@ -34,13 +35,16 @@ export class LiveInterimTranslator {
   private pending: PendingInterimJob | null = null;
   private lastTranslatedUnits = 0;
   private lastTranslatedText = "";
+  private lastTranslatedMeetingId: string | null = null;
+  private activeMeetingId: string | null = null;
   private lastStartedAt = 0;
 
   constructor(
     private readonly onResult: (items: InterimTranslationItem[]) => void,
     private readonly onResolved?: (
       req: CaptionTranslationRequest,
-      translated: string
+      translated: string,
+      meetingId: string | null
     ) => void
   ) {}
 
@@ -59,6 +63,8 @@ export class LiveInterimTranslator {
     this.pending = null;
     this.lastTranslatedUnits = 0;
     this.lastTranslatedText = "";
+    this.lastTranslatedMeetingId = null;
+    this.activeMeetingId = null;
     this.lastStartedAt = 0;
     this.onResult([]);
   }
@@ -67,7 +73,8 @@ export class LiveInterimTranslator {
     client: VoiceApiClient | null,
     interimText: string,
     mode: CaptionTranslationMode,
-    enabled: boolean
+    enabled: boolean,
+    meetingId: string | null = null
   ): void {
     const trimmed = interimText.trim();
     if (!enabled || !client || mode === "off" || !trimmed) {
@@ -77,18 +84,30 @@ export class LiveInterimTranslator {
       return;
     }
 
+    if (
+      this.activeMeetingId !== null &&
+      meetingId !== null &&
+      this.activeMeetingId !== meetingId
+    ) {
+      this.reset();
+    }
+    this.activeMeetingId = meetingId;
+
     const plans = planCaptionTranslations(trimmed, mode);
     if (plans.length === 0) {
       this.onResult([]);
       return;
     }
 
-    if (trimmed === this.lastTranslatedText) {
+    if (
+      trimmed === this.lastTranslatedText &&
+      meetingId === this.lastTranslatedMeetingId
+    ) {
       return;
     }
 
     const units = countSpokenUnits(trimmed);
-    this.pending = { client, text: trimmed, plans, units };
+    this.pending = { client, text: trimmed, plans, units, meetingId };
 
     if (this.inFlight) {
       return;
@@ -134,7 +153,10 @@ export class LiveInterimTranslator {
       return;
     }
     const job = this.pending;
-    if (job.text === this.lastTranslatedText) {
+    if (
+      job.text === this.lastTranslatedText &&
+      job.meetingId === this.lastTranslatedMeetingId
+    ) {
       return;
     }
 
@@ -165,11 +187,12 @@ export class LiveInterimTranslator {
       for (const { plan, translated } of settled) {
         if (isUsefulCaptionTranslation(plan.sourceText, translated, plan.targetLang)) {
           results.push({ targetLang: plan.targetLang, text: translated });
-          this.onResolved?.(plan, translated);
+          this.onResolved?.(plan, translated, job.meetingId);
         }
       }
 
       this.lastTranslatedText = job.text;
+      this.lastTranslatedMeetingId = job.meetingId;
       this.lastTranslatedUnits = job.units;
       if (results.length > 0) {
         this.onResult(results);
@@ -182,7 +205,11 @@ export class LiveInterimTranslator {
       }
       if (currentTurn === this.turnId) {
         this.inFlight = false;
-        if (this.pending && this.pending.text !== this.lastTranslatedText) {
+        if (
+          this.pending &&
+          (this.pending.text !== this.lastTranslatedText ||
+            this.pending.meetingId !== this.lastTranslatedMeetingId)
+        ) {
           const nextDelay = Math.max(40, 160 - (Date.now() - this.lastStartedAt));
           this.scheduleFlush(nextDelay);
         }

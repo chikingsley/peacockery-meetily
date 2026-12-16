@@ -57,6 +57,57 @@ export class TranslationMemoryCache {
     this.set(req, translated.trim());
   }
 
+  deleteRequest(req: CaptionTranslationRequest): void {
+    this.exact.delete(captionCacheKey(req));
+    this.normalized.delete(normalizedPunctuationCacheKey(req));
+  }
+
+  deleteKeys(exactKey: string, normKey?: string): void {
+    this.exact.delete(exactKey);
+    if (normKey) {
+      this.normalized.delete(normKey);
+    }
+  }
+
+  deleteBySourceTexts(texts: readonly string[]): void {
+    if (texts.length === 0) {
+      return;
+    }
+    const exactTexts = new Set<string>();
+    const normalizedTexts = new Set<string>();
+    for (const raw of texts) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      exactTexts.add(trimmed);
+      const norm = trimmed.replace(TRAILING_PUNCT_RE, "");
+      if (norm) {
+        normalizedTexts.add(norm);
+      }
+    }
+    if (exactTexts.size === 0 && normalizedTexts.size === 0) {
+      return;
+    }
+    for (const key of [...this.exact.keys()]) {
+      const idx1 = key.indexOf(":");
+      const idx2 = idx1 >= 0 ? key.indexOf(":", idx1 + 1) : -1;
+      const body = idx2 >= 0 ? key.slice(idx2 + 1).trim() : "";
+      if (
+        exactTexts.has(body) ||
+        normalizedTexts.has(body.replace(TRAILING_PUNCT_RE, ""))
+      ) {
+        this.exact.delete(key);
+      }
+    }
+    for (const key of [...this.normalized.keys()]) {
+      const idx1 = key.indexOf(":");
+      const idx2 = idx1 >= 0 ? key.indexOf(":", idx1 + 1) : -1;
+      const body = idx2 >= 0 ? key.slice(idx2 + 1).trim() : "";
+      if (normalizedTexts.has(body)) {
+        this.normalized.delete(key);
+      }
+    }
+  }
+
   clear(): void {
     this.exact.clear();
     this.normalized.clear();

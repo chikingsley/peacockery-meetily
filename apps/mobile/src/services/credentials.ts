@@ -153,9 +153,14 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
     getSetting("me_label"),
   ]);
 
+  const seedRecipient = seed.recipient?.trim() || null;
+  if (!meLabel && seedRecipient) {
+    await setSetting("me_label", seedRecipient);
+  }
+
   return {
     baseUrl: baseUrl || seed.baseUrl || DEFAULT_MOBILE_SETTINGS.baseUrl,
-    recipient: recipient || seed.recipient || null,
+    recipient: recipient || seedRecipient || null,
     liveModel: liveModel || DEFAULT_MOBILE_SETTINGS.liveModel,
     novaFallback:
       novaFallback === null
@@ -170,7 +175,7 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
       translateLiveInterim === null
         ? DEFAULT_MOBILE_SETTINGS.translateLiveInterim
         : translateLiveInterim === "true",
-    meLabel: meLabel || DEFAULT_MOBILE_SETTINGS.meLabel,
+    meLabel: meLabel || seedRecipient || DEFAULT_MOBILE_SETTINGS.meLabel,
   };
 }
 
@@ -254,10 +259,15 @@ export async function activateWithInviteCode(code: string): Promise<{
   await client.models();
 
   await storeApiKey(activation.api_key);
-  await saveMobileSettingsPatch({
+  const existingMeLabel = await getSetting("me_label");
+  const patch: Partial<MobileSettings> = {
     baseUrl: activation.base_url,
     recipient: activation.recipient,
-  });
+  };
+  if (!existingMeLabel && activation.recipient.trim()) {
+    patch.meLabel = activation.recipient.trim();
+  }
+  await saveMobileSettingsPatch(patch);
 
   return {
     recipient: activation.recipient,

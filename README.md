@@ -24,7 +24,7 @@ Chosen in **Settings → Voice**. A model is greyed out when the API does not li
 
 | Use              | Default                                | Others                                                                                          |
 | ---------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Live transcript  | Scribe v3                              | Nova-3 fallback; Voxtral Mini Realtime 3, Cohere Transcribe (GMK)                               |
+| Live transcript  | Scribe v3                              | Nova-3 fallback; Cohere Transcribe 2 Nano (GMK, live diarization), Cohere Transcribe 2.0 (GMK, live diarization), Voxtral Mini Realtime 3 |
 | Final transcript | ElevenLabs Scribe v3, with diarization | Voxtral Small Transcribe 3, Voxtral Mini Transcribe 3, Deepgram Nova-3, Cohere Transcribe (GMK) |
 | Summary          | Gemini 3.8 Flash                       | Claude Sonnet 5.5, DeepSeek V4 Flash, Gemini 3.1 Flash Lite, GPT-5.4 mini                       |
 

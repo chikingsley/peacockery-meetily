@@ -22,6 +22,7 @@ export interface StopRecordingResult {
   filePath: string;
   durationSeconds: number;
   bytesWritten: number;
+  droppedFrames?: number;
 }
 
 export interface PackedSpeakerSegmentsResult {

@@ -17,7 +17,9 @@ use url::Url;
 
 use crate::artifact::{de_speaker, Artifact};
 use crate::catalog::ModelFamily;
-use crate::client::{ensure_crypto_provider, VoiceClient, HEADER_CLIENT_SESSION_ID};
+use crate::client::{
+    check, ensure_crypto_provider, VoiceClient, HEADER_CLIENT_SESSION_ID, JSON_TIMEOUT,
+};
 use crate::error::{Error, Result};
 
 /// Audio sample rate the app streams.
@@ -37,7 +39,7 @@ pub struct RealtimeOptions {
     pub sample_rate: u32,
     /// ISO-639-1 code; `None` or `"auto"` lets the provider detect.
     pub language: Option<String>,
-    /// Speaker labels on the stream (Scribe v3, Voxtral realtime 3, Deepgram). Rejected for Cohere.
+    /// Speaker labels on the stream (Scribe v3, Voxtral realtime 3, Deepgram, Cohere).
     pub diarize: bool,
     /// Voxtral realtime 3 only: 80–1200 or 2400 ms.
     pub target_streaming_delay_ms: Option<u32>,
@@ -88,12 +90,6 @@ impl RealtimeOptions {
             pairs.push(("language", lang.to_string()));
         }
         if self.diarize {
-            if family == ModelFamily::Cohere {
-                return Err(Error::Config(format!(
-                    "{} does not support live speaker labels",
-                    self.model
-                )));
-            }
             pairs.push(("diarize", "true".into()));
         }
         let terms = |list: &[String]| -> Vec<String> {
@@ -221,6 +217,9 @@ pub enum RealtimeEvent {
         error: SessionError,
         result: Option<Box<Artifact>>,
     },
+    SessionDiscarded {
+        session_id: String,
+    },
     Pong,
     /// Echo of a text frame the server did not understand as control.
     TextReceived(Value),
@@ -307,6 +306,9 @@ impl RealtimeEvent {
                     .unwrap_or_default(),
                 result: artifact(raw.get("result"))?,
             },
+            "session.discarded" => RealtimeEvent::SessionDiscarded {
+                session_id: str_field("session_id"),
+            },
             "pong" => RealtimeEvent::Pong,
             "text.received" => RealtimeEvent::TextReceived(raw),
             "event.received" => RealtimeEvent::EventReceived(raw),
@@ -327,13 +329,17 @@ pub enum RealtimeTerminal {
         error: SessionError,
         result: Option<Box<Artifact>>,
     },
+    Discarded {
+        session_id: String,
+    },
 }
 
 impl RealtimeTerminal {
     pub fn session_id(&self) -> &str {
         match self {
             RealtimeTerminal::Completed { session_id, .. }
-            | RealtimeTerminal::Failed { session_id, .. } => session_id,
+            | RealtimeTerminal::Failed { session_id, .. }
+            | RealtimeTerminal::Discarded { session_id } => session_id,
         }
     }
 
@@ -342,7 +348,43 @@ impl RealtimeTerminal {
         match self {
             RealtimeTerminal::Completed { result, .. } => Some(result),
             RealtimeTerminal::Failed { result, .. } => result.as_deref(),
+            RealtimeTerminal::Discarded { .. } => None,
         }
+    }
+}
+
+impl VoiceClient {
+    /// `DELETE /v1/realtime/sessions/{session_id}`: remove a discarded realtime session on the server.
+    /// Returns `Ok(true)` when the server confirms deletion (HTTP 204 or 200 with `deleted != false`).
+    pub async fn delete_realtime_session(&self, session_id: &str) -> Result<bool> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Config("session_id is empty".into()));
+        }
+        let mut url = self.url("v1/realtime/sessions")?;
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| Error::Config("cannot build realtime session delete url".into()))?;
+            segments.push(trimmed);
+        }
+        let response = self.api().delete(url).timeout(JSON_TIMEOUT).send().await?;
+        let response = check(response).await?;
+        if response.status().as_u16() == 204 {
+            return Ok(true);
+        }
+        let bytes = response.bytes().await?;
+        if bytes.is_empty() {
+            return Ok(true);
+        }
+        let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            let preview: String = String::from_utf8_lossy(&bytes).chars().take(300).collect();
+            Error::Decode(format!("{e}; body starts {preview:?}"))
+        })?;
+        Ok(value
+            .get("deleted")
+            .and_then(Value::as_bool)
+            .unwrap_or(true))
     }
 }
 
@@ -465,6 +507,9 @@ async fn read_loop(
                 error: error.clone(),
                 result: result.clone(),
             }),
+            RealtimeEvent::SessionDiscarded { session_id } => Some(RealtimeTerminal::Discarded {
+                session_id: session_id.clone(),
+            }),
             _ => None,
         };
         // A dropped receiver must not stop us from seeing the terminal event.
@@ -545,6 +590,9 @@ impl RealtimeSender {
             Some(Ok(RealtimeTerminal::Completed { .. })) => {
                 Error::RealtimeClosed("session already completed".into())
             }
+            Some(Ok(RealtimeTerminal::Discarded { .. })) => {
+                Error::RealtimeClosed("session already discarded".into())
+            }
             Some(Err(Error::RealtimeClosed(reason))) => Error::RealtimeClosed(reason.clone()),
             _ => ws_error(err),
         }
@@ -592,6 +640,45 @@ impl RealtimeSender {
                 .map_err(|_| {
                     Error::Timeout(format!(
                         "realtime finish exceeded {} s",
+                        timeout.as_secs_f32()
+                    ))
+                })?
+        };
+        let _ = tokio::time::timeout_at(deadline, self.sink.close()).await;
+        result
+    }
+
+    /// Send `{"type":"discard"}` and wait for `session.discarded` (or another terminal event).
+    /// A session that already ended returns its terminal outcome without sending anything.
+    pub async fn discard(mut self, timeout: Duration) -> Result<RealtimeTerminal> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let result = if let Some(ended) = self.ended.take() {
+            ended
+        } else {
+            let terminal = self
+                .terminal
+                .take()
+                .ok_or_else(|| Error::RealtimeClosed("reader stopped".into()))?;
+            let discarding = async {
+                let sent = self
+                    .sink
+                    .send(Message::Text(r#"{"type":"discard"}"#.into()))
+                    .await;
+                match terminal.await {
+                    Ok(Ok(done)) => Ok(done),
+                    outcome => match sent {
+                        Err(err) => Err(ws_error(err)),
+                        Ok(()) => outcome.unwrap_or_else(|_| {
+                            Err(Error::RealtimeClosed("reader stopped".into()))
+                        }),
+                    },
+                }
+            };
+            tokio::time::timeout_at(deadline, discarding)
+                .await
+                .map_err(|_| {
+                    Error::Timeout(format!(
+                        "realtime discard exceeded {} s",
                         timeout.as_secs_f32()
                     ))
                 })?
@@ -730,16 +817,19 @@ mod tests {
     }
 
     #[test]
-    fn diarize_rejected_where_it_fails() {
+    fn diarize_supported_across_live_models() {
         let mut v3 = RealtimeOptions::new("elevenlabs-scribe_v3");
         v3.diarize = true;
         assert!(keys(&v3).contains(&"diarize=true".to_string()));
-        let mut o = RealtimeOptions::new("cohere-transcribe");
-        o.diarize = true;
-        assert!(matches!(o.query_pairs(), Err(Error::Config(_))));
-        let mut o = RealtimeOptions::new("deepgram-nova-3");
-        o.diarize = true;
-        assert!(keys(&o).contains(&"diarize=true".to_string()));
+        let mut cohere = RealtimeOptions::new("cohere-transcribe");
+        cohere.diarize = true;
+        assert!(keys(&cohere).contains(&"diarize=true".to_string()));
+        let mut nano = RealtimeOptions::new("cohere-transcribe-nano");
+        nano.diarize = true;
+        assert!(keys(&nano).contains(&"diarize=true".to_string()));
+        let mut nova = RealtimeOptions::new("deepgram-nova-3");
+        nova.diarize = true;
+        assert!(keys(&nova).contains(&"diarize=true".to_string()));
         assert!(matches!(
             RealtimeOptions::new(" ").query_pairs(),
             Err(Error::Config(_))
@@ -893,5 +983,119 @@ mod tests {
             ws_error(tungstenite::Error::Http(Box::new(response))),
             Error::Unauthorized
         ));
+    }
+
+    #[tokio::test]
+    async fn discard_sends_discard_frame_and_returns_discarded_terminal() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+            let msg = ws.next().await.unwrap().unwrap();
+            let text = match msg {
+                Message::Text(t) => t.to_string(),
+                other => panic!("expected text discard frame, got {other:?}"),
+            };
+            assert_eq!(text, r#"{"type":"discard"}"#);
+            ws.send(Message::Text(
+                r#"{"type":"session.discarded","session_id":"rt_disc_42"}"#.into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.close(None).await;
+        });
+
+        let socket = TcpStream::connect(addr).await.unwrap();
+        let ws =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(socket), Role::Client, None)
+                .await;
+        let (sink, stream) = ws.split();
+        let (events_tx, mut events_rx) = mpsc::channel(16);
+        let (terminal_tx, terminal_rx) = oneshot::channel();
+        let reader = tokio::spawn(read_loop(stream, events_tx, terminal_tx));
+        let sender = RealtimeSender {
+            sink,
+            reader,
+            terminal: Some(terminal_rx),
+            ended: None,
+            bytes_sent: 0,
+        };
+
+        let terminal = sender.discard(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(
+            terminal,
+            RealtimeTerminal::Discarded {
+                session_id: "rt_disc_42".into()
+            }
+        );
+        assert_eq!(terminal.session_id(), "rt_disc_42");
+        assert!(terminal.result().is_none());
+
+        let event = events_rx.recv().await.unwrap();
+        assert_eq!(
+            event,
+            RealtimeEvent::SessionDiscarded {
+                session_id: "rt_disc_42".into()
+            }
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_realtime_session_calls_delete_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    "DELETE /v1/realtime/sessions/rt_prev_1 HTTP/1.1",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"deleted\":true}",
+                ),
+                (
+                    "DELETE /v1/realtime/sessions/rt_prev_2 HTTP/1.1",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"deleted\":false}",
+                ),
+                (
+                    "DELETE /v1/realtime/sessions/rt_prev_3 HTTP/1.1",
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+            ];
+            for (expected_line, response) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with(expected_line), "unexpected request: {req}");
+                assert!(
+                    req.to_ascii_lowercase()
+                        .contains("authorization: bearer pv_lab_test"),
+                    "missing auth header: {req}"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client =
+            VoiceClient::new(ClientConfig::new(format!("http://{addr}"), "pv_lab_test")).unwrap();
+
+        assert!(client.delete_realtime_session("rt_prev_1").await.unwrap());
+        assert!(!client.delete_realtime_session("rt_prev_2").await.unwrap());
+        assert!(client.delete_realtime_session("rt_prev_3").await.unwrap());
+        assert!(matches!(
+            client.delete_realtime_session("  ").await,
+            Err(Error::Config(_))
+        ));
+
+        server.await.unwrap();
     }
 }

@@ -202,6 +202,14 @@ impl LineBuilder {
             return out;
         }
         match (self.config.style, event) {
+            (_, RealtimeEvent::SessionDiscarded { .. }) => {
+                self.open = None;
+                self.interim_text.clear();
+                self.interim_start = None;
+                self.finished = true;
+                self.set_preview(None, "", &mut out);
+                return out;
+            }
             (_, RealtimeEvent::SessionCompleted { .. }) => {
                 // The provider's result holds only committed text: an uncommitted hypothesis
                 // at a clean end was dropped by the provider, so drop it here too.
@@ -532,6 +540,10 @@ mod tests {
         );
         assert_eq!(
             LineStyle::for_model("cohere-transcribe"),
+            LineStyle::Interim
+        );
+        assert_eq!(
+            LineStyle::for_model("cohere-transcribe-nano"),
             LineStyle::Interim
         );
         assert_eq!(

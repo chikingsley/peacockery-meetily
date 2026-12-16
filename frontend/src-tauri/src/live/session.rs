@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use log::{info, warn};
 use peacockery_voice::{
-    Channel, Error, LineBuilder, LineBuilderConfig, RealtimeEvent, RealtimeOptions, RealtimeSender,
-    RealtimeSession, RealtimeTerminal, SpeakerLabels, FRAME_SAMPLES,
+    CancellationToken, Channel, Error, LineBuilder, LineBuilderConfig, RealtimeEvent,
+    RealtimeOptions, RealtimeSender, RealtimeSession, RealtimeTerminal, SpeakerLabels,
+    FRAME_SAMPLES,
 };
 use tokio::sync::mpsc;
 
@@ -28,6 +29,8 @@ const STABLE_SESSION: Duration = Duration::from_secs(30);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(18);
 /// Time to collect a broken session's terminal event before reconnecting.
 const ABANDON_TIMEOUT: Duration = Duration::from_secs(2);
+/// Time to wait for `session.discarded` during cooperative discard.
+const DISCARD_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 static SILENCE: [i16; FRAME_SAMPLES] = [0; FRAME_SAMPLES];
 
@@ -67,12 +70,14 @@ impl Input {
         frame
     }
 
-    /// Sleep `delay` while buffering. False when the input closed meanwhile.
-    async fn wait(&mut self, delay: Duration) -> bool {
+    /// Sleep `delay` while buffering. False when the input closed or discard was requested meanwhile.
+    async fn wait(&mut self, delay: Duration, discard: &CancellationToken) -> bool {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         while self.open {
             tokio::select! {
+                biased;
+                _ = discard.cancelled() => return false,
                 _ = &mut sleep => return true,
                 frame = self.recv() => if let Some(frame) = frame { self.backlog.push(frame) },
             }
@@ -85,6 +90,8 @@ impl Input {
 enum Ended {
     /// Input closed and the session finished: done.
     Stopped,
+    /// Cooperative discard requested or confirmed by server: exit without reconnecting.
+    Discarded,
     /// The session broke while recording: reconnect.
     Lost(Error),
 }
@@ -113,12 +120,17 @@ pub(super) async fn run(shared: Arc<Shared>, channel: Channel, rx: mpsc::Receive
     let mut state = LiveState::Connecting;
     let mut message = None;
     loop {
+        if shared.is_discarding() {
+            return;
+        }
         shared.status_model(channel, state, message.take(), &model);
         let connected = {
             let connect = connect(&shared, &model);
             tokio::pin!(connect);
             loop {
                 tokio::select! {
+                    biased;
+                    _ = shared.discard.cancelled() => return,
                     result = &mut connect => break result,
                     frame = input.recv(), if input.open => if let Some(frame) = frame { input.backlog.push(frame) },
                 }
@@ -126,6 +138,10 @@ pub(super) async fn run(shared: Arc<Shared>, channel: Channel, rx: mpsc::Receive
         };
         let error = match connected {
             Ok((sender, events)) => {
+                if shared.is_discarding() {
+                    let _ = discard(&shared, channel, sender, events).await;
+                    return;
+                }
                 shared.status_model(channel, LiveState::Live, None, &model);
                 let up = Instant::now();
                 match stream(&shared, channel, &model, sender, events, &mut input).await {
@@ -133,7 +149,13 @@ pub(super) async fn run(shared: Arc<Shared>, channel: Channel, rx: mpsc::Receive
                         shared.status_model(channel, LiveState::Closed, None, &model);
                         return;
                     }
+                    Ended::Discarded => {
+                        return;
+                    }
                     Ended::Lost(error) => {
+                        if shared.is_discarding() {
+                            return;
+                        }
                         // Audio the provider had not committed is gone.
                         shared.mark_incomplete(
                             Some(channel),
@@ -146,10 +168,18 @@ pub(super) async fn run(shared: Arc<Shared>, channel: Channel, rx: mpsc::Receive
                     }
                 }
             }
-            Err(error) => error,
+            Err(error) => {
+                if shared.is_discarding() {
+                    return;
+                }
+                error
+            }
         };
         failures += 1;
         let reason = describe_error(&error);
+        if shared.is_discarding() {
+            return;
+        }
         if !input.open {
             shared.mark_incomplete(Some(channel), &format!("stopped while failing: {reason}"));
             shared.status_model(channel, LiveState::Closed, Some(reason), &model);
@@ -173,8 +203,13 @@ pub(super) async fn run(shared: Arc<Shared>, channel: Channel, rx: mpsc::Receive
             );
             shared.status_model(channel, LiveState::Failed, Some(reason), &model);
             // Keep draining so the pipeline never sees a full channel.
-            while input.recv().await.is_some() {}
-            return;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shared.discard.cancelled() => return,
+                    frame = input.recv() => if frame.is_none() { return; },
+                }
+            }
         }
         let delay = BACKOFF_SECONDS[failures - 1];
         warn!(
@@ -184,10 +219,16 @@ pub(super) async fn run(shared: Arc<Shared>, channel: Channel, rx: mpsc::Receive
         shared.status_model(
             channel,
             LiveState::Reconnecting,
-            Some(format!("{} — retrying in {} s", reason, delay)),
+            Some(format!("{} - retrying in {} s", reason, delay)),
             &model,
         );
-        if !input.wait(Duration::from_secs(delay)).await {
+        if !input
+            .wait(Duration::from_secs(delay), &shared.discard)
+            .await
+        {
+            if shared.is_discarding() {
+                return;
+            }
             shared.mark_incomplete(Some(channel), "stopped while waiting to reconnect");
             shared.status_model(channel, LiveState::Closed, None, &model);
             return;
@@ -242,11 +283,15 @@ fn note_event(shared: &Shared, event: &RealtimeEvent) {
         RealtimeEvent::SessionStarted { session_id, .. }
         | RealtimeEvent::SessionCompleted { session_id, .. }
         | RealtimeEvent::SessionFailed { session_id, .. } => shared.add_session_id(session_id),
+        RealtimeEvent::SessionDiscarded { session_id } => {
+            shared.add_session_id(session_id);
+            shared.mark_session_discarded(session_id);
+        }
         _ => {}
     }
 }
 
-/// Stream until the input closes (then finish cleanly) or the session breaks.
+/// Stream until the input closes (then finish cleanly), discard is requested, or the session breaks.
 async fn stream(
     shared: &Shared,
     channel: Channel,
@@ -255,6 +300,9 @@ async fn stream(
     mut events: mpsc::Receiver<RealtimeEvent>,
     input: &mut Input,
 ) -> Ended {
+    if shared.is_discarding() {
+        return discard(shared, channel, sender, events).await;
+    }
     let offset = input
         .backlog
         .frames
@@ -274,13 +322,22 @@ async fn stream(
         input.backlog.dropped = 0;
     }
     while let Some(frame) = input.backlog.frames.front() {
+        if shared.is_discarding() {
+            return discard(shared, channel, sender, events).await;
+        }
         if let Err(error) = sender.send_pcm(&frame.samples).await {
+            if shared.is_discarding() {
+                return discard(shared, channel, sender, events).await;
+            }
             return lose(shared, sender, events, builder, sent, error).await;
         }
         sent = frame.end;
         input.backlog.frames.pop_front();
     }
     if !input.open {
+        if shared.is_discarding() {
+            return discard(shared, channel, sender, events).await;
+        }
         return finish(shared, channel, sender, events, builder, sent).await;
     }
 
@@ -289,22 +346,43 @@ async fn stream(
     let mut last_frame = Instant::now();
     loop {
         tokio::select! {
+            biased;
+            _ = shared.discard.cancelled() => {
+                return discard(shared, channel, sender, events).await;
+            }
             frame = input.recv() => match frame {
                 Some(frame) => {
                     if let Err(error) = sender.send_pcm(&frame.samples).await {
+                        if shared.is_discarding() {
+                            return discard(shared, channel, sender, events).await;
+                        }
                         input.backlog.push(frame);
                         return lose(shared, sender, events, builder, sent, error).await;
                     }
                     sent = frame.end;
                     last_frame = Instant::now();
                 }
-                None => return finish(shared, channel, sender, events, builder, sent).await,
+                None => {
+                    if shared.is_discarding() {
+                        return discard(shared, channel, sender, events).await;
+                    }
+                    return finish(shared, channel, sender, events, builder, sent).await;
+                }
             },
             event = events.recv() => match event {
                 Some(event) => {
                     note_event(shared, &event);
+                    if shared.is_discarding() {
+                        return discard(shared, channel, sender, events).await;
+                    }
                     shared.apply(builder.on_event(&event, sent));
                     match event {
+                        RealtimeEvent::SessionDiscarded { session_id } => {
+                            shared.add_session_id(&session_id);
+                            shared.mark_session_discarded(&session_id);
+                            let _ = sender.discard(DISCARD_ACK_TIMEOUT).await;
+                            return Ended::Discarded;
+                        }
                         RealtimeEvent::SessionFailed { error, .. } => {
                             let error = Error::SessionFailed { code: error.code, message: error.message, retryable: error.retryable };
                             let _ = sender.finish(ABANDON_TIMEOUT).await;
@@ -318,8 +396,16 @@ async fn stream(
                     }
                 }
                 None => {
+                    if shared.is_discarding() {
+                        return discard(shared, channel, sender, events).await;
+                    }
                     shared.apply(builder.finish(sent));
                     let error = match sender.finish(ABANDON_TIMEOUT).await {
+                        Ok(RealtimeTerminal::Discarded { session_id }) => {
+                            shared.add_session_id(&session_id);
+                            shared.mark_session_discarded(&session_id);
+                            return Ended::Discarded;
+                        }
                         Ok(_) => Error::RealtimeClosed("the server ended the session".into()),
                         Err(error) => error,
                     };
@@ -331,12 +417,65 @@ async fn stream(
                 if last_frame.elapsed() >= KEEPALIVE_AFTER {
                     // Silence does not advance the recording clock (`sent`).
                     if let Err(error) = sender.send_pcm(&SILENCE).await {
+                        if shared.is_discarding() {
+                            return discard(shared, channel, sender, events).await;
+                        }
                         return lose(shared, sender, events, builder, sent, error).await;
                     }
                 }
             }
         }
     }
+}
+
+/// Send `{"type":"discard"}` on the active WebSocket and await bounded server confirmation.
+async fn discard(
+    shared: &Shared,
+    channel: Channel,
+    sender: RealtimeSender,
+    mut events: mpsc::Receiver<RealtimeEvent>,
+) -> Ended {
+    let discarding = sender.discard(DISCARD_ACK_TIMEOUT);
+    tokio::pin!(discarding);
+    let mut events_open = true;
+    let outcome = loop {
+        tokio::select! {
+            outcome = &mut discarding => break outcome,
+            event = events.recv(), if events_open => match event {
+                Some(event) => note_event(shared, &event),
+                None => events_open = false,
+            },
+        }
+    };
+    while let Ok(event) = events.try_recv() {
+        note_event(shared, &event);
+    }
+    match outcome {
+        Ok(RealtimeTerminal::Discarded { session_id }) => {
+            shared.add_session_id(&session_id);
+            shared.mark_session_discarded(&session_id);
+            info!(
+                "Live {:?} session {} discarded cooperatively",
+                channel, session_id
+            );
+        }
+        Ok(RealtimeTerminal::Completed { session_id, .. })
+        | Ok(RealtimeTerminal::Failed { session_id, .. }) => {
+            shared.add_session_id(&session_id);
+            warn!(
+                "Live {:?} session {} ended without session.discarded during discard",
+                channel, session_id
+            );
+        }
+        Err(err) => {
+            warn!(
+                "Live {:?} cooperative discard did not receive ack: {}",
+                channel,
+                describe_error(&err)
+            );
+        }
+    }
+    Ended::Discarded
 }
 
 /// A send failed: keep what the provider already said, then report the failure.
@@ -404,6 +543,11 @@ async fn finish(
                     session_id, error.message, error.code
                 ),
             );
+        }
+        Ok(RealtimeTerminal::Discarded { session_id }) => {
+            shared.add_session_id(session_id);
+            shared.mark_session_discarded(session_id);
+            info!("Live session {} discarded", session_id);
         }
         Err(e) => shared.mark_incomplete(
             Some(channel),

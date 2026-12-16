@@ -50,6 +50,23 @@ describe("voiceprint-policy", () => {
     expect(isGenericSpeakerLabel("Chi Ejimofor")).toBe(false);
     expect(canonicalPersonName("Luke Lee (CicaHuntek)")).toBe("Luke Lee");
     expect(canonicalPersonName("Chi", "Chi Ejimofor")).toBe("Chi Ejimofor");
+    expect(canonicalPersonName("Chi Ejimofor", "Chi")).toBe("Chi Ejimofor");
+    expect(canonicalPersonName("Chibuzor Ejimofor", "Chi")).toBe(
+      "Chi Ejimofor"
+    );
+    expect(
+      canonicalPersonName("Chibuzor Ejimofor (Cicahuntek)", "Chi")
+    ).toBe("Chi Ejimofor");
+    expect(canonicalPersonName("Chi Ejimofor", "Me")).toBe("Chi Ejimofor");
+    expect(canonicalPersonName("Chi Ejimofor", null)).toBe("Chi Ejimofor");
+    expect(canonicalPersonName("Chibuzor Ejimofor", null)).toBe("Chi Ejimofor");
+    expect(canonicalPersonName("Chi", "Me")).toBe("Chi Ejimofor");
+    expect(canonicalPersonName("Chi", null)).toBe("Chi Ejimofor");
+    expect(canonicalPersonName("Chibuzor", null)).toBe("Chi Ejimofor");
+    expect(canonicalPersonName("Simon", "Me")).toBe("Chi Ejimofor");
+    expect(canonicalPersonName("Simon Peacocks", null)).toBe("Chi Ejimofor");
+    expect(canonicalPersonName("Archie Chen", "Chi")).toBe("Archie Chen");
+    expect(canonicalPersonName("Chi", "Archie Chen")).toBe("Chi Ejimofor");
     expect(canonicalPersonName("Voicemail")).toBeNull();
   });
 

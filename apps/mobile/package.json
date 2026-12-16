@@ -5,7 +5,11 @@
   "private": true,
   "scripts": {
     "start": "expo start",
+    "start:dev-local": "MEETILY_INCLUDE_DEV_SEED=1 expo start",
     "android": "expo run:android",
+    "android:dev-local": "MEETILY_INCLUDE_DEV_SEED=1 expo run:android",
+    "build:android:dev-local": "MEETILY_LOCAL_SIDELOAD_SEED=1 expo run:android --variant release",
+    "build:android:release": "MEETILY_PRODUCTION_BUILD=1 expo run:android --variant release",
     "ios": "expo run:ios",
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",

@@ -121,6 +121,7 @@ export async function identifyMeetingSpeakers(params: {
   isLiveProbe: boolean;
   alreadyProbedTiers?: Map<string, number>;
   selfCanonical?: string | null;
+  shouldPersist?: () => boolean;
 }): Promise<IdentifySpeakersResult> {
   const {
     client,
@@ -130,6 +131,7 @@ export async function identifyMeetingSpeakers(params: {
     isLiveProbe,
     alreadyProbedTiers,
     selfCanonical,
+    shouldPersist,
   } = params;
 
   const gallery = await buildActiveGallery(selfCanonical);
@@ -143,6 +145,9 @@ export async function identifyMeetingSpeakers(params: {
     packSegments: (segmentsBySpeaker) =>
       packSpeakerSegmentsWavBase64(audioPath, segmentsBySpeaker),
     onAutoNamed: async (speaker, matched) => {
+      if (shouldPersist && !shouldPersist()) {
+        return;
+      }
       await renameSpeakerInMeeting(meetingId, speaker, matched);
     },
   });
@@ -163,9 +168,21 @@ export async function passivelyEnrollSpeaker(params: {
     "speaker" | "transcript" | "audio_start_time" | "audio_end_time"
   >[];
   selfCanonical?: string | null;
+  shouldPersist?: () => boolean;
 }): Promise<{ enrolled: boolean; speechSeconds: number }> {
-  const { client, meetingId, audioPath, speakerName, rows, selfCanonical } =
-    params;
+  const {
+    client,
+    meetingId,
+    audioPath,
+    speakerName,
+    rows,
+    selfCanonical,
+    shouldPersist,
+  } = params;
+
+  if (shouldPersist && !shouldPersist()) {
+    return { enrolled: false, speechSeconds: 0 };
+  }
 
   const canonical = canonicalPersonName(speakerName, selfCanonical);
   if (!canonical) {
@@ -185,6 +202,10 @@ export async function passivelyEnrollSpeaker(params: {
     return { enrolled: false, speechSeconds: cleanTotal };
   }
 
+  if (shouldPersist && !shouldPersist()) {
+    return { enrolled: false, speechSeconds: 0 };
+  }
+
   const strided = selectStridedSegments(speakerSegs, MAX_ENROLL_SPEECH_S);
   const packed = await packSpeakerSegmentsWavBase64(audioPath, {
     [canonical]: strided,
@@ -194,11 +215,19 @@ export async function passivelyEnrollSpeaker(params: {
     return { enrolled: false, speechSeconds: 0 };
   }
 
+  if (shouldPersist && !shouldPersist()) {
+    return { enrolled: false, speechSeconds: 0 };
+  }
+
   const created = await client.createVoiceprint({
     audio_base64: packed.wavBase64,
     segments: remappedSegs,
     max_speech_seconds: MAX_ENROLL_SPEECH_S,
   });
+
+  if (shouldPersist && !shouldPersist()) {
+    return { enrolled: false, speechSeconds: 0 };
+  }
 
   await upsertLocalVoiceprint({
     speakerName: canonical,

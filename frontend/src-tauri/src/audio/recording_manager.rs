@@ -253,12 +253,12 @@ impl RecordingManager {
         }
     }
 
-    /// Stop capture, close the open journal handle without saving, and abort live sessions
-    /// immediately so the meeting row and folder can be deleted cleanly.
+    /// Stop capture, close the open journal handle without saving, and cooperatively discard
+    /// live sessions before deleting the meeting row and folder cleanly.
     pub async fn stop_and_discard(&mut self) {
         self.state.clear_error_callback();
         if let Some(live) = self.live.as_ref() {
-            live.detach_display();
+            live.request_discard();
         }
         self.device_monitor.stop_monitoring().await;
         self.state.begin_discarding();

@@ -473,6 +473,7 @@ export default function MeetingDetailScreen() {
           text={item.transcript}
           mode={settings.captionTranslationMode}
           client={voiceClient}
+          meetingId={meeting.id}
         />
       </Pressable>
     );

@@ -56,8 +56,9 @@ Model allow-lists (labels shown in the UI; availability = present in `GET /v1/mo
 | ------- | -------------------------------------------- | ------------------------------------------------------------------------------------- |
 | live    | `elevenlabs-scribe_v3`                       | Scribe v3 Live (via Superwhisper) – default; live speaker labels                      |
 | live    | `deepgram-nova-3`                            | Deepgram Nova (via Superwhisper) – automatic fallback; lowest latency, speaker labels |
-| live    | `mistral-voxtral-mini-transcribe-realtime-3` | Voxtral Mini Realtime 3 – more accurate, live speaker labels                          |
-| live    | `cohere-transcribe`                          | Cohere Transcribe (self-hosted on GMK) – free, may be offline                         |
+| live    | `mistral-voxtral-mini-transcribe-realtime-3` | Voxtral Mini Realtime 3 – more accurate, live speaker labels                                         |
+| live    | `cohere-transcribe-nano`                     | Cohere Transcribe 2 Nano (self-hosted on GMK) – fastest free live captions, live speaker labels      |
+| live    | `cohere-transcribe`                          | Cohere Transcribe 2.0 (self-hosted on GMK) – free, live speaker labels, may be offline               |
 | final   | `elevenlabs-scribe_v3`                       | Scribe v3 – default; diarization and word timestamps                                  |
 | final   | `mistral-voxtral-small-transcribe-3`         | Voxtral Small Transcribe 3 – top overall WER; segment timestamps                      |
 | final   | `mistral-voxtral-mini-transcribe-3`          | Voxtral Mini Transcribe 3                                                             |
@@ -72,7 +73,7 @@ Model allow-lists (labels shown in the UI; availability = present in `GET /v1/mo
 ## 3. Peacockery Voice API facts (verified live 2026-11-09)
 
 - Auth `Authorization: Bearer <pv_lab_…>`; lab keys only work on the lab host. Optional headers: `X-Peacockery-App-ID: peacockery-meetily`, `X-Peacockery-App-Version`, `X-Peacockery-Platform: windows`, `X-Peacockery-Installation-ID` (uuid persisted in the settings store), `X-Peacockery-Client-Session-ID` (meeting id).
-- Realtime: `wss://<host>/v1/realtime?model=<routes.realtime.model>&encoding=linear16&sample_rate=16000&language=en[&diarize=true][&target_streaming_delay_ms=480][&keyterm=..][&context_bias=..]`. Binary frames = mono s16le PCM, send 100 ms (3200 bytes) frames continuously (silence too; never gate). Close with text `{"type":"close"}` and wait for `session.completed` / `session.failed` (≤ 20 s). Unknown query params → HTTP 400. `context_bias`/`target_streaming_delay_ms`/`turn_detection` are Voxtral-3-only. `keyterm` is for Deepgram/Scribe routes.
+- Realtime: `wss://<host>/v1/realtime?model=<routes.realtime.model>&encoding=linear16&sample_rate=16000&language=en[&diarize=true][&target_streaming_delay_ms=480][&keyterm=..][&context_bias=..]`. Binary frames = mono s16le PCM, send 100 ms (3200 bytes) frames continuously (silence too; never gate). Close with text `{"type":"close"}` and wait for `session.completed` / `session.failed` (≤ 20 s). Cooperative discard sends `{"type":"discard"}` (awaiting `session.discarded`) and cleans up any unconfirmed or prior reconnected sessions via `DELETE /v1/realtime/sessions/{session_id}`. Unknown query params → HTTP 400. `context_bias`/`target_streaming_delay_ms`/`turn_detection` are Voxtral-3-only. `keyterm` is for Deepgram/Scribe routes.
 - Observed event behaviour per model (fixtures in `crates/peacockery-voice/tests/fixtures/`):
   - Voxtral realtime 3, no diarize: only `transcript.delta` word fragments (append verbatim), no committed events.
   - Voxtral realtime 3, `diarize=true`: only `transcript.committed` fragments, each `segments[0].speaker` = `speaker_N`, times null.
@@ -111,8 +112,8 @@ Model allow-lists (labels shown in the UI; availability = present in `GET /v1/mo
 - interim-style models (Nova, Scribe, Cohere): `interim` → preview text; `committed` → final line (times from segments when present, else from the recording clock).
 - fragment-style models (Voxtral): fragments (delta or diarized committed) are appended to the open line; a line is finalized when (a) the speaker changes, (b) it ends with `.?!` and is ≥ 6 s or ≥ 18 words, (c) no fragment arrived for 1.5 s, (d) it reaches 30 s, or (e) the session ends.
 - Times: the builder is told the current recording time of audio sent; a fragment's audio time ≈ sent_time − streaming_delay (0.5 s default). Line start = first fragment time, end = last fragment time.
-- Diarization is requested for Scribe v3, Voxtral realtime 3 and the Nova-3 fallback (`diarize_for_model`), on every session.
-- Speaker for a line: split microphone with diarization → `Local speaker 1/2/…`; split system with diarization → `them_label 1/2/…`; mixed with diarization → `Speaker 1/2/…`. A model without live diarization (Cohere) labels split lines `me_label` / `them_label` and leaves mixed lines unlabelled. A shared microphone never establishes a single person.
+- Diarization is requested for Scribe v3, Cohere Transcribe 2 Nano, Cohere Transcribe 2.0, Voxtral realtime 3, and the Nova-3 fallback (`diarize_for_model`), on every session.
+- Speaker for a line: split microphone with diarization → `Local speaker 1/2/…`; split system with diarization → `them_label 1/2/…`; mixed with diarization → `Speaker 1/2/…`. A model without live diarization labels split lines `me_label` / `them_label` and leaves mixed lines unlabelled. A shared microphone never establishes a single person.
 
 ### Scribe v3 live delivery
 

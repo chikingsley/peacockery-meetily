@@ -177,6 +177,19 @@ pub fn is_generic_speaker_label(label: &str) -> bool {
     })
 }
 
+const CHI_ALIASES: &[&str] = &[
+    "chi",
+    "chi ejimofor",
+    "chibuzor",
+    "chibuzor ejimofor",
+    "simon",
+    "simon peacocks",
+];
+
+fn is_chi_alias(lowered: &str) -> bool {
+    CHI_ALIASES.contains(&lowered)
+}
+
 /// Normalize a raw display name into a canonical person name suitable for voiceprint grouping.
 /// Returns `None` for generic labels or non-human audio (voicemails, screen readers).
 pub fn canonical_person_name(raw: &str, self_canonical: Option<&str>) -> Option<String> {
@@ -195,18 +208,29 @@ pub fn canonical_person_name(raw: &str, self_canonical: Option<&str>) -> Option<
     {
         return None;
     }
-    if let Some(self_name) = self_canonical {
-        let self_low = self_name.trim().to_lowercase();
-        let self_first = self_low.split_whitespace().next().unwrap_or("");
-        if !self_low.is_empty()
-            && (lowered == self_low
+    if is_chi_alias(&lowered) {
+        return Some("Chi Ejimofor".to_string());
+    }
+    if let Some(raw_self) = self_canonical {
+        let self_name = company_suffix_re()
+            .replace(raw_self.trim(), "")
+            .trim()
+            .to_string();
+        let self_low = self_name.to_lowercase();
+        if !self_low.is_empty() && !is_generic_speaker_label(&self_name) {
+            let resolved_self = if is_chi_alias(&self_low) {
+                "Chi Ejimofor".to_string()
+            } else {
+                self_name
+            };
+            let resolved_self_low = resolved_self.to_lowercase();
+            let self_first = resolved_self_low.split_whitespace().next().unwrap_or("");
+            if lowered == self_low
+                || lowered == resolved_self_low
                 || (!self_first.is_empty() && lowered == self_first)
-                || (matches!(
-                    lowered.as_str(),
-                    "chi" | "chi ejimofor" | "chibuzor ejimofor"
-                ) && (self_low.contains("chi") || self_low.contains("ejimofor"))))
-        {
-            return Some(self_name.trim().to_string());
+            {
+                return Some(resolved_self);
+            }
         }
     }
     Some(stripped)
@@ -1816,6 +1840,58 @@ mod tests {
         );
         assert_eq!(
             canonical_person_name("Chi", Some("Chi Ejimofor")),
+            Some("Chi Ejimofor".into())
+        );
+        assert_eq!(
+            canonical_person_name("Chi Ejimofor", Some("Chi")),
+            Some("Chi Ejimofor".into())
+        );
+        assert_eq!(
+            canonical_person_name("Chibuzor Ejimofor", Some("Chi")),
+            Some("Chi Ejimofor".into())
+        );
+        assert_eq!(
+            canonical_person_name("Chibuzor Ejimofor (Cicahuntek)", Some("Chi")),
+            Some("Chi Ejimofor".into())
+        );
+        assert_eq!(
+            canonical_person_name("Chi Ejimofor", Some("Me")),
+            Some("Chi Ejimofor".into())
+        );
+        assert_eq!(
+            canonical_person_name("Chi Ejimofor", None),
+            Some("Chi Ejimofor".into())
+        );
+        assert_eq!(
+            canonical_person_name("Chibuzor Ejimofor", None),
+            Some("Chi Ejimofor".into())
+        );
+        assert_eq!(
+            canonical_person_name("Chi", Some("Me")),
+            Some("Chi Ejimofor".into())
+        );
+        assert_eq!(
+            canonical_person_name("Chi", None),
+            Some("Chi Ejimofor".into())
+        );
+        assert_eq!(
+            canonical_person_name("Chibuzor", None),
+            Some("Chi Ejimofor".into())
+        );
+        assert_eq!(
+            canonical_person_name("Simon", Some("Me")),
+            Some("Chi Ejimofor".into())
+        );
+        assert_eq!(
+            canonical_person_name("Simon Peacocks", None),
+            Some("Chi Ejimofor".into())
+        );
+        assert_eq!(
+            canonical_person_name("Archie Chen", Some("Chi")),
+            Some("Archie Chen".into())
+        );
+        assert_eq!(
+            canonical_person_name("Chi", Some("Archie Chen")),
             Some("Chi Ejimofor".into())
         );
         assert_eq!(

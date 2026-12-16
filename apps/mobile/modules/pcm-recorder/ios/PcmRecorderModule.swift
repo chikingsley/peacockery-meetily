@@ -19,9 +19,13 @@ public final class PcmRecorderModule: Module {
   private var activeFilePath: String?
   private var running: Bool = false
   private var paused: Bool = false
+  private var captureGeneration: UInt64 = 0
+  private var writerGeneration: UInt64 = 0
   private var bytesWritten: UInt64 = 0
+  private var writeErrorReported: Bool = false
   private var seq: Int = 0
   private var pendingPcm = Data()
+  private var pausedAccumBytes: Int = 0
   private var decimator = Decimator3x()
 
   public func definition() -> ModuleDefinition {
@@ -37,6 +41,8 @@ public final class PcmRecorderModule: Module {
       self.lock.lock()
       if self.running {
         self.paused = true
+        self.pendingPcm.removeAll(keepingCapacity: true)
+        self.pausedAccumBytes = 0
         self.decimator.reset()
       }
       self.lock.unlock()
@@ -46,6 +52,9 @@ public final class PcmRecorderModule: Module {
       self.lock.lock()
       if self.running {
         self.paused = false
+        self.pendingPcm.removeAll(keepingCapacity: true)
+        self.pausedAccumBytes = 0
+        self.decimator.reset()
       }
       self.lock.unlock()
     }
@@ -127,16 +136,24 @@ public final class PcmRecorderModule: Module {
     }
 
     lock.lock()
+    captureGeneration &+= 1
+    let tapGeneration = captureGeneration
     engine = audioEngine
     fileHandle = handle
     activeFilePath = cleanPath
     bytesWritten = 0
     seq = 0
     pendingPcm.removeAll(keepingCapacity: true)
+    pausedAccumBytes = 0
     decimator.reset()
     paused = false
     running = true
     lock.unlock()
+
+    writerQueue.sync {
+      self.writerGeneration = tapGeneration
+      self.writeErrorReported = false
+    }
 
     let silenceB64 = Data(count: streamFrameBytes).base64EncodedString()
 
@@ -144,10 +161,9 @@ public final class PcmRecorderModule: Module {
       guard let self = self else { return }
 
       self.lock.lock()
-      let isRunning = self.running
-      let isPaused = self.paused
+      let isActive = self.running && self.captureGeneration == tapGeneration
       self.lock.unlock()
-      if !isRunning { return }
+      if !isActive { return }
 
       let ratio = self.captureSampleRate / max(1.0, inputFormat.sampleRate)
       let outCapacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 64
@@ -177,23 +193,29 @@ public final class PcmRecorderModule: Module {
       let chunk = Data(bytes: int16Ptr, count: byteCount)
 
       self.lock.lock()
-      if !self.running {
+      if !self.running || self.captureGeneration != tapGeneration {
         self.lock.unlock()
         return
       }
-      self.pendingPcm.append(chunk)
+      let currentlyPaused = self.paused
       var framesToEmit: [(Data, Double, Bool, Double, Int)] = []
       var framesToWrite: [Data] = []
       let currentHandle = self.fileHandle
 
-      while self.pendingPcm.count >= self.captureFrameBytes {
-        let frame48k = self.pendingPcm.subdata(in: 0..<self.captureFrameBytes)
-        self.pendingPcm.removeSubrange(0..<self.captureFrameBytes)
-        self.seq += 1
-        if isPaused {
+      if currentlyPaused {
+        self.pausedAccumBytes += chunk.count
+        while self.pausedAccumBytes >= self.captureFrameBytes {
+          self.pausedAccumBytes -= self.captureFrameBytes
+          self.seq += 1
           let recSecs = Double(self.bytesWritten) / self.fileBytesPerSecond
           framesToEmit.append((Data(), 0.0, true, recSecs, self.seq))
-        } else {
+        }
+      } else {
+        self.pendingPcm.append(chunk)
+        while self.pendingPcm.count >= self.captureFrameBytes {
+          let frame48k = self.pendingPcm.subdata(in: 0..<self.captureFrameBytes)
+          self.pendingPcm.removeSubrange(0..<self.captureFrameBytes)
+          self.seq += 1
           framesToWrite.append(frame48k)
           self.bytesWritten += UInt64(self.captureFrameBytes)
           let recSecs = Double(self.bytesWritten) / self.fileBytesPerSecond
@@ -206,8 +228,19 @@ public final class PcmRecorderModule: Module {
 
       if !framesToWrite.isEmpty, let fh = currentHandle {
         self.writerQueue.async {
+          guard self.writerGeneration == tapGeneration else { return }
           for f in framesToWrite {
-            fh.write(f)
+            do {
+              try fh.write(contentsOf: f)
+            } catch {
+              if !self.writeErrorReported {
+                self.writeErrorReported = true
+                self.sendEvent("onRecorderError", [
+                  "message": "Audio disk write failed: \(error.localizedDescription)"
+                ])
+              }
+              break
+            }
           }
         }
       }
@@ -238,14 +271,15 @@ public final class PcmRecorderModule: Module {
     let wasRunning = running
     running = false
     paused = false
+    captureGeneration &+= 1
     let audioEngine = engine
     engine = nil
     let handle = fileHandle
     fileHandle = nil
     let finalPath = activeFilePath ?? ""
     activeFilePath = nil
-    let finalBytes = bytesWritten
     pendingPcm.removeAll()
+    pausedAccumBytes = 0
     decimator.reset()
     lock.unlock()
 
@@ -254,12 +288,20 @@ public final class PcmRecorderModule: Module {
       audioEngine.stop()
     }
 
-    writerQueue.sync {}
+    writerQueue.sync {
+      self.writerGeneration &+= 1
+    }
 
+    var verifiedBytes: UInt64 = 0
     if let handle = handle {
       if !discardFile && wasRunning {
-        handle.seek(toFileOffset: 0)
-        handle.write(buildWavHeader(dataBytes: finalBytes, sampleRate: UInt32(captureSampleRate), channels: 1))
+        let fileLen = handle.seekToEndOfFile()
+        let rawDataBytes = fileLen > wavHeaderBytes ? (fileLen - wavHeaderBytes) : 0
+        verifiedBytes = rawDataBytes - (rawDataBytes % 2)
+        try? handle.seek(toOffset: 0)
+        try? handle.write(
+          contentsOf: buildWavHeader(dataBytes: verifiedBytes, sampleRate: UInt32(captureSampleRate), channels: 1)
+        )
         try? handle.synchronize()
       }
       handle.closeFile()
@@ -273,8 +315,9 @@ public final class PcmRecorderModule: Module {
 
     return [
       "filePath": discardFile ? "" : finalPath,
-      "durationSeconds": Double(finalBytes) / fileBytesPerSecond,
-      "bytesWritten": Int(finalBytes)
+      "durationSeconds": Double(verifiedBytes) / fileBytesPerSecond,
+      "bytesWritten": Int(verifiedBytes),
+      "droppedFrames": 0
     ]
   }
 

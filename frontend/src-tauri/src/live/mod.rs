@@ -11,13 +11,16 @@
 mod session;
 pub mod taps;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use log::{info, warn};
-use peacockery_voice::{Channel, LineUpdate, LiveMode, ModelFamily, VoiceClient};
+use peacockery_voice::{
+    CancellationToken, Channel, LineUpdate, LiveMode, ModelFamily, VoiceClient,
+};
 use serde::Serialize;
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, Runtime};
@@ -32,6 +35,8 @@ pub use taps::{LiveFrame, LiveTaps};
 
 /// All sessions together get this long to finish at stop.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Cooperative discard acknowledgement budget across live channels before aborting stragglers.
+pub const DISCARD_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What the live sessions of one recording use.
 #[derive(Debug, Clone)]
@@ -80,8 +85,10 @@ impl LiveConfig {
 /// Live models that separate voices; every channel of such a model is diarized, a shared
 /// room microphone included.
 pub fn diarize_for_model(model: &str) -> bool {
-    ModelFamily::of(model) == ModelFamily::VoxtralRealtime3
-        || matches!(model, "elevenlabs-scribe_v3" | "deepgram-nova-3")
+    matches!(
+        ModelFamily::of(model),
+        ModelFamily::VoxtralRealtime3 | ModelFamily::Cohere
+    ) || matches!(model, "elevenlabs-scribe_v3" | "deepgram-nova-3")
 }
 
 /// Sessions for a recording: split → one per captured source, mixed → one on the mix.
@@ -191,6 +198,8 @@ pub(crate) struct Shared {
     store: LiveLineStore,
     sequence: AtomicU64,
     session_ids: Mutex<Vec<String>>,
+    discarded_session_ids: Mutex<HashSet<String>>,
+    discard: CancellationToken,
     db: Mutex<Option<mpsc::UnboundedSender<NewTranscript>>>,
     /// Set when some audio was not transcribed on the configured model; shared with the
     /// taps, which set it when a session falls behind and live audio is dropped.
@@ -241,6 +250,31 @@ impl Shared {
         if !id.is_empty() && !ids.iter().any(|known| known == id) {
             ids.push(id.to_string());
         }
+    }
+
+    fn mark_session_discarded(&self, id: &str) {
+        if !id.is_empty() {
+            self.discarded_session_ids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id.to_string());
+        }
+    }
+
+    fn is_discarding(&self) -> bool {
+        self.discard.is_cancelled()
+    }
+
+    fn pending_discard_session_ids(&self) -> Vec<String> {
+        let ids = self.session_ids.lock().unwrap_or_else(|p| p.into_inner());
+        let discarded = self
+            .discarded_session_ids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        ids.iter()
+            .filter(|id| !discarded.contains(id.as_str()))
+            .cloned()
+            .collect()
     }
 
     fn apply(&self, updates: Vec<LineUpdate>) {
@@ -382,6 +416,8 @@ impl LiveManager {
             store,
             sequence: AtomicU64::new(0),
             session_ids: Mutex::new(Vec::new()),
+            discarded_session_ids: Mutex::new(HashSet::new()),
+            discard: CancellationToken::new(),
             db: Mutex::new(db),
             incomplete,
         });
@@ -412,13 +448,21 @@ impl LiveManager {
             .take();
     }
 
-    /// Abandon live sessions and unsaved rows immediately (used when discarding a recording).
-    /// Detaches display first so no further UI events are emitted, aborts session tasks and
-    /// the DB writer, and awaits their cancellation before the meeting row is deleted.
-    pub async fn abort(mut self) {
+    /// Signal every active live channel to begin cooperative server-side discard immediately
+    /// (called before pipeline drain so taps closing never trigger a normal `close` finish).
+    pub fn request_discard(&self) {
         self.detach_display();
-        self.tasks.abort_all();
-        while self.tasks.join_next().await.is_some() {}
+        self.shared.discard.cancel();
+    }
+
+    /// Cooperatively discard all live channels and clean up any prior reconnected sessions on the
+    /// server before aborting straggler tasks and deleting the local meeting row.
+    pub async fn abort(self) {
+        self.abort_with_timeout(DISCARD_TIMEOUT).await;
+    }
+
+    async fn abort_with_timeout(mut self, timeout: Duration) {
+        self.request_discard();
         self.shared
             .db
             .lock()
@@ -427,6 +471,52 @@ impl LiveManager {
         if let Some(writer) = self.writer.take() {
             writer.abort();
             let _ = writer.await;
+        }
+        let drain = async { while self.tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(timeout, drain).await.is_err() {
+            warn!(
+                "Live sessions did not acknowledge discard within {:.1} s; aborting stragglers",
+                timeout.as_secs_f32()
+            );
+            self.tasks.abort_all();
+            while self.tasks.join_next().await.is_some() {}
+        }
+        let pending_ids = self.shared.pending_discard_session_ids();
+        if !pending_ids.is_empty() {
+            let mut deletions = JoinSet::new();
+            for session_id in pending_ids {
+                let client = self.shared.client.clone();
+                let shared = self.shared.clone();
+                deletions.spawn(async move {
+                    match client.delete_realtime_session(&session_id).await {
+                        Ok(true) => {
+                            shared.mark_session_discarded(&session_id);
+                            info!("Deleted discarded realtime session {}", session_id);
+                        }
+                        Ok(false) => {
+                            warn!(
+                                "Server reported realtime session {} was not deleted",
+                                session_id
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Failed to delete discarded realtime session {}: {}",
+                                session_id, err
+                            );
+                        }
+                    }
+                });
+            }
+            let delete_all = async { while deletions.join_next().await.is_some() {} };
+            if tokio::time::timeout(timeout, delete_all).await.is_err() {
+                warn!(
+                    "Timed out deleting prior discarded realtime sessions after {:.1} s",
+                    timeout.as_secs_f32()
+                );
+                deletions.abort_all();
+                while deletions.join_next().await.is_some() {}
+            }
         }
     }
 
@@ -618,6 +708,286 @@ mod tests {
             .unwrap());
     }
 
+    #[tokio::test]
+    async fn abort_cooperatively_discards_all_channels_and_deletes_prior_sessions() {
+        use futures_util::{SinkExt, StreamExt};
+        use peacockery_voice::ClientConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct NoopDisplay;
+        impl LiveSink for NoopDisplay {
+            fn line(&self, _: &LiveLine) {}
+            fn interim(&self, _: &LiveInterim) {}
+            fn status(&self, _: &LiveStatus) {}
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let ws_discards: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let http_deletes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let connected_count = Arc::new(AtomicU64::new(0));
+
+        let ws_discards_srv = ws_discards.clone();
+        let http_deletes_srv = http_deletes.clone();
+        let connected_srv = connected_count.clone();
+        let stop_srv = CancellationToken::new();
+        let stop_srv_loop = stop_srv.clone();
+
+        let server = tokio::spawn(async move {
+            let mut next_ws = 0u64;
+            loop {
+                let accept = tokio::select! {
+                    _ = stop_srv_loop.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut stream, _)) = accept else {
+                    break;
+                };
+                let ws_discards = ws_discards_srv.clone();
+                let http_deletes = http_deletes_srv.clone();
+                let connected = connected_srv.clone();
+                next_ws += 1;
+                let ws_id = format!("rt_live_{next_ws}");
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 512];
+                    let n = match stream.peek(&mut peek).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let head = String::from_utf8_lossy(&peek[..n]).into_owned();
+                    if head.starts_with("GET /v1/realtime") {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let started = serde_json::json!({
+                            "type": "session.started",
+                            "session_id": ws_id,
+                            "model": "elevenlabs-scribe_v3",
+                            "language": "en"
+                        });
+                        let _ = ws.send(Message::Text(started.to_string().into())).await;
+                        connected.fetch_add(1, Ordering::SeqCst);
+                        while let Some(Ok(msg)) = ws.next().await {
+                            if let Message::Text(text) = msg {
+                                if text.as_str().contains(r#""discard""#) {
+                                    ws_discards.lock().unwrap().push(ws_id.clone());
+                                    let ack = serde_json::json!({
+                                        "type": "session.discarded",
+                                        "session_id": ws_id,
+                                    });
+                                    let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    let mut req_buf = [0u8; 2048];
+                    let Ok(rn) = stream.read(&mut req_buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&req_buf[..rn]);
+                    if req.starts_with("GET /v1/models") {
+                        let body = r#"{"models":[{"id":"elevenlabs-scribe_v3","routes":{"realtime":{"model":"elevenlabs-scribe_v3"}}}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if let Some(rest) = req.strip_prefix("DELETE /v1/realtime/sessions/") {
+                        let sid = rest.split_whitespace().next().unwrap_or("").to_string();
+                        http_deletes.lock().unwrap().push(sid);
+                        let body = r#"{"deleted":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let config =
+            LiveConfig::from_settings("coop-discard", &VoiceSettings::default(), LiveMode::Split);
+        let client = VoiceClient::new(ClientConfig::new(format!("http://{addr}"), "test")).unwrap();
+        let (live, _taps) = LiveManager::start(
+            config,
+            client,
+            Arc::new(NoopDisplay),
+            LiveLineStore::default(),
+            None,
+            &[Channel::Mic, Channel::System],
+        );
+
+        // Simulate a prior session ID recorded before a reconnect.
+        live.shared.add_session_id("rt_prior_reconnect");
+
+        // Wait until both Mic and System WebSockets have started and delivered session.started.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while connected_count.load(Ordering::SeqCst) < 2
+            || live.shared.session_ids.lock().unwrap().len() < 3
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for both live channels to start"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let shared = live.shared.clone();
+        live.abort().await;
+        stop_srv.cancel();
+        let _ = server.await;
+
+        let discarded_ws = ws_discards.lock().unwrap().clone();
+        assert_eq!(
+            discarded_ws.len(),
+            2,
+            "both mic and system channels should receive cooperative WS discard: {discarded_ws:?}"
+        );
+        let deleted_http = http_deletes.lock().unwrap().clone();
+        assert_eq!(
+            deleted_http,
+            vec!["rt_prior_reconnect".to_string()],
+            "prior reconnected session should be cleaned via HTTP DELETE"
+        );
+        assert!(
+            shared.pending_discard_session_ids().is_empty(),
+            "every tracked session ID should be confirmed discarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_falls_back_to_http_delete_when_ws_discard_times_out() {
+        use futures_util::{SinkExt, StreamExt};
+        use peacockery_voice::ClientConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct NoopDisplay;
+        impl LiveSink for NoopDisplay {
+            fn line(&self, _: &LiveLine) {}
+            fn interim(&self, _: &LiveInterim) {}
+            fn status(&self, _: &LiveStatus) {}
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let http_deletes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let http_deletes_srv = http_deletes.clone();
+        let stop_srv = CancellationToken::new();
+        let stop_srv_loop = stop_srv.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let accept = tokio::select! {
+                    _ = stop_srv_loop.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut stream, _)) = accept else {
+                    break;
+                };
+                let http_deletes = http_deletes_srv.clone();
+                let stop_ws = stop_srv_loop.clone();
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 512];
+                    let n = match stream.peek(&mut peek).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let head = String::from_utf8_lossy(&peek[..n]).into_owned();
+                    if head.starts_with("GET /v1/realtime") {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let started = serde_json::json!({
+                            "type": "session.started",
+                            "session_id": "rt_stalled_ws",
+                            "model": "elevenlabs-scribe_v3",
+                            "language": "en"
+                        });
+                        let _ = ws.send(Message::Text(started.to_string().into())).await;
+                        // Intentionally stall without replying session.discarded.
+                        loop {
+                            tokio::select! {
+                                _ = stop_ws.cancelled() => break,
+                                msg = ws.next() => if msg.is_none() { break; }
+                            }
+                        }
+                        return;
+                    }
+                    let mut req_buf = [0u8; 2048];
+                    let Ok(rn) = stream.read(&mut req_buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&req_buf[..rn]);
+                    if req.starts_with("GET /v1/models") {
+                        let body = r#"{"models":[{"id":"elevenlabs-scribe_v3","routes":{"realtime":{"model":"elevenlabs-scribe_v3"}}}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if let Some(rest) = req.strip_prefix("DELETE /v1/realtime/sessions/") {
+                        let sid = rest.split_whitespace().next().unwrap_or("").to_string();
+                        http_deletes.lock().unwrap().push(sid);
+                        let body = r#"{"deleted":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let config = LiveConfig::from_settings(
+            "stalled-discard",
+            &VoiceSettings::default(),
+            LiveMode::Mixed,
+        );
+        let client = VoiceClient::new(ClientConfig::new(format!("http://{addr}"), "test")).unwrap();
+        let (live, _taps) = LiveManager::start(
+            config,
+            client,
+            Arc::new(NoopDisplay),
+            LiveLineStore::default(),
+            None,
+            &[Channel::Mixed],
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while live.shared.session_ids.lock().unwrap().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let shared = live.shared.clone();
+        live.abort_with_timeout(Duration::from_millis(150)).await;
+        stop_srv.cancel();
+        let _ = server.await;
+
+        assert_eq!(
+            http_deletes.lock().unwrap().clone(),
+            vec!["rt_stalled_ws".to_string()]
+        );
+        assert!(shared.pending_discard_session_ids().is_empty());
+    }
+
     #[test]
     fn channels_follow_mode_and_sources() {
         assert_eq!(
@@ -657,7 +1027,8 @@ mod tests {
             diarize_for_model("deepgram-nova-3"),
             "Nova fallback keeps speaker separation"
         );
-        assert!(!diarize_for_model("cohere-transcribe"));
+        assert!(diarize_for_model("cohere-transcribe"));
+        assert!(diarize_for_model("cohere-transcribe-nano"));
     }
 
     #[test]

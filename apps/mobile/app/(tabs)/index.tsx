@@ -28,6 +28,11 @@ import type { TranscriptRow } from "../../src/db/database";
 import { useApp } from "../../src/state/AppContext";
 import { useTheme } from "../../src/theme/tokens";
 
+const ROUTINE_STATUS_MESSAGES = new Set([
+  "Connecting live speech...",
+  "Finishing transcript...",
+]);
+
 export default function RecordScreen() {
   const theme = useTheme();
   const router = useRouter();
@@ -47,6 +52,7 @@ export default function RecordScreen() {
     discardRecording,
     renameLiveSpeaker,
     dismissSuggestion,
+    dismissStatusMessage,
   } = useApp();
 
   const [renameTarget, setRenameTarget] = useState<string | null>(null);
@@ -135,6 +141,30 @@ export default function RecordScreen() {
 
   const displayTitle = recording.meetingTitle.trim() || "New recording";
 
+  const statusMessageText = recording.statusMessage?.trim() ?? "";
+  const showStatusWarningBanner =
+    statusMessageText.length > 0 &&
+    (!ROUTINE_STATUS_MESSAGES.has(statusMessageText) ||
+      recording.sessionStatus === "offline" ||
+      recording.sessionStatus === "reconnecting" ||
+      recording.sessionStatus === "fallback" ||
+      !recording.isRecording);
+  const isErrorTone =
+    !recording.isRecording ||
+    recording.sessionStatus === "offline" ||
+    /fail|error|unconfirmed|could not|dropped|unsaved|timed out/i.test(
+      statusMessageText
+    );
+  const statusBannerBg = isErrorTone ? theme.dangerSoft : theme.warningSoft;
+  const statusBannerAccent = isErrorTone ? theme.danger : theme.warning;
+  const statusBannerTextColor = isErrorTone
+    ? theme.isDark
+      ? "#FCA5A5"
+      : "#991B1B"
+    : theme.isDark
+      ? "#FCD34D"
+      : "#92400E";
+
   const renderLine = ({ item }: { item: TranscriptRow }) => (
     <View style={styles.turnRow}>
       <View style={styles.turnMeta}>
@@ -160,6 +190,7 @@ export default function RecordScreen() {
         mode={settings.captionTranslationMode}
         client={voiceClient}
         live
+        meetingId={recording.meetingId ?? undefined}
       />
     </View>
   );
@@ -280,6 +311,49 @@ export default function RecordScreen() {
           />
         </View>
       </View>
+
+      {/* Dismissible Status Warning / Error Banner */}
+      {showStatusWarningBanner && (
+        <View
+          style={[
+            styles.statusWarningBanner,
+            {
+              backgroundColor: statusBannerBg,
+              borderLeftColor: statusBannerAccent,
+              borderBottomColor: theme.border,
+            },
+          ]}
+          accessibilityRole="alert"
+        >
+          <Ionicons
+            name={isErrorTone ? "alert-circle" : "warning"}
+            size={16}
+            color={statusBannerAccent}
+            style={styles.statusWarningIcon}
+          />
+          <Text
+            style={[
+              styles.statusWarningText,
+              { color: statusBannerTextColor },
+            ]}
+            numberOfLines={3}
+          >
+            {statusMessageText}
+          </Text>
+          <Pressable
+            onPress={dismissStatusMessage}
+            hitSlop={10}
+            style={({ pressed }) => [
+              styles.statusWarningDismiss,
+              { opacity: pressed ? 0.6 : 1 },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss warning"
+          >
+            <Ionicons name="close" size={16} color={statusBannerAccent} />
+          </Pressable>
+        </View>
+      )}
 
       {/* Live Voiceprint Auto-Name & Suggestion Strips */}
       {recording.lastAutoNamedBanner && recording.isRecording && (
@@ -621,6 +695,29 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 12.5,
     fontWeight: "600",
+  },
+  statusWarningBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingLeft: 16,
+    paddingRight: 14,
+    paddingVertical: 10,
+    borderLeftWidth: 3,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  statusWarningIcon: {
+    flexShrink: 0,
+  },
+  statusWarningText: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: "600",
+  },
+  statusWarningDismiss: {
+    padding: 4,
+    borderRadius: 999,
   },
   suggestionsWrap: {
     paddingHorizontal: 20,

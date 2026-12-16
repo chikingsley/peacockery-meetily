@@ -4,6 +4,12 @@ import type {
   SyncedVoiceprintSample,
 } from "@peacockery-meetily/shared";
 
+import {
+  CAPTION_TRANSLATIONS_UPSERT_SQL,
+  DELETE_MEETING_SQL_STEPS,
+  VOICEPRINT_LEGACY_NORMALIZATION_SQL,
+} from "./schema-sql";
+
 export interface MeetingRow {
   id: string;
   title: string;
@@ -94,6 +100,7 @@ async function initDatabase(): Promise<SQLite.SQLiteDatabase> {
       target_lang TEXT NOT NULL,
       source_text TEXT NOT NULL,
       translated_text TEXT NOT NULL,
+      meeting_id TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       PRIMARY KEY (source_lang, target_lang, source_text)
     );
@@ -120,10 +127,33 @@ async function initDatabase(): Promise<SQLite.SQLiteDatabase> {
     );
   `);
 
+  // Safe idempotent migration: ensure caption_translations_v2 has meeting_id so
+  // discarding or deleting a meeting purges derived translations cleanly.
+  const translationCols = await db.getAllAsync<{ name: string }>(
+    "PRAGMA table_info(caption_translations_v2)"
+  );
+  if (!translationCols.some((col) => col.name === "meeting_id")) {
+    await db.execAsync(
+      "ALTER TABLE caption_translations_v2 ADD COLUMN meeting_id TEXT"
+    );
+  }
+  await db.execAsync(
+    "CREATE INDEX IF NOT EXISTS idx_caption_translations_meeting ON caption_translations_v2 (meeting_id)"
+  );
+
   // Any recording left open by an unexpected crash becomes interrupted on launch.
   await db.runAsync(
     "UPDATE meetings SET status = 'interrupted' WHERE status = 'recording'"
   );
+
+  // Deduplicate and normalize legacy Chi alias voiceprints (e.g. 'turn:Chi' alongside
+  // 'turn:Chi Ejimofor') so upgrading devices collapse duplicates safely without
+  // violating UNIQUE(source_id, source_kind, speaker_label).
+  await db.withTransactionAsync(async () => {
+    for (const sql of VOICEPRINT_LEGACY_NORMALIZATION_SQL) {
+      await db.runAsync(sql);
+    }
+  });
 
   return db;
 }
@@ -234,7 +264,11 @@ export async function saveMeetingSummary(
 
 export async function deleteMeeting(id: string): Promise<void> {
   const db = await getDatabase();
-  await db.runAsync("DELETE FROM meetings WHERE id = ?", [id]);
+  await db.withTransactionAsync(async () => {
+    for (const sql of DELETE_MEETING_SQL_STEPS) {
+      await db.runAsync(sql, [id]);
+    }
+  });
 }
 
 export async function getMeeting(id: string): Promise<MeetingRow | null> {
@@ -410,16 +444,18 @@ export async function saveTranslationToDb(
   sourceLang: string,
   targetLang: string,
   sourceText: string,
-  translatedText: string
+  translatedText: string,
+  meetingId?: string | null
 ): Promise<void> {
   const db = await getDatabase();
-  await db.runAsync(
-    `INSERT INTO caption_translations_v2 (source_lang, target_lang, source_text, translated_text)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(source_lang, target_lang, source_text)
-     DO UPDATE SET translated_text = excluded.translated_text`,
-    [sourceLang, targetLang, sourceText, translatedText]
-  );
+  const normalizedMeetingId = meetingId?.trim() ? meetingId.trim() : null;
+  await db.runAsync(CAPTION_TRANSLATIONS_UPSERT_SQL, [
+    sourceLang,
+    targetLang,
+    sourceText,
+    translatedText,
+    normalizedMeetingId,
+  ]);
 }
 
 // ---------------------------------------------------------------------------
