@@ -14,6 +14,8 @@ import {
   loadMirrorCompanyIndex,
   loadSentMeetingForwards,
   matchMirrorCompany,
+  persistSeededEventHashes,
+  receiveAgenda,
   recordingCommand,
   stageReviewedTranscripts,
   stripCompanySuffix,
@@ -37,8 +39,17 @@ if (process.argv[2] === "--stage-transcripts") {
   await stageReviewedTranscripts("cica");
   process.exit(0);
 }
-if (process.argv[2] === "--sync-voiceprints") {
-  const summary = await syncVoiceprintGallery("cica", { force: true });
+if (
+  process.argv[2] === "--sync-voiceprints" ||
+  process.argv[2] === "--legacy-ssh-voiceprints"
+) {
+  const legacySsh = process.argv.includes("--legacy-ssh-voiceprints")
+    ? true
+    : undefined;
+  const summary = await syncVoiceprintGallery("cica", {
+    force: true,
+    legacySsh,
+  });
   console.log(JSON.stringify(summary, null, 2));
   process.exit(0);
 }
@@ -70,6 +81,17 @@ const person = (p) => ({
   email: String(p?.EmailAddress?.Address ?? "").trim(),
 });
 const sentForwards = !process.argv[2] ? loadSentMeetingForwards() : [];
+const allPeerEvents = source.events
+  .filter((e) => !e.cancelled && !e.all_day)
+  .map((e) => ({
+    id: e.provider_id,
+    title: e.title,
+    start: e.start,
+    end: e.end,
+    iCalUId: e.raw?.iCalUId ?? "",
+    provider_uid: e.provider_uid ?? "",
+    uid: e.uid ?? "",
+  }));
 const events = source.events
   .filter(
     (e) =>
@@ -85,6 +107,7 @@ const events = source.events
       .map(person);
     const invitees = augmentEventInvitees(
       {
+        id: e.provider_id,
         title: e.title,
         start: e.start,
         end: e.end,
@@ -95,7 +118,7 @@ const events = source.events
         invitees: baseInvitees,
       },
       sentForwards,
-      { ownerEmail: calendar.owner }
+      { ownerEmail: calendar.owner, peerEvents: allPeerEvents }
     );
     return {
       id: e.provider_id,
@@ -279,74 +302,6 @@ console.log(JSON.stringify(db.prepare("SELECT notes,version FROM meeting_briefs 
 }
 // The PC already uses Node for prep and transcript readback. Send the agenda over
 // stdin as data and replace the file on the same volume after the account check.
-function receiveAgenda(packet, keepCalls, defaultBriefs, knownEventSeedHashes) {
-  const fs = require("node:fs");
-  const path = require("node:path");
-  const { createHash } = require("node:crypto");
-  const base = path.join(process.env.APPDATA, "studio.peacockery.meetily");
-  const file = path.join(base, "managed-agenda.json");
-  const selected = JSON.parse(
-    fs.readFileSync(path.join(base, "outlook-calendar.json"), "utf8")
-  );
-  if (selected.disabled || selected.calendar !== packet.calendar) {
-    fs.rmSync(file, { force: true });
-    return;
-  }
-  if (keepCalls && fs.existsSync(file)) {
-    const previous = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (previous.calendar === packet.calendar)
-      packet.snapshot.calls = previous.snapshot.calls ?? [];
-  }
-  const temporary = file + "." + process.pid + ".tmp";
-  try {
-    fs.writeFileSync(temporary, JSON.stringify(packet));
-    fs.renameSync(temporary, file);
-  } finally {
-    fs.rmSync(temporary, { force: true });
-  }
-  const entries = Object.entries(defaultBriefs ?? {}).filter(([, n]) => Boolean(n));
-  const dbPath = path.join(base, "peacockery-meetily.sqlite");
-  if (entries.length && fs.existsSync(dbPath)) {
-    try {
-      const db = new (require("node:sqlite").DatabaseSync)(dbPath);
-      db.exec("PRAGMA busy_timeout=5000");
-      const selectExisting = db.prepare(
-        "SELECT version, notes FROM meeting_briefs WHERE item_key = ?"
-      );
-      const upsertEvent = db.prepare(
-        "INSERT INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1) " +
-          "ON CONFLICT(item_key) DO UPDATE SET notes = excluded.notes " +
-          "WHERE meeting_briefs.version = 1 AND meeting_briefs.notes != excluded.notes"
-      );
-      const insertTask = db.prepare(
-        "INSERT OR IGNORE INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1)"
-      );
-      for (const [key, notes] of entries) {
-        if (key.startsWith("event:")) {
-          if (knownEventSeedHashes && typeof knownEventSeedHashes === "object") {
-            const existing = selectExisting.get(key);
-            if (existing) {
-              if (Number(existing.version) !== 1) continue;
-              const existingSha = createHash("sha256")
-                .update(String(existing.notes ?? ""), "utf8")
-                .digest("hex");
-              const allowed = knownEventSeedHashes[key];
-              if (!Array.isArray(allowed) || !allowed.includes(existingSha)) {
-                continue;
-              }
-            }
-          }
-          upsertEvent.run(key, notes);
-        } else {
-          insertTask.run(key, notes);
-        }
-      }
-      db.close();
-    } catch {
-      // Agenda delivery still succeeded; brief seeding retries on the next tick.
-    }
-  }
-}
 const seededFile = join(cacheDir, "meetily-seeded-events.json");
 const prevSeeded = await readFile(seededFile, "utf8")
   .then(JSON.parse)
@@ -372,47 +327,16 @@ const result = spawnSync(
   ],
   {
     input: `(${receiveAgenda.toString()})(${JSON.stringify(packet)},${calls === null},${JSON.stringify(defaultBriefs)},${JSON.stringify(knownEventSeedHashes)});`,
+    encoding: "utf8",
     timeout: 30000,
   }
 );
-if (result.status !== 0) {
-  throw Error(
-    "CICA agenda delivery failed: " +
-      (result.error?.code ?? result.signal ?? result.status)
-  );
-}
-if (Object.keys(seededEventHashes).length > 0) {
-  const nowIso = new Date().toISOString();
-  const cutoffMs = Date.now() - 30 * 86_400_000;
-  const nextSeeded = {};
-  for (const [k, entry] of Object.entries(prevSeeded ?? {})) {
-    const updatedMs = Date.parse(entry?.updated_at ?? "");
-    if (!Number.isFinite(updatedMs) || updatedMs >= cutoffMs) {
-      const hashes = Array.isArray(entry?.hashes)
-        ? entry.hashes.filter((h) => typeof h === "string" && h)
-        : typeof entry?.sha256 === "string" && entry.sha256
-          ? [entry.sha256]
-          : [];
-      if (hashes.length) {
-        nextSeeded[k] = {
-          hashes: hashes.slice(-10),
-          updated_at: entry?.updated_at ?? nowIso,
-        };
-      }
-    }
-  }
-  for (const [k, hash] of Object.entries(seededEventHashes)) {
-    const existingHashes = nextSeeded[k]?.hashes ?? [];
-    const merged = [...new Set([...existingHashes, hash])].slice(-10);
-    nextSeeded[k] = { hashes: merged, updated_at: nowIso };
-  }
-  await mkdir(cacheDir, { recursive: true });
-  const seededTmp = seededFile + "." + process.pid;
-  await writeFile(seededTmp, JSON.stringify(nextSeeded, null, 2) + "\n", {
-    mode: 0o600,
-  });
-  await rename(seededTmp, seededFile);
-}
+await persistSeededEventHashes({
+  seededFile,
+  prevSeeded,
+  seededEventHashes,
+  deliveryResult: result,
+});
 await stageReviewedTranscripts("cica");
 try {
   await syncVoiceprintGallery("cica");

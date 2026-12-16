@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -17,6 +17,31 @@ const CICAHUNTEK_SUFFIX_RE = /\s*[(（]\s*Cicahunt(?:ek|nek)\s*[)）]\s*$/i;
 const FW_SUBJECT_PREFIX_RE = /^(?:fw|fwd):\s*/i;
 const FW_SUBJECT_STRIP_RE = /^(?:(?:fw|fwd):\s*)+/i;
 const VCAL_UID_HEX_MARKER = "7643616C2D556964";
+const VCAL_OCCURRENCE_TOLERANCE_SEC = 12 * 3600;
+const WINDOWS_TZ_MAP = new Map([
+  ["us mountain standard time", "America/Phoenix"],
+  ["mountain standard time", "America/Denver"],
+  ["pacific standard time", "America/Los_Angeles"],
+  ["central standard time", "America/Chicago"],
+  ["eastern standard time", "America/New_York"],
+  ["us eastern standard time", "America/Indiana/Indianapolis"],
+  ["alaskan standard time", "America/Anchorage"],
+  ["hawaiian standard time", "Pacific/Honolulu"],
+  ["atlantic standard time", "America/Halifax"],
+  ["haiti standard time", "America/Port-au-Prince"],
+  ["taipei standard time", "Asia/Taipei"],
+  ["china standard time", "Asia/Shanghai"],
+  ["tokyo standard time", "Asia/Tokyo"],
+  ["singapore standard time", "Asia/Singapore"],
+  ["india standard time", "Asia/Kolkata"],
+  ["gmt standard time", "Europe/London"],
+  ["greenwich standard time", "UTC"],
+  ["utc", "UTC"],
+  ["coordinated universal time", "UTC"],
+  ["w. europe standard time", "Europe/Berlin"],
+  ["central european standard time", "Europe/Budapest"],
+  ["romance standard time", "Europe/Paris"],
+]);
 const GENERIC_EMAIL_DOMAINS = new Set([
   "cicahuntek.us",
   "cicahuntek.com.tw",
@@ -350,6 +375,256 @@ function parseAddressList(raw = "") {
   return out;
 }
 
+function parseVcalOffsetMinutes(raw = "") {
+  const m = /^([+-])(\d{2})(\d{2})$/.exec(String(raw ?? "").trim());
+  if (!m) return null;
+  const sign = m[1] === "+" ? 1 : -1;
+  return sign * (Number(m[2]) * 60 + Number(m[3]));
+}
+
+function zonedWallClockToUtcSec(year, month, day, hour, minute, second, timeZone) {
+  const guessMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+  const toWallUtcMs = (ms) => {
+    const parts = {};
+    for (const part of fmt.formatToParts(new Date(ms))) {
+      if (part.type !== "literal") parts[part.type] = part.value;
+    }
+    return Date.UTC(
+      Number(parts.year),
+      Number(parts.month) - 1,
+      Number(parts.day),
+      Number(parts.hour) % 24,
+      Number(parts.minute),
+      Number(parts.second)
+    );
+  };
+  const offset1 = toWallUtcMs(guessMs) - guessMs;
+  const candidate = guessMs - offset1;
+  const offset2 = toWallUtcMs(candidate) - candidate;
+  return (guessMs - offset2) / 1000;
+}
+
+function isValidIanaTimeZone(tz) {
+  if (!tz) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseVcalDateTimeProp(paramsPart, valuePart, vtzOffsets) {
+  const rawVal = String(valuePart ?? "").trim();
+  if (!rawVal) return { occurrenceTs: null, occurrenceDate: null };
+
+  const params = new Map();
+  for (const token of String(paramsPart ?? "").split(";")) {
+    const eq = token.indexOf("=");
+    if (eq === -1) continue;
+    const k = token.slice(0, eq).trim().toUpperCase();
+    const v = token.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
+    if (k) params.set(k, v);
+  }
+
+  const isDateOnly =
+    (params.get("VALUE") ?? "").toUpperCase() === "DATE" ||
+    /^\d{8}$/.test(rawVal);
+  if (isDateOnly) {
+    const dm = /^(\d{4})(\d{2})(\d{2})/.exec(rawVal);
+    if (!dm) return { occurrenceTs: null, occurrenceDate: null };
+    const y = Number(dm[1]);
+    const mo = Number(dm[2]);
+    const d = Number(dm[3]);
+    const check = new Date(Date.UTC(y, mo - 1, d));
+    if (
+      check.getUTCFullYear() !== y ||
+      check.getUTCMonth() + 1 !== mo ||
+      check.getUTCDate() !== d
+    ) {
+      return { occurrenceTs: null, occurrenceDate: null };
+    }
+    return {
+      occurrenceTs: null,
+      occurrenceDate: `${dm[1]}-${dm[2]}-${dm[3]}`,
+    };
+  }
+
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/i.exec(rawVal);
+  if (!m) return { occurrenceTs: null, occurrenceDate: null };
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const isUtc = Boolean(m[7]);
+  const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() + 1 !== month ||
+    check.getUTCDate() !== day
+  ) {
+    return { occurrenceTs: null, occurrenceDate: null };
+  }
+
+  if (isUtc) {
+    return {
+      occurrenceTs: Date.UTC(year, month - 1, day, hour, minute, second) / 1000,
+      occurrenceDate: null,
+    };
+  }
+
+  const tzid = params.get("TZID") ?? "";
+  if (tzid) {
+    const mapped = WINDOWS_TZ_MAP.get(tzid.toLowerCase());
+    if (mapped) {
+      const ts =
+        mapped === "UTC"
+          ? Date.UTC(year, month - 1, day, hour, minute, second) / 1000
+          : zonedWallClockToUtcSec(year, month, day, hour, minute, second, mapped);
+      return { occurrenceTs: ts, occurrenceDate: null };
+    }
+    if (isValidIanaTimeZone(tzid)) {
+      return {
+        occurrenceTs: zonedWallClockToUtcSec(
+          year,
+          month,
+          day,
+          hour,
+          minute,
+          second,
+          tzid
+        ),
+        occurrenceDate: null,
+      };
+    }
+    const offsetMin = vtzOffsets.get(tzid.toLowerCase());
+    if (Number.isFinite(offsetMin)) {
+      const utcMs =
+        Date.UTC(year, month - 1, day, hour, minute, second) - offsetMin * 60_000;
+      return { occurrenceTs: utcMs / 1000, occurrenceDate: null };
+    }
+  }
+
+  return {
+    occurrenceTs: zonedWallClockToUtcSec(
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second,
+      "America/Phoenix"
+    ),
+    occurrenceDate: null,
+  };
+}
+
+export function extractVcalOccurrence(vcalText = "") {
+  const raw = String(vcalText ?? "");
+  if (!raw) return { occurrenceTs: null, occurrenceDate: null };
+  const unfolded = raw
+    .replaceAll("\r\n", "\n")
+    .replaceAll("\r", "\n")
+    .replace(/\n[ \t]/g, "");
+
+  const stack = [];
+  const vtzOffsets = new Map();
+  let currentTzid = "";
+  let sawVevent = false;
+  let veventDtstart = null;
+  let veventRecurrence = null;
+  let looseDtstart = null;
+  let looseRecurrence = null;
+
+  for (const rawLine of unfolded.split("\n")) {
+    const line = rawLine.trim();
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    const head = line.slice(0, colon);
+    const value = line.slice(colon + 1);
+    const semi = head.indexOf(";");
+    const propName = (semi === -1 ? head : head.slice(0, semi)).trim().toUpperCase();
+    const paramsPart = semi === -1 ? "" : head.slice(semi + 1);
+
+    if (propName === "BEGIN") {
+      const comp = value.trim().toUpperCase();
+      stack.push(comp);
+      if (comp === "VTIMEZONE") currentTzid = "";
+      else if (comp === "VEVENT") sawVevent = true;
+      continue;
+    }
+    if (propName === "END") {
+      const comp = value.trim().toUpperCase();
+      if (comp === "VTIMEZONE") currentTzid = "";
+      if (stack.length && stack[stack.length - 1] === comp) {
+        stack.pop();
+      } else {
+        const idx = stack.indexOf(comp);
+        if (idx !== -1) stack.splice(idx);
+      }
+      continue;
+    }
+
+    const inVtz = stack.includes("VTIMEZONE");
+    const inValarm = stack.includes("VALARM");
+    const inVevent = stack.includes("VEVENT") && !inValarm;
+
+    if (inVtz) {
+      if (propName === "TZID") {
+        currentTzid = value.trim().replace(/^["']|["']$/g, "").toLowerCase();
+      } else if (
+        propName === "TZOFFSETTO" &&
+        currentTzid &&
+        (stack.includes("STANDARD") || !vtzOffsets.has(currentTzid))
+      ) {
+        const mins = parseVcalOffsetMinutes(value);
+        if (mins !== null) vtzOffsets.set(currentTzid, mins);
+      }
+      continue;
+    }
+
+    if (inValarm) continue;
+
+    if (inVevent) {
+      if (propName === "DTSTART" && !veventDtstart) {
+        veventDtstart = { paramsPart, value };
+      } else if (propName === "RECURRENCE-ID" && !veventRecurrence) {
+        veventRecurrence = { paramsPart, value };
+      }
+    } else if (!sawVevent) {
+      if (propName === "DTSTART" && !looseDtstart) {
+        looseDtstart = { paramsPart, value };
+      } else if (propName === "RECURRENCE-ID" && !looseRecurrence) {
+        looseRecurrence = { paramsPart, value };
+      }
+    }
+  }
+
+  const candidates = sawVevent
+    ? [veventDtstart, veventRecurrence]
+    : [looseDtstart, looseRecurrence];
+  for (const item of candidates) {
+    if (!item) continue;
+    const parsed = parseVcalDateTimeProp(item.paramsPart, item.value, vtzOffsets);
+    if (parsed.occurrenceTs !== null || parsed.occurrenceDate !== null) {
+      return parsed;
+    }
+  }
+  return { occurrenceTs: null, occurrenceDate: null };
+}
+
 export function loadSentMeetingForwards(
   dbPath = DEFAULT_ARCHIVE_DB,
   { scope = CICA_ARCHIVE_SCOPE, lookbackDays = 30, nowMs = Date.now() } = {}
@@ -373,11 +648,15 @@ export function loadSentMeetingForwards(
     const hasMeetingUids = tables.has("meeting_uids");
     const hasParticipants = tables.has("participants");
     const sinceSec = nowMs / 1000 - lookbackDays * 86400;
+    const vcalExpr =
+      "CASE WHEN instr(coalesce(d.body, ''), 'BEGIN:VCALENDAR') > 0 " +
+      "THEN substr(d.body, instr(d.body, 'BEGIN:VCALENDAR')) ELSE '' END AS vcal_body";
 
     const sql = hasMeetingUids
       ? `
         SELECT d.id, d.title, d.metadata, m.uid AS meeting_uid,
                instr(coalesce(d.body, ''), 'BEGIN:VCALENDAR') > 0 AS has_vcal,
+               ${vcalExpr},
                coalesce(json_extract(d.metadata, '$.date_received'),
                         json_extract(d.metadata, '$.date_sent')) AS mail_ts
         FROM documents d
@@ -394,6 +673,7 @@ export function loadSentMeetingForwards(
       : `
         SELECT d.id, d.title, d.metadata, NULL AS meeting_uid,
                instr(coalesce(d.body, ''), 'BEGIN:VCALENDAR') > 0 AS has_vcal,
+               ${vcalExpr},
                coalesce(json_extract(d.metadata, '$.date_received'),
                         json_extract(d.metadata, '$.date_sent')) AS mail_ts
         FROM documents d
@@ -431,6 +711,7 @@ export function loadSentMeetingForwards(
           normalizedSubject,
           mailTs: Number(row.mail_ts ?? 0),
           hasVcal: Boolean(row.has_vcal),
+          vcalBody: String(row.vcal_body ?? ""),
           uids: new Set(),
           meta,
           recipients: [],
@@ -440,6 +721,7 @@ export function loadSentMeetingForwards(
       const uid = String(row.meeting_uid ?? "").trim();
       if (uid) entry.uids.add(uid);
       if (row.has_vcal) entry.hasVcal = true;
+      if (!entry.vcalBody && row.vcal_body) entry.vcalBody = String(row.vcal_body);
     }
 
     const kept = [...byDoc.values()].filter(
@@ -478,6 +760,7 @@ export function loadSentMeetingForwards(
               ...parseAddressList(entry.meta.recipients),
               ...parseAddressList(entry.meta.cc),
             ];
+      const { occurrenceTs, occurrenceDate } = extractVcalOccurrence(entry.vcalBody);
       return {
         docId: entry.docId,
         subject: entry.subject,
@@ -485,6 +768,8 @@ export function loadSentMeetingForwards(
         mailTs: entry.mailTs,
         uids: [...entry.uids],
         recipients,
+        occurrenceTs,
+        occurrenceDate,
       };
     });
   } catch {
@@ -504,12 +789,111 @@ function normalizePersonKey(name = "") {
   return cleaned;
 }
 
+function extractEventUidSet(event) {
+  return new Set([
+    ...unwrapMeetingUids(event?.iCalUId ?? event?.raw?.iCalUId ?? ""),
+    ...unwrapMeetingUids(event?.provider_uid ?? ""),
+    ...unwrapMeetingUids(event?.uid ?? ""),
+  ]);
+}
+
+function forwardMatchesSubjectOrUid(fwd, normTitle, eventUids) {
+  const fwdUids = new Set();
+  for (const u of fwd?.uids ?? []) {
+    for (const unwrapped of unwrapMeetingUids(u)) fwdUids.add(unwrapped);
+  }
+  const uidMatch =
+    eventUids.size > 0 &&
+    fwdUids.size > 0 &&
+    [...fwdUids].some((u) => eventUids.has(u));
+  const subjectMatch = Boolean(
+    normTitle && fwd?.normalizedSubject === normTitle
+  );
+  return (
+    uidMatch ||
+    (subjectMatch && (fwdUids.size === 0 || eventUids.size === 0))
+  );
+}
+
+function formatDateInTimeZone(dateMs, timeZone) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(dateMs));
+}
+
+function forwardMatchesOccurrence(
+  fwd,
+  { event, startMs, startSec, endSec, normTitle, eventUids, windowDays, peerEvents }
+) {
+  const mailTs = Number(fwd?.mailTs ?? NaN);
+  const windowStartSec = startSec - windowDays * 86400;
+  const windowEndSec = Math.max(endSec, startSec + 3600);
+  if (!Number.isFinite(mailTs) || mailTs < windowStartSec || mailTs > windowEndSec) {
+    return false;
+  }
+  if (!forwardMatchesSubjectOrUid(fwd, normTitle, eventUids)) {
+    return false;
+  }
+
+  if (typeof fwd?.occurrenceDate === "string" && fwd.occurrenceDate.trim()) {
+    const targetDate = fwd.occurrenceDate.trim();
+    const azDate = formatDateInTimeZone(startMs, "America/Phoenix");
+    const utcDate = formatDateInTimeZone(startMs, "UTC");
+    return targetDate === azDate || targetDate === utcDate;
+  }
+
+  if (fwd?.occurrenceTs !== null && fwd?.occurrenceTs !== undefined && Number.isFinite(Number(fwd.occurrenceTs))) {
+    return Math.abs(startSec - Number(fwd.occurrenceTs)) <= VCAL_OCCURRENCE_TOLERANCE_SEC;
+  }
+
+  // No parseable DTSTART/RECURRENCE-ID: attach ONLY to the single nearest upcoming occurrence
+  // (event.start >= forward.sent_at - 1h) among matching subject/UID occurrences.
+  if (startSec < mailTs - 3600) {
+    return false;
+  }
+  if (!Array.isArray(peerEvents) || peerEvents.length === 0) {
+    return true;
+  }
+
+  const currentId = String(event?.id ?? event?.provider_id ?? "");
+  let best = null;
+  for (const peer of peerEvents) {
+    const pStartMs = Date.parse(String(peer?.start ?? ""));
+    if (!Number.isFinite(pStartMs)) continue;
+    const pEndMs = Date.parse(String(peer?.end ?? ""));
+    const pStartSec = pStartMs / 1000;
+    const pEndSec = Number.isFinite(pEndMs) ? pEndMs / 1000 : pStartSec;
+    if (pStartSec < mailTs - 3600) continue;
+    if (mailTs < pStartSec - windowDays * 86400) continue;
+    if (mailTs > Math.max(pEndSec, pStartSec + 3600)) continue;
+    const pTitle = normalizeMeetingSubject(peer?.title ?? "");
+    const pUids = extractEventUidSet(peer);
+    if (!forwardMatchesSubjectOrUid(fwd, pTitle, pUids)) continue;
+    const pId = String(peer?.id ?? peer?.provider_id ?? "");
+    if (
+      !best ||
+      pStartSec < best.startSec ||
+      (pStartSec === best.startSec && pId < best.id)
+    ) {
+      best = { startSec: pStartSec, id: pId };
+    }
+  }
+  if (!best) return true;
+  if (currentId && best.id) return currentId === best.id;
+  return Math.abs(startSec - best.startSec) < 1;
+}
+
 export function augmentEventInvitees(
   event,
   forwards = [],
-  { ownerEmail = "chi.ejimofor.00018@cicahuntek.us", windowDays = 14 } = {}
+  { ownerEmail = "chi.ejimofor.00018@cicahuntek.us", windowDays = 14, peerEvents = null } = {}
 ) {
-  const baseInvitees = Array.isArray(event?.invitees) ? [...event.invitees] : [];
+  const baseInvitees = Array.isArray(event?.invitees)
+    ? event.invitees.map((p) => ({ ...p }))
+    : [];
   if (!Array.isArray(forwards) || forwards.length === 0) return baseInvitees;
 
   const startMs = Date.parse(String(event?.start ?? ""));
@@ -517,110 +901,387 @@ export function augmentEventInvitees(
   const endMs = Date.parse(String(event?.end ?? ""));
   const startSec = startMs / 1000;
   const endSec = Number.isFinite(endMs) ? endMs / 1000 : startSec;
-  const windowStartSec = startSec - windowDays * 86400;
-  const windowEndSec = Math.max(endSec, startSec + 3600);
 
-  const eventUids = new Set([
-    ...unwrapMeetingUids(event?.iCalUId ?? ""),
-    ...unwrapMeetingUids(event?.provider_uid ?? ""),
-    ...unwrapMeetingUids(event?.uid ?? ""),
-  ]);
+  const eventUids = extractEventUidSet(event);
   const normTitle = normalizeMeetingSubject(event?.title ?? "");
 
   const ownerLower = String(ownerEmail ?? "").trim().toLowerCase();
   const seenEmails = new Set();
-  const seenNames = new Set();
+  const seenAllNames = new Set();
+  const namelessIndices = new Map();
   if (ownerLower) seenEmails.add(ownerLower);
-  for (const person of [
-    ...baseInvitees,
-    ...(event?.organizer ? [event.organizer] : []),
-  ]) {
+  for (let i = 0; i < baseInvitees.length; i += 1) {
+    const person = baseInvitees[i];
     const email = String(person?.email ?? "").trim().toLowerCase();
-    if (email) seenEmails.add(email);
     const nameKey = normalizePersonKey(person?.name ?? "");
-    if (nameKey) seenNames.add(nameKey);
+    if (email && email.includes("@")) {
+      seenEmails.add(email);
+    } else if (nameKey && !namelessIndices.has(nameKey)) {
+      namelessIndices.set(nameKey, i);
+    }
+    if (nameKey) seenAllNames.add(nameKey);
+  }
+  if (event?.organizer) {
+    const orgEmail = String(event.organizer?.email ?? "").trim().toLowerCase();
+    if (orgEmail && orgEmail.includes("@")) seenEmails.add(orgEmail);
+    const orgNameKey = normalizePersonKey(event.organizer?.name ?? "");
+    if (orgNameKey) seenAllNames.add(orgNameKey);
   }
 
-  const added = [];
   for (const fwd of forwards) {
-    const mailTs = Number(fwd?.mailTs ?? NaN);
-    if (!Number.isFinite(mailTs) || mailTs < windowStartSec || mailTs > windowEndSec) {
+    if (
+      !forwardMatchesOccurrence(fwd, {
+        event,
+        startMs,
+        startSec,
+        endSec,
+        normTitle,
+        eventUids,
+        windowDays,
+        peerEvents,
+      })
+    ) {
       continue;
     }
-    const fwdUids = new Set();
-    for (const u of fwd?.uids ?? []) {
-      for (const unwrapped of unwrapMeetingUids(u)) fwdUids.add(unwrapped);
-    }
-    const uidMatch =
-      eventUids.size > 0 &&
-      fwdUids.size > 0 &&
-      [...fwdUids].some((u) => eventUids.has(u));
-    const subjectMatch = Boolean(
-      normTitle && fwd?.normalizedSubject === normTitle
-    );
-    const matched =
-      uidMatch ||
-      (subjectMatch && (fwdUids.size === 0 || eventUids.size === 0));
-    if (!matched) continue;
 
     for (const rcpt of fwd?.recipients ?? []) {
       const email = String(rcpt?.email ?? "").trim();
       const emailLower = email.toLowerCase();
-      if (!emailLower || !emailLower.includes("@")) continue;
       const cleanName = stripCompanySuffix(rcpt?.name ?? "");
       const nameKey = normalizePersonKey(cleanName);
-      if (seenEmails.has(emailLower)) continue;
-      if (nameKey && seenNames.has(nameKey)) continue;
-      seenEmails.add(emailLower);
-      if (nameKey) seenNames.add(nameKey);
-      added.push({
-        name: cleanName || email,
-        email,
-      });
+
+      if (emailLower && emailLower.includes("@")) {
+        if (seenEmails.has(emailLower)) continue;
+        seenEmails.add(emailLower);
+        if (nameKey) seenAllNames.add(nameKey);
+        const entry = { name: cleanName || email, email };
+        if (nameKey && namelessIndices.has(nameKey)) {
+          const upgradeIdx = namelessIndices.get(nameKey);
+          namelessIndices.delete(nameKey);
+          baseInvitees[upgradeIdx] = entry;
+        } else {
+          baseInvitees.push(entry);
+        }
+      } else if (nameKey && !seenAllNames.has(nameKey)) {
+        seenAllNames.add(nameKey);
+        namelessIndices.set(nameKey, baseInvitees.length);
+        baseInvitees.push({ name: cleanName, email: "" });
+      }
     }
   }
 
-  return added.length > 0 ? [...baseInvitees, ...added] : baseInvitees;
+  return baseInvitees;
 }
 
 export function applyDefaultBriefs(
   db,
   defaultBriefs,
-  { knownEventSeedHashes = null } = {}
+  { knownEventSeedHashes = null, knownEventSeedNotes = null } = {}
 ) {
   const entries = Object.entries(defaultBriefs ?? {}).filter(([, n]) => Boolean(n));
-  if (!entries.length) return;
+  if (!entries.length) return { seededKeys: [] };
+
+  const insertIgnore = db.prepare(
+    "INSERT OR IGNORE INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1)"
+  );
   const selectExisting = db.prepare(
     "SELECT version, notes FROM meeting_briefs WHERE item_key = ?"
   );
-  const upsertEvent = db.prepare(
-    "INSERT INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1) " +
-      "ON CONFLICT(item_key) DO UPDATE SET notes = excluded.notes " +
-      "WHERE meeting_briefs.version = 1 AND meeting_briefs.notes != excluded.notes"
+  const casUpdate = db.prepare(
+    "UPDATE meeting_briefs SET notes = ? WHERE item_key = ? AND version = 1 AND notes = ?"
   );
-  const insertTask = db.prepare(
-    "INSERT OR IGNORE INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1)"
-  );
-  for (const [key, notes] of entries) {
-    if (key.startsWith("event:")) {
-      if (knownEventSeedHashes && typeof knownEventSeedHashes === "object") {
-        const existing = selectExisting.get(key);
-        if (existing) {
-          if (Number(existing.version) !== 1) continue;
-          const existingSha = createHash("sha256")
-            .update(String(existing.notes ?? ""), "utf8")
-            .digest("hex");
-          const allowed = knownEventSeedHashes[key];
-          if (!Array.isArray(allowed) || !allowed.includes(existingSha)) {
-            continue;
+
+  const seededKeys = [];
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const [key, notes] of entries) {
+      if (!key.startsWith("event:")) {
+        insertIgnore.run(key, notes);
+        continue;
+      }
+
+      const allowedHashes = Array.isArray(knownEventSeedHashes?.[key])
+        ? knownEventSeedHashes[key]
+        : [];
+      const allowedNotes = Array.isArray(knownEventSeedNotes?.[key])
+        ? knownEventSeedNotes[key]
+        : [];
+      const hasPriorSeed = allowedHashes.length > 0 || allowedNotes.length > 0;
+
+      if (!hasPriorSeed) {
+        const res = insertIgnore.run(key, notes);
+        if (res.changes === 1) {
+          seededKeys.push(key);
+        } else {
+          const existing = selectExisting.get(key);
+          if (
+            existing &&
+            Number(existing.version) === 1 &&
+            String(existing.notes ?? "") === notes
+          ) {
+            seededKeys.push(key);
           }
         }
+        continue;
       }
-      upsertEvent.run(key, notes);
-    } else {
-      insertTask.run(key, notes);
+
+      const existing = selectExisting.get(key);
+      if (!existing) {
+        const res = insertIgnore.run(key, notes);
+        if (res.changes === 1) {
+          seededKeys.push(key);
+        }
+        continue;
+      }
+      if (Number(existing.version) !== 1) continue;
+
+      const existingNotes = String(existing.notes ?? "");
+      if (existingNotes === notes) {
+        seededKeys.push(key);
+        continue;
+      }
+      const existingSha = createHash("sha256")
+        .update(existingNotes, "utf8")
+        .digest("hex");
+      if (
+        !allowedNotes.includes(existingNotes) &&
+        !allowedHashes.includes(existingSha)
+      ) {
+        continue;
+      }
+      const upd = casUpdate.run(notes, key, existingNotes);
+      if (upd.changes === 1) {
+        seededKeys.push(key);
+      }
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // ignore rollback error
+    }
+    throw error;
+  }
+  return { seededKeys };
+}
+
+export async function persistSeededEventHashes({
+  seededFile,
+  prevSeeded = {},
+  seededEventHashes = {},
+  deliveryResult,
+  nowMs = Date.now(),
+}) {
+  if (!deliveryResult || deliveryResult.error || deliveryResult.status !== 0) {
+    throw Error(
+      "CICA agenda delivery failed: " +
+        (deliveryResult?.error?.code ??
+          deliveryResult?.signal ??
+          deliveryResult?.status ??
+          "unknown")
+    );
+  }
+  const stdoutText = String(deliveryResult.stdout ?? "").trim();
+  let remoteReport = null;
+  if (stdoutText) {
+    const lines = stdoutText.split(/\r?\n/).filter(Boolean);
+    const lastLine = lines[lines.length - 1];
+    try {
+      remoteReport = JSON.parse(lastLine);
+    } catch {
+      remoteReport = null;
     }
   }
+  if (!remoteReport || remoteReport.briefs_seeded !== true) {
+    return { persisted: false, reason: remoteReport?.reason ?? "unconfirmed_seed" };
+  }
+  const confirmedKeys = new Set(
+    Array.isArray(remoteReport.seeded_keys) ? remoteReport.seeded_keys : []
+  );
+  const keysToPersist = Object.keys(seededEventHashes).filter((k) =>
+    confirmedKeys.has(k)
+  );
+  if (!keysToPersist.length) {
+    return { persisted: false, reason: "no_confirmed_keys" };
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const cutoffMs = nowMs - 30 * 86_400_000;
+  const nextSeeded = {};
+  for (const [k, entry] of Object.entries(prevSeeded ?? {})) {
+    const updatedMs = Date.parse(entry?.updated_at ?? "");
+    if (!Number.isFinite(updatedMs) || updatedMs >= cutoffMs) {
+      const hashes = Array.isArray(entry?.hashes)
+        ? entry.hashes.filter((h) => typeof h === "string" && h)
+        : typeof entry?.sha256 === "string" && entry.sha256
+          ? [entry.sha256]
+          : [];
+      if (hashes.length) {
+        nextSeeded[k] = {
+          hashes: hashes.slice(-10),
+          updated_at: entry?.updated_at ?? nowIso,
+        };
+      }
+    }
+  }
+  for (const k of keysToPersist) {
+    const hash = seededEventHashes[k];
+    const existingHashes = nextSeeded[k]?.hashes ?? [];
+    const merged = [...new Set([...existingHashes, hash])].slice(-10);
+    nextSeeded[k] = { hashes: merged, updated_at: nowIso };
+  }
+  await writeJsonAtomic(seededFile, nextSeeded);
+  return { persisted: true, keys: keysToPersist };
+}
+
+// Executed by the CICA desktop's Node runtime over SSH. Self-contained: no outer closures.
+export function receiveAgenda(packet, keepCalls, defaultBriefs, knownEventSeedHashes) {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const { createHash } = require("node:crypto");
+  const base = path.join(process.env.APPDATA, "studio.peacockery.meetily");
+  const file = path.join(base, "managed-agenda.json");
+  const selected = JSON.parse(
+    fs.readFileSync(path.join(base, "outlook-calendar.json"), "utf8")
+  );
+  if (selected.disabled || selected.calendar !== packet.calendar) {
+    fs.rmSync(file, { force: true });
+    console.log(
+      JSON.stringify({
+        agenda_written: false,
+        briefs_seeded: false,
+        reason: "calendar_mismatch",
+        seeded_keys: [],
+      })
+    );
+    return;
+  }
+  if (keepCalls && fs.existsSync(file)) {
+    const previous = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (previous.calendar === packet.calendar)
+      packet.snapshot.calls = previous.snapshot.calls ?? [];
+  }
+  const temporary = file + "." + process.pid + ".tmp";
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(packet));
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+  const entries = Object.entries(defaultBriefs ?? {}).filter(([, n]) => Boolean(n));
+  const dbPath = path.join(base, "peacockery-meetily.sqlite");
+  if (!entries.length) {
+    console.log(
+      JSON.stringify({
+        agenda_written: true,
+        briefs_seeded: true,
+        seeded_keys: [],
+      })
+    );
+    return;
+  }
+  if (!fs.existsSync(dbPath)) {
+    console.log(
+      JSON.stringify({
+        agenda_written: true,
+        briefs_seeded: false,
+        reason: "db_missing",
+        seeded_keys: [],
+      })
+    );
+    return;
+  }
+  const db = new (require("node:sqlite").DatabaseSync)(dbPath);
+  const seededKeys = [];
+  let inTx = false;
+  try {
+    db.exec("PRAGMA busy_timeout=5000");
+    const insertIgnore = db.prepare(
+      "INSERT OR IGNORE INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1)"
+    );
+    const selectExisting = db.prepare(
+      "SELECT version, notes FROM meeting_briefs WHERE item_key = ?"
+    );
+    const casUpdate = db.prepare(
+      "UPDATE meeting_briefs SET notes = ? WHERE item_key = ? AND version = 1 AND notes = ?"
+    );
+    db.exec("BEGIN IMMEDIATE");
+    inTx = true;
+    for (const [key, notes] of entries) {
+      if (!key.startsWith("event:")) {
+        insertIgnore.run(key, notes);
+        continue;
+      }
+      const allowed = Array.isArray(knownEventSeedHashes?.[key])
+        ? knownEventSeedHashes[key]
+        : [];
+      if (!allowed.length) {
+        const res = insertIgnore.run(key, notes);
+        if (res.changes === 1) {
+          seededKeys.push(key);
+        } else {
+          const existing = selectExisting.get(key);
+          if (
+            existing &&
+            Number(existing.version) === 1 &&
+            String(existing.notes ?? "") === notes
+          ) {
+            seededKeys.push(key);
+          }
+        }
+        continue;
+      }
+      const existing = selectExisting.get(key);
+      if (!existing) {
+        const res = insertIgnore.run(key, notes);
+        if (res.changes === 1) {
+          seededKeys.push(key);
+        }
+        continue;
+      }
+      if (Number(existing.version) !== 1) continue;
+      const existingNotes = String(existing.notes ?? "");
+      if (existingNotes === notes) {
+        seededKeys.push(key);
+        continue;
+      }
+      const existingSha = createHash("sha256")
+        .update(existingNotes, "utf8")
+        .digest("hex");
+      if (!allowed.includes(existingSha)) {
+        continue;
+      }
+      const upd = casUpdate.run(notes, key, existingNotes);
+      if (upd.changes === 1) {
+        seededKeys.push(key);
+      }
+    }
+    db.exec("COMMIT");
+    inTx = false;
+  } catch (error) {
+    if (inTx) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+    }
+    throw error;
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // ignore close error
+    }
+  }
+  console.log(
+    JSON.stringify({
+      agenda_written: true,
+      briefs_seeded: true,
+      seeded_keys: seededKeys,
+    })
+  );
 }
 
 function formatDisplayName(person) {
@@ -1200,17 +1861,36 @@ function receiveSyncedVoiceprints(payload) {
   }
 }
 
-export async function syncVoiceprintGallery(host, { force = false } = {}) {
-  const stateFile = join(
-    homedir(),
-    ".cache/cica-portal/meetily-vp-sync.json"
-  );
+export async function syncVoiceprintGallery(
+  host,
+  {
+    force = false,
+    legacySsh = undefined,
+    spawnFn = spawnSync,
+    fetchFn = fetch,
+    stateFile = join(homedir(), ".cache/cica-portal/meetily-vp-sync.json"),
+    envPath = join(homedir(), ".config/voiceprints/service.env"),
+    cloudCursorFile = join(homedir(), ".cache/cica-portal/cloud-voiceprints-cursor.json"),
+  } = {}
+) {
+  const enableLegacySsh =
+    legacySsh !== undefined
+      ? Boolean(legacySsh)
+      : ["1", "true", "yes"].includes(
+          String(
+            process.env.MEETILY_LEGACY_SSH_VOICEPRINTS ??
+              process.env.VOICEPRINTS_LEGACY_SSH ??
+              ""
+          )
+            .trim()
+            .toLowerCase()
+        );
   const state =
     (await readFile(stateFile, "utf8")
       .then((text) => JSON.parse(text))
       .catch(() => null)) ?? {};
 
-  // Step A (Meetily -> GMK): inspect CICA voiceprint_samples read-only and sync if changed.
+  // Step A (Meetily -> GMK): probe CICA state; legacy SSH gallery_sync only runs on explicit opt-in.
   const probeScript = `
 const fs=require("node:fs"),path=require("node:path"),{DatabaseSync}=require("node:sqlite");
 const base=path.join(process.env.APPDATA,"studio.peacockery.meetily");
@@ -1223,7 +1903,7 @@ if(!hasTable){console.log(JSON.stringify({table_exists:false,count:0,max_updated
 const row=db.prepare("SELECT COUNT(*) AS count, COALESCE(MAX(updated_at), '') AS max_updated_at FROM voiceprint_samples").get();
 console.log(JSON.stringify({table_exists:true,count:Number(row.count)||0,max_updated_at:String(row.max_updated_at||""),synced_exists:syncedExists}));`;
 
-  const probe = spawnSync(
+  const probe = spawnFn(
     "ssh",
     [
       "-o",
@@ -1258,6 +1938,12 @@ console.log(JSON.stringify({table_exists:true,count:Number(row.count)||0,max_upd
       count: 0,
       max_updated_at: "",
     };
+  } else if (!enableLegacySsh) {
+    stepA = {
+      status: "disabled_cloud_authoritative",
+      count: cicaState.count,
+      max_updated_at: cicaState.max_updated_at,
+    };
   } else if (force || localChanged) {
     const vpProject = join(
       homedir(),
@@ -1265,7 +1951,7 @@ console.log(JSON.stringify({table_exists:true,count:Number(row.count)||0,max_upd
     );
     const localUv = join(homedir(), ".local/bin/uv");
     const uvBin = existsSync(localUv) ? localUv : "uv";
-    const syncRun = spawnSync(
+    const syncRun = spawnFn(
       uvBin,
       [
         "run",
@@ -1286,6 +1972,7 @@ console.log(JSON.stringify({table_exists:true,count:Number(row.count)||0,max_upd
       state.cica_count = cicaState.count;
       state.cica_max_updated_at = cicaState.max_updated_at;
       await writeJsonAtomic(stateFile, state);
+      await rm(cloudCursorFile, { force: true }).catch(() => {});
       let syncDetails = null;
       try {
         syncDetails = JSON.parse(syncRun.stdout.trim());
@@ -1320,13 +2007,12 @@ console.log(JSON.stringify({table_exists:true,count:Number(row.count)||0,max_upd
   }
 
   // Step B (GMK -> Meetily): export unified cica gallery and atomically deliver if changed or missing.
-  const envPath = join(homedir(), ".config/voiceprints/service.env");
   const envText = await readFile(envPath, "utf8");
   const apiKey = parseVoiceprintsApiKey(envText);
   if (!apiKey) {
     throw Error("VOICEPRINTS_API_KEY not found in " + envPath);
   }
-  const response = await fetch(
+  const response = await fetchFn(
     "http://127.0.0.1:8047/v1/galleries/cica/export",
     {
       headers: { authorization: "Bearer " + apiKey },
@@ -1349,7 +2035,7 @@ console.log(JSON.stringify({table_exists:true,count:Number(row.count)||0,max_upd
 
   let stepB;
   if (shouldPush) {
-    const push = spawnSync(
+    const push = spawnFn(
       "ssh",
       [
         "-o",
@@ -1394,6 +2080,7 @@ console.log(JSON.stringify({table_exists:true,count:Number(row.count)||0,max_upd
   return {
     host,
     force,
+    legacy_ssh: enableLegacySsh,
     meetily_to_gmk: stepA,
     gmk_to_meetily: stepB,
   };

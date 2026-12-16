@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,11 +13,15 @@ import {
   buildDefaultCallBrief,
   buildDefaultEventBrief,
   cleanEventNotes,
+  extractVcalOccurrence,
   isSkippableMeeting,
   loadMirrorCompanyIndex,
   loadSentMeetingForwards,
   matchMirrorCompany,
+  persistSeededEventHashes,
+  receiveAgenda,
   stripCompanySuffix,
+  syncVoiceprintGallery,
 } from "./meeting-workspace.mjs";
 
 test("buildDefaultCallBrief extracts objective, context, contacts, and trailing Trello URL", () => {
@@ -415,18 +420,33 @@ test("loadSentMeetingForwards and augmentEventInvitees augment FW invites safely
     assert.equal(augmentedAgru[2].name, "Watson Tseng");
     assert.equal(augmentedAgru[3].name, "Kiefer Koehle");
 
-    // Existing attendee with same normalized name under another email is not duplicated
-    const dedupeByNameEvent = {
+    // Distinct verified emails with the same display name MUST BOTH be preserved!
+    const sameNameDistinctEmailsEvent = {
       ...agruEvent,
       invitees: [
         ...agruEvent.invitees,
         { name: "Watson Tseng", email: "watson.alt@example.com" },
       ],
     };
-    const deduped = augmentEventInvitees(dedupeByNameEvent, forwards);
-    assert.equal(
-      deduped.filter((p) => p.name.toLowerCase() === "watson tseng").length,
-      1
+    const preservedBoth = augmentEventInvitees(sameNameDistinctEmailsEvent, forwards);
+    assert.deepEqual(
+      preservedBoth
+        .filter((p) => p.name.toLowerCase() === "watson tseng")
+        .map((p) => p.email),
+      ["watson.alt@example.com", "watson.tseng@cicahuntek.us"]
+    );
+
+    // Email-less existing entry IS deduplicated/upgraded by display name when forward supplies email.
+    const namelessExistingEvent = {
+      ...agruEvent,
+      invitees: [...agruEvent.invitees, { name: "Watson Tseng", email: "" }],
+    };
+    const upgradedNameless = augmentEventInvitees(namelessExistingEvent, forwards);
+    assert.deepEqual(
+      upgradedNameless
+        .filter((p) => p.name.toLowerCase() === "watson tseng")
+        .map((p) => p.email),
+      ["watson.tseng@cicahuntek.us"]
     );
 
     // Unwrapped vCal-Uid matches Google Calendar UID even if title changed
@@ -494,7 +514,7 @@ test("applyDefaultBriefs refreshes v1 seeded events while preserving v2 and cust
       1
     );
 
-    applyDefaultBriefs(
+    const applyRes = applyDefaultBriefs(
       db,
       {
         "event:forma": newSeed,
@@ -524,7 +544,418 @@ test("applyDefaultBriefs refreshes v1 seeded events while preserving v2 and cust
     assert.deepEqual(rows["event:brand-new"], { notes: "Brand new v1 seed", version: 1 });
     assert.deepEqual(rows["task:call-1"], { notes: customTaskV1, version: 1 });
     assert.deepEqual(rows["task:call-2"], { notes: "Objective: New task v1 seed", version: 1 });
+    assert.deepEqual(applyRes.seededKeys.sort(), ["event:brand-new", "event:forma"]);
+
+    // Finding #7: Even when knownEventSeedHashes is null (no prior recorded seed),
+    // a concurrently created manual v1 brief MUST survive INSERT OR IGNORE untouched!
+    db.prepare("INSERT INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1)").run(
+      "event:concurrent-manual",
+      "Concurrent manual v1 brief"
+    );
+    const concurrentRes = applyDefaultBriefs(db, {
+      "event:concurrent-manual": "Deterministic seed must not overwrite manual v1",
+      "event:fresh-null-hashes": "Inserted via INSERT OR IGNORE",
+    });
+    const concurrentRow = db
+      .prepare("SELECT notes, version FROM meeting_briefs WHERE item_key = ?")
+      .get("event:concurrent-manual");
+    assert.deepEqual(
+      { notes: concurrentRow.notes, version: concurrentRow.version },
+      { notes: "Concurrent manual v1 brief", version: 1 }
+    );
+    const freshRow = db
+      .prepare("SELECT notes, version FROM meeting_briefs WHERE item_key = ?")
+      .get("event:fresh-null-hashes");
+    assert.deepEqual(
+      { notes: freshRow.notes, version: freshRow.version },
+      { notes: "Inserted via INSERT OR IGNORE", version: 1 }
+    );
+    assert.deepEqual(concurrentRes.seededKeys, ["event:fresh-null-hashes"]);
+
+    // Finding #7: Deleted previously-seeded row falls back to INSERT OR IGNORE cleanly.
+    db.prepare("DELETE FROM meeting_briefs WHERE item_key = ?").run("event:forma");
+    const reinserted = applyDefaultBriefs(
+      db,
+      { "event:forma": "Re-seeded after deletion" },
+      { knownEventSeedHashes: { "event:forma": [sha(oldSeed), sha(newSeed)] } }
+    );
+    assert.deepEqual(reinserted.seededKeys, ["event:forma"]);
+    const reinsertedRow = db
+      .prepare("SELECT notes, version FROM meeting_briefs WHERE item_key = ?")
+      .get("event:forma");
+    assert.deepEqual(
+      { notes: reinsertedRow.notes, version: reinsertedRow.version },
+      { notes: "Re-seeded after deletion", version: 1 }
+    );
     db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("extractVcalOccurrence and recurring forward matching attach to Week 1 only", () => {
+  const estVcal = [
+    "BEGIN:VCALENDAR",
+    "BEGIN:VTIMEZONE",
+    "TZID:Eastern Standard Time",
+    "BEGIN:STANDARD",
+    "DTSTART:16010101T020000",
+    "TZOFFSETFROM:-0400",
+    "TZOFFSETTO:-0500",
+    "END:STANDARD",
+    "END:VTIMEZONE",
+    "BEGIN:VEVENT",
+    "DTSTART;TZID=Eastern Standard Time:20261216T110000",
+    "END:VEVENT",
+    "END:VCALENDAR",
+  ].join("\r\n");
+  assert.deepEqual(extractVcalOccurrence(estVcal), {
+    occurrenceTs: Date.parse("2026-12-16T16:00:00Z") / 1000,
+    occurrenceDate: null,
+  });
+
+  const recVcal =
+    "BEGIN:VCALENDAR\nBEGIN:VEVENT\nRECURRENCE-ID;TZID=US Mountain Standard Time:20261216T090000\nEND:VEVENT\nEND:VCALENDAR";
+  assert.deepEqual(extractVcalOccurrence(recVcal), {
+    occurrenceTs: Date.parse("2026-12-16T16:00:00Z") / 1000,
+    occurrenceDate: null,
+  });
+
+  const dateVcal =
+    "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:20261216\nEND:VEVENT\nEND:VCALENDAR";
+  assert.deepEqual(extractVcalOccurrence(dateVcal), {
+    occurrenceTs: null,
+    occurrenceDate: "2026-12-16",
+  });
+
+  const seriesUid = "weekly-series-001";
+  const week1 = {
+    id: "wk1",
+    title: "Weekly Supply Chain Sync",
+    start: "2026-12-16T16:00:00+00:00",
+    end: "2026-12-16T16:30:00+00:00",
+    iCalUId: seriesUid,
+    organizer: { name: "Chi Ejimofor", email: "chi.ejimofor.00018@cicahuntek.us" },
+    invitees: [{ name: "John Smith", email: "john.smith@acme.com" }],
+  };
+  const week2 = {
+    ...week1,
+    id: "wk2",
+    start: "2026-12-23T16:00:00+00:00",
+    end: "2026-12-23T16:30:00+00:00",
+  };
+  const peerEvents = [week1, week2];
+
+  const forwards = [
+    {
+      docId: "fwd-dtstart",
+      subject: "FW: Weekly Supply Chain Sync",
+      normalizedSubject: "weekly supply chain sync",
+      mailTs: Date.parse("2026-12-15T20:00:00Z") / 1000,
+      uids: [seriesUid],
+      occurrenceTs: Date.parse("2026-12-16T16:00:00Z") / 1000,
+      occurrenceDate: null,
+      recipients: [{ name: "John Smith", email: "john.smith@other.com" }],
+    },
+    {
+      docId: "fwd-no-dtstart",
+      subject: "FW: Weekly Supply Chain Sync",
+      normalizedSubject: "weekly supply chain sync",
+      mailTs: Date.parse("2026-12-15T21:00:00Z") / 1000,
+      uids: [seriesUid],
+      occurrenceTs: null,
+      occurrenceDate: null,
+      recipients: [{ name: "Nearest Only", email: "nearest@vendor.com" }],
+    },
+    {
+      docId: "fwd-value-date",
+      subject: "FW: Weekly Supply Chain Sync",
+      normalizedSubject: "weekly supply chain sync",
+      mailTs: Date.parse("2026-12-15T22:00:00Z") / 1000,
+      uids: [seriesUid],
+      occurrenceTs: null,
+      occurrenceDate: "2026-12-16",
+      recipients: [{ name: "Date Guest", email: "date.guest@vendor.com" }],
+    },
+  ];
+
+  const wk1Invitees = augmentEventInvitees(week1, forwards, { peerEvents });
+  const wk2Invitees = augmentEventInvitees(week2, forwards, { peerEvents });
+
+  // Week 1 gets all three forwards AND preserves both "John Smith" distinct emails.
+  assert.deepEqual(
+    wk1Invitees.map((p) => p.email),
+    [
+      "john.smith@acme.com",
+      "john.smith@other.com",
+      "nearest@vendor.com",
+      "date.guest@vendor.com",
+    ]
+  );
+  // Week 2 gets NONE of Week 1's forwards!
+  assert.deepEqual(
+    wk2Invitees.map((p) => p.email),
+    ["john.smith@acme.com"]
+  );
+});
+
+test("persistSeededEventHashes fails closed on SSH/SQLite error and preserves previous hashes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "meetily-seeded-"));
+  try {
+    const seededFile = join(dir, "meetily-seeded-events.json");
+    const prevSeeded = {
+      "event:existing": {
+        hashes: ["prior-hash-1"],
+        updated_at: "2026-12-15T12:00:00.000Z",
+      },
+    };
+    writeFileSync(seededFile, JSON.stringify(prevSeeded, null, 2) + "\n", "utf8");
+
+    // 1) Non-zero SSH / SQLite seeding failure MUST throw and leave meetily-seeded-events.json untouched!
+    await assert.rejects(
+      () =>
+        persistSeededEventHashes({
+          seededFile,
+          prevSeeded,
+          seededEventHashes: { "event:new": "new-hash-999" },
+          deliveryResult: { status: 1, stdout: "", stderr: "SQLITE_BUSY" },
+          nowMs: Date.parse("2026-12-16T12:00:00Z"),
+        }),
+      /CICA agenda delivery failed/
+    );
+    assert.deepEqual(JSON.parse(readFileSync(seededFile, "utf8")), prevSeeded);
+
+    // 2) Remote report with briefs_seeded=false MUST preserve previous hashes without corrupting cache!
+    const unconfirmed = await persistSeededEventHashes({
+      seededFile,
+      prevSeeded,
+      seededEventHashes: { "event:new": "new-hash-999" },
+      deliveryResult: {
+        status: 0,
+        stdout: JSON.stringify({
+          agenda_written: true,
+          briefs_seeded: false,
+          reason: "db_missing",
+          seeded_keys: [],
+        }),
+      },
+      nowMs: Date.parse("2026-12-16T12:00:00Z"),
+    });
+    assert.equal(unconfirmed.persisted, false);
+    assert.deepEqual(JSON.parse(readFileSync(seededFile, "utf8")), prevSeeded);
+
+    // 3) Confirmed seeding persists ONLY keys in seeded_keys (not skipped custom v1 events).
+    const ok = await persistSeededEventHashes({
+      seededFile,
+      prevSeeded,
+      seededEventHashes: {
+        "event:new": "new-hash-999",
+        "event:custom-skipped": "unused-hash-000",
+      },
+      deliveryResult: {
+        status: 0,
+        stdout: JSON.stringify({
+          agenda_written: true,
+          briefs_seeded: true,
+          seeded_keys: ["event:new"],
+        }),
+      },
+      nowMs: Date.parse("2026-12-16T12:00:00Z"),
+    });
+    assert.equal(ok.persisted, true);
+    const saved = JSON.parse(readFileSync(seededFile, "utf8"));
+    assert.deepEqual(saved["event:existing"].hashes, ["prior-hash-1"]);
+    assert.deepEqual(saved["event:new"].hashes, ["new-hash-999"]);
+    assert.equal(saved["event:custom-skipped"], undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("syncVoiceprintGallery disables legacy SSH gallery_sync by default and honors explicit opt-in", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "meetily-vp-"));
+  const savedLegacyEnv1 = process.env.MEETILY_LEGACY_SSH_VOICEPRINTS;
+  const savedLegacyEnv2 = process.env.VOICEPRINTS_LEGACY_SSH;
+  delete process.env.MEETILY_LEGACY_SSH_VOICEPRINTS;
+  delete process.env.VOICEPRINTS_LEGACY_SSH;
+  try {
+    const stateFile = join(dir, "meetily-vp-sync.json");
+    const envPath = join(dir, "service.env");
+    const cloudCursorFile = join(dir, "cloud-voiceprints-cursor.json");
+    writeFileSync(envPath, "VOICEPRINTS_API_KEY=local-key\n", "utf8");
+    writeFileSync(cloudCursorFile, JSON.stringify({ cursor: "2026-12-16T17:00:00Z" }), "utf8");
+
+    const spawnCalls = [];
+    const fakeSpawn = (cmd, args) => {
+      spawnCalls.push({ cmd, args });
+      if (cmd === "ssh" && args.includes("cica")) {
+        // First call is probe, second call is push of synced-voiceprints.json
+        if (spawnCalls.filter((c) => c.cmd === "ssh").length === 1) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              table_exists: true,
+              count: 5,
+              max_updated_at: "2026-12-16T17:00:00Z",
+              synced_exists: true,
+            }),
+          };
+        }
+        return { status: 0, stdout: "" };
+      }
+      return { status: 0, stdout: JSON.stringify({ cica_sync: { ok: true } }) };
+    };
+    const fakeFetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        model: "wespeaker-samresnet100-vb2",
+        updated_at: "2026-12-16T17:00:00Z",
+        speaker_count: 2,
+        sample_count: 5,
+        samples: [],
+      }),
+    });
+
+    // Default routine run: NEVER calls gallery_sync.py sync-meetily and preserves cloud cursor!
+    const defaultRes = await syncVoiceprintGallery("cica", {
+      force: true,
+      spawnFn: fakeSpawn,
+      fetchFn: fakeFetch,
+      stateFile,
+      envPath,
+      cloudCursorFile,
+    });
+    assert.equal(defaultRes.legacy_ssh, false);
+    assert.equal(defaultRes.meetily_to_gmk.status, "disabled_cloud_authoritative");
+    assert.equal(
+      spawnCalls.some((c) => c.args.some((a) => String(a).includes("gallery_sync.py"))),
+      false
+    );
+    assert.equal(existsSync(cloudCursorFile), true);
+
+    // Explicit legacySsh=true opt-in runs gallery_sync.py and clears cloud cursor for full reconcile!
+    spawnCalls.length = 0;
+    const legacyRes = await syncVoiceprintGallery("cica", {
+      force: true,
+      legacySsh: true,
+      spawnFn: fakeSpawn,
+      fetchFn: fakeFetch,
+      stateFile,
+      envPath,
+      cloudCursorFile,
+    });
+    assert.equal(legacyRes.legacy_ssh, true);
+    assert.equal(legacyRes.meetily_to_gmk.status, "synced");
+    assert.equal(
+      spawnCalls.some((c) => c.args.some((a) => String(a).includes("gallery_sync.py"))),
+      true
+    );
+    assert.equal(existsSync(cloudCursorFile), false);
+  } finally {
+    if (savedLegacyEnv1 !== undefined) process.env.MEETILY_LEGACY_SSH_VOICEPRINTS = savedLegacyEnv1;
+    if (savedLegacyEnv2 !== undefined) process.env.VOICEPRINTS_LEGACY_SSH = savedLegacyEnv2;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("receiveAgenda executes atomic CAS in Node child and fails non-zero on SQLite error", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "meetily-recv-"));
+  try {
+    const appData = join(dir, "appdata");
+    const meetilyDir = join(appData, "studio.peacockery.meetily");
+    mkdirSync(meetilyDir, { recursive: true });
+    writeFileSync(
+      join(meetilyDir, "outlook-calendar.json"),
+      JSON.stringify({ calendar: "cal-123", disabled: false }),
+      "utf8"
+    );
+    const dbPath = join(meetilyDir, "peacockery-meetily.sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE meeting_briefs (
+        item_key TEXT PRIMARY KEY,
+        notes TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1
+      );
+    `);
+    const oldSeed = "Old deterministic seed";
+    const newSeed = "Updated deterministic seed";
+    const sha = (s) => createHash("sha256").update(s, "utf8").digest("hex");
+    db.prepare("INSERT INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1)").run(
+      "event:manual",
+      "Manual v1 brief created concurrently"
+    );
+    db.prepare("INSERT INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1)").run(
+      "event:seeded",
+      oldSeed
+    );
+    db.close();
+
+    const packet = { calendar: "cal-123", snapshot: { events: [], calls: [] } };
+    const defaultBriefs = {
+      "event:manual": "Must not overwrite manual v1",
+      "event:seeded": newSeed,
+      "event:new": "Fresh seed",
+    };
+    const knownHashes = { "event:seeded": [sha(oldSeed)] };
+
+    const run = spawnSync(process.execPath, ["--no-warnings", "-"], {
+      env: { ...process.env, APPDATA: appData },
+      input: `(${receiveAgenda.toString()})(${JSON.stringify(packet)},false,${JSON.stringify(defaultBriefs)},${JSON.stringify(knownHashes)});`,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+
+    const seededFile = join(dir, "meetily-seeded-events.json");
+    const persistRes = await persistSeededEventHashes({
+      seededFile,
+      prevSeeded: {},
+      seededEventHashes: {
+        "event:manual": sha(defaultBriefs["event:manual"]),
+        "event:seeded": sha(newSeed),
+        "event:new": sha(defaultBriefs["event:new"]),
+      },
+      deliveryResult: run,
+    });
+    assert.equal(persistRes.persisted, true);
+    assert.deepEqual(persistRes.keys.sort(), ["event:new", "event:seeded"]);
+
+    const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+    assert.equal(
+      checkDb.prepare("SELECT notes FROM meeting_briefs WHERE item_key = ?").get("event:manual").notes,
+      "Manual v1 brief created concurrently"
+    );
+    assert.equal(
+      checkDb.prepare("SELECT notes FROM meeting_briefs WHERE item_key = ?").get("event:seeded").notes,
+      newSeed
+    );
+    assert.equal(
+      checkDb.prepare("SELECT notes FROM meeting_briefs WHERE item_key = ?").get("event:new").notes,
+      "Fresh seed"
+    );
+    checkDb.close();
+
+    // Corrupt SQLite DB -> receiveAgenda MUST fail non-zero and persistSeededEventHashes MUST NOT overwrite cache!
+    const beforeCache = readFileSync(seededFile, "utf8");
+    writeFileSync(dbPath, "not a valid sqlite file", "utf8");
+    const failRun = spawnSync(process.execPath, ["--no-warnings", "-"], {
+      env: { ...process.env, APPDATA: appData },
+      input: `(${receiveAgenda.toString()})(${JSON.stringify(packet)},false,${JSON.stringify({ "event:broken": "seed" })},{});`,
+      encoding: "utf8",
+    });
+    assert.notEqual(failRun.status, 0);
+    await assert.rejects(
+      () =>
+        persistSeededEventHashes({
+          seededFile,
+          prevSeeded: JSON.parse(beforeCache),
+          seededEventHashes: { "event:broken": sha("seed") },
+          deliveryResult: failRun,
+        }),
+      /CICA agenda delivery failed/
+    );
+    assert.equal(readFileSync(seededFile, "utf8"), beforeCache);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
