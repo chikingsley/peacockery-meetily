@@ -178,8 +178,11 @@ export const voiceService = {
   testConnection: () => invoke<ConnectionTestResult>("voice_test_connection"),
   listModels: () => invoke<VoiceModels>("voice_list_models"),
   activateAccess: (code: string) => invoke<string>("activate_access", { code }),
-  translateCaption: (language: string, text: string) =>
-    invoke<string>("translate_caption", { language, text }),
+  translateCaption: (
+    language: string,
+    text: string,
+    targetLanguage: "en" | "zh-TW" = "en"
+  ) => invoke<string>("translate_caption", { language, targetLanguage, text }),
 
   // --- Publication, Outlook, Updates -------------------------------------
   getPublicationDefault: () => invoke<boolean>("publication_default"),

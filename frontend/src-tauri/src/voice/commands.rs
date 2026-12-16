@@ -109,40 +109,81 @@ pub async fn voice_list_models(voice: State<'_, VoiceService>) -> Result<ModelLi
     })
 }
 
+pub(crate) fn normalize_caption_target_lang(
+    target_language: Option<&str>,
+) -> Result<&'static str, String> {
+    match target_language.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok("en"),
+        Some(lang) if lang.eq_ignore_ascii_case("en") => Ok("en"),
+        Some(lang)
+            if lang.eq_ignore_ascii_case("zh-tw") || lang.eq_ignore_ascii_case("zh-hant") =>
+        {
+            Ok("zh-TW")
+        }
+        Some(other) => Err(format!("Unsupported caption target language: {other}")),
+    }
+}
+
+async fn cached_caption_translation(
+    pool: &sqlx::SqlitePool,
+    source_lang: &str,
+    target_lang: &str,
+    source_text: &str,
+) -> Result<Option<String>, String> {
+    sqlx::query_scalar(
+        "SELECT translated_text FROM caption_translations_v2 WHERE source_lang = ? AND target_lang = ? AND source_text = ?",
+    )
+    .bind(source_lang)
+    .bind(target_lang)
+    .bind(source_text)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+async fn store_caption_translation(
+    pool: &sqlx::SqlitePool,
+    source_lang: &str,
+    target_lang: &str,
+    source_text: &str,
+    translated_text: &str,
+) -> Result<(), String> {
+    if translated_text.trim().is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT OR IGNORE INTO caption_translations_v2(source_lang, target_lang, source_text, translated_text) VALUES(?, ?, ?, ?)",
+    )
+    .bind(source_lang)
+    .bind(target_lang)
+    .bind(source_text)
+    .bind(translated_text)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn translate_caption(
     voice: State<'_, VoiceService>,
     state: State<'_, crate::state::AppState>,
     language: String,
+    target_language: Option<String>,
     text: String,
 ) -> Result<String, String> {
+    let target_lang = normalize_caption_target_lang(target_language.as_deref())?;
     let pool = state.db_manager.pool();
-    let cached: Option<String> = sqlx::query_scalar(
-        "SELECT english FROM caption_translations WHERE source_lang=? AND source_text=?",
-    )
-    .bind(&language)
-    .bind(&text)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    if let Some(english) = cached {
-        return Ok(english);
+    if let Some(cached) = cached_caption_translation(pool, &language, target_lang, &text).await? {
+        return Ok(cached);
     }
-    let english = voice
+    let translated = voice
         .client()?
-        .translate_caption(&language, &text)
+        .translate_caption(&language, target_lang, &text)
         .await
         .map_err(|e| describe_error(&e))?;
-    sqlx::query(
-        "INSERT OR IGNORE INTO caption_translations(source_lang,source_text,english) VALUES(?,?,?)",
-    )
-    .bind(language)
-    .bind(text)
-    .bind(&english)
-    .execute(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(english)
+    store_caption_translation(pool, &language, target_lang, &text, &translated).await?;
+    Ok(translated)
 }
 
 #[cfg(test)]
@@ -178,5 +219,77 @@ mod tests {
             .find(|o| o.id == "elevenlabs-scribe_v3")
             .unwrap();
         assert!(scribe.available && scribe.supports_diarization && scribe.recommended);
+    }
+
+    #[test]
+    fn normalize_caption_target_lang_maps_aliases_and_rejects_unsupported() {
+        assert_eq!(normalize_caption_target_lang(None).unwrap(), "en");
+        assert_eq!(normalize_caption_target_lang(Some("")).unwrap(), "en");
+        assert_eq!(normalize_caption_target_lang(Some("en")).unwrap(), "en");
+        assert_eq!(normalize_caption_target_lang(Some("EN")).unwrap(), "en");
+        assert_eq!(
+            normalize_caption_target_lang(Some("zh-TW")).unwrap(),
+            "zh-TW"
+        );
+        assert_eq!(
+            normalize_caption_target_lang(Some("zh-Hant")).unwrap(),
+            "zh-TW"
+        );
+        assert_eq!(
+            normalize_caption_target_lang(Some(" zh-hant ")).unwrap(),
+            "zh-TW"
+        );
+        assert!(normalize_caption_target_lang(Some("zh-CN")).is_err());
+        assert!(normalize_caption_target_lang(Some("fr")).is_err());
+    }
+
+    #[tokio::test]
+    async fn caption_translation_v2_cache_isolates_target_languages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::DatabaseManager::open(&dir.path().join("test.sqlite"))
+            .await
+            .unwrap();
+        let pool = db.pool();
+
+        assert_eq!(
+            cached_caption_translation(pool, "en", "zh-TW", "Hey Luke")
+                .await
+                .unwrap(),
+            None
+        );
+        store_caption_translation(pool, "en", "zh-TW", "Hey Luke", "嗨 Luke")
+            .await
+            .unwrap();
+        store_caption_translation(pool, "en", "en", "Hey Luke", "Hey Luke")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cached_caption_translation(pool, "en", "zh-TW", "Hey Luke")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("嗨 Luke")
+        );
+        assert_eq!(
+            cached_caption_translation(pool, "en", "en", "Hey Luke")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Hey Luke")
+        );
+
+        // Blank translations are not persisted into the cache.
+        store_caption_translation(pool, "en", "zh-TW", "Empty check", "   ")
+            .await
+            .unwrap();
+        assert_eq!(
+            cached_caption_translation(pool, "en", "zh-TW", "Empty check")
+                .await
+                .unwrap(),
+            None
+        );
+
+        db.cleanup().await;
     }
 }

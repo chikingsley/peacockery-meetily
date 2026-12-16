@@ -83,6 +83,7 @@ Model allow-lists (labels shown in the UI; availability = present in `GET /v1/mo
   - Voxtral 3 batch: `result.content.speaker_turns.items[{start_seconds,end_seconds,text,speaker}]` (and segments).
   - Keyterms: `provider_options.elevenlabs.keyterms` (Scribe), `provider_options.mistral.contextBias` (Voxtral), `provider_options.deepgram.keyterm` (Nova).
 - Text: `POST /v1/text {model, messages, maxOutputTokens, context:{conversationId,turnId}, routing:{fallbackModels}}` → `{text, model, provider, usage, finishReason}`. Hard 10 s per attempt server-side.
+- Caption translation: `POST /v1/text/translate {source_lang, target_lang, text}` → `{model, text}` (`target_lang`: `"en"` or `"zh-TW"`). Long spoken turns are split at 600-character sentence/whitespace boundaries with a 20 s per-chunk timeout.
 
 ## 4. Audio pipeline
 
@@ -156,6 +157,10 @@ meeting_publications(meeting_id TEXT PK REFERENCES meetings(id) ON DELETE CASCAD
                      state TEXT NOT NULL DEFAULT 'queued', upload_id TEXT, parts_json TEXT NOT NULL DEFAULT '[]',
                      bytes_sent, total_bytes, attempts, retry_at INTEGER NOT NULL DEFAULT 0, error TEXT)
                      -- one row per meeting queued for CICA publication (Automatic publication below)
+caption_translations_v2(source_lang TEXT NOT NULL, target_lang TEXT NOT NULL,
+                        source_text TEXT NOT NULL, translated_text TEXT NOT NULL,
+                        PRIMARY KEY (source_lang, target_lang, source_text))
+                        -- additive migration 20261215000000_caption_translations_v2.sql backfills legacy caption_translations rows as target_lang = 'en'
 ```
 
 SQLite maintains the review transcript count on insert, delete and move. An index on meeting ID supports the review worker’s last-row lookup. The review receipt tracks transcript replacement as well as row count. The worker rechecks the revision before applying inferred names and outcomes. Final transcript saves and speaker edits reserve the SQLite writer before reading existing names.
@@ -186,6 +191,7 @@ Voice settings:
 - `voice_get_key_status() -> KeyStatus = {configured: bool, masked: string|null}`
 - `voice_test_connection() -> {ok: bool, environment: string|null, latency_ms: number, error: string|null}`
 - `voice_list_models() -> {live: ModelOption[], final: ModelOption[], summary: ModelOption[], error: string|null}` (`error` set when `GET /v1/models` failed; the curated lists are still returned, all marked unavailable) where `ModelOption = {id, label, note, available: bool, supports_diarization: bool, recommended: bool}`
+- `translate_caption(language, target_language?, text) -> string`: normalizes `target_language` (`None`/`"en"` to `"en"`, `"zh-TW"`/`"zh-Hant"` to `"zh-TW"`, rejecting unsupported values), caches results in `caption_translations_v2`, and calls `POST /v1/text/translate`
 
 Meetings / transcripts:
 
@@ -243,6 +249,8 @@ Next.js 16, React 19, Tailwind 4 and BlockNote 0.57 build the static export that
 The shadcn shell (`components/ui/sidebar.tsx`) owns the sidebar collapse state, kept in localStorage. Meeting data lives in `contexts/MeetingContext.tsx` (`MeetingProvider`, `useMeetings`); `hooks/meeting-details/useSummaryPolling.ts` owns summary polling. New meeting and the tray's `open-recording-setup` event open recording setup; Start recording sends the title, mode, calendar event, publication choice and selected devices to Rust. While a recording is active or transitioning, non-home routes render a persistent `ActiveRecordingBanner` below the header with live status, elapsed duration, title, Return, Stop and Discard controls, and `/calls` marks the live attempt as `Recording now` with one-click `End & call` handoff that stops the current call without intermediate navigation before starting the next.
 
 Search debounces 200 ms and invalidates prior responses immediately, including on clear and unmount. Rust returns at most 100 distinct meeting hits, newest first, from the best transcript. SQL wildcard characters are escaped so search terms are literal. Indexed full-text search remains a separate scaling option.
+
+Inline caption translation (`lib/captions.ts`, `components/EnglishCaption.tsx`, `components/CaptionTranslationToggle.tsx`) exposes a compact `Translate` toolbar toggle in both Live Recording and Past Meeting Details supporting four persisted modes (`en`, `zh-TW`, `both`, `off`, stored in `localStorage` under `peacockery-meetily.captionTranslationMode`, defaulting to `en`). Live `transcript-update` prefetching and inline captions stay reactively synced via `useCaptionTranslationMode()`, caching translations in memory by `${targetLang}:${sourceLang}:${sourceText}` so switching modes updates both views with zero layout flash.
 
 Ultracite's core, React, Next.js, anti-slop, and shadcn presets run through Oxlint. Oxfmt uses Ultracite's formatter preset through explicit config. Project exceptions are documented inline: component naming, native callback APIs, compiler-only checks, runtime parsers, native test fixtures, and measured transcript virtualization. `pnpm check` runs the complete frontend gate.
 

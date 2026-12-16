@@ -3,6 +3,7 @@
 import { Copy, FolderOpen, Loader2, RefreshCw } from "lucide-react";
 import { useState } from "react";
 
+import { CaptionTranslationToggle } from "@/components/CaptionTranslationToggle";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
 import type { TranscriptSource } from "@/types/voice";
@@ -42,51 +43,54 @@ export function TranscriptButtonGroup({
 
   return (
     <div className="flex w-full flex-col items-center gap-2">
-      <ButtonGroup>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={onCopyTranscript}
-          disabled={transcriptCount === 0}
-          title={
-            transcriptCount === 0
-              ? "No transcript available"
-              : "Copy transcript"
-          }
-        >
-          <Copy />
-          <span className="hidden @[22rem]:inline">Copy</span>
-        </Button>
+      <div className="flex flex-wrap items-center justify-center gap-2">
+        <CaptionTranslationToggle align="start" />
+        <ButtonGroup>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onCopyTranscript}
+            disabled={transcriptCount === 0}
+            title={
+              transcriptCount === 0
+                ? "No transcript available"
+                : "Copy transcript"
+            }
+          >
+            <Copy />
+            <span className="hidden @[22rem]:inline">Copy</span>
+          </Button>
 
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={onOpenMeetingFolder}
-          title="Open the recording folder"
-        >
-          <FolderOpen className="@[22rem]:mr-2" size={18} />
-          <span className="hidden @[22rem]:inline">Folder</span>
-        </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={onOpenMeetingFolder}
+            title="Open the recording folder"
+          >
+            <FolderOpen className="@[22rem]:mr-2" size={18} />
+            <span className="hidden @[22rem]:inline">Folder</span>
+          </Button>
 
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => setShowDialog(true)}
-          disabled={isFinalRunning}
-          title={
-            hasFinal
-              ? "Re-run the final transcript"
-              : "Run the final transcript"
-          }
-        >
-          {isFinalRunning ? (
-            <Loader2 className="animate-spin @[22rem]:mr-2" size={18} />
-          ) : (
-            <RefreshCw className="@[22rem]:mr-2" size={18} />
-          )}
-          <span>Reprocess audio…</span>
-        </Button>
-      </ButtonGroup>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setShowDialog(true)}
+            disabled={isFinalRunning}
+            title={
+              hasFinal
+                ? "Re-run the final transcript"
+                : "Run the final transcript"
+            }
+          >
+            {isFinalRunning ? (
+              <Loader2 className="animate-spin @[22rem]:mr-2" size={18} />
+            ) : (
+              <RefreshCw className="@[22rem]:mr-2" size={18} />
+            )}
+            <span>Reprocess audio…</span>
+          </Button>
+        </ButtonGroup>
+      </div>
 
       <div className="flex items-center gap-2 text-xs">
         {source === "final" && (

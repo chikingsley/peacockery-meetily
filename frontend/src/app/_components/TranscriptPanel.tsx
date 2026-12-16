@@ -13,6 +13,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { AudioDeviceWarning } from "@/components/AudioDeviceWarning";
+import { CaptionTranslationToggle } from "@/components/CaptionTranslationToggle";
 import { MeetingBrief } from "@/components/MeetingBrief";
 import { RecordingStatusPopover } from "@/components/RecordingStatusPopover";
 import { SplitPaneView } from "@/components/SplitPaneView";
@@ -269,6 +270,7 @@ export function TranscriptPanel() {
           <RecordingStatusPopover liveStatus={liveStatus} timeLeft={timeLeft} />
         </div>
         <div className="flex shrink-0 items-center gap-2">
+          <CaptionTranslationToggle />
           <Button
             type="button"
             variant="outline"
