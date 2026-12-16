@@ -111,7 +111,7 @@ export function services() {
     process.env.PEACOCKERY_VOICE_ADMIN_API_KEY ??
     parseEnv(
       fs.readFileSync(
-        path.resolve(root, "../peacockery-voice/.dev.vars"),
+        path.resolve(root, "../../gpu/peacockery-voice/.dev.vars"),
         "utf8"
       )
     ).PEACOCKERY_VOICE_ADMIN_API_KEY;

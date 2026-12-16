@@ -1,5 +1,6 @@
 // GMK owns the CRM mirror and the portal's staged recording folders.
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -7,6 +8,15 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const INTERNAL_DOMAINS = new Set(["cicahuntek.us", "cicahuntek.com.tw"]);
+export const CICA_ARCHIVE_SCOPE = "F3645E77-E24A-4686-9DA7-2C1C6B7F2578";
+export const DEFAULT_ARCHIVE_DB = join(
+  homedir(),
+  "data/communications-archive/index.sqlite"
+);
+const CICAHUNTEK_SUFFIX_RE = /\s*[(（]\s*Cicahunt(?:ek|nek)\s*[)）]\s*$/i;
+const FW_SUBJECT_PREFIX_RE = /^(?:fw|fwd):\s*/i;
+const FW_SUBJECT_STRIP_RE = /^(?:(?:fw|fwd):\s*)+/i;
+const VCAL_UID_HEX_MARKER = "7643616C2D556964";
 const GENERIC_EMAIL_DOMAINS = new Set([
   "cicahuntek.us",
   "cicahuntek.com.tw",
@@ -239,10 +249,384 @@ export function matchMirrorCompany(
   return null;
 }
 
+export function stripCompanySuffix(name = "") {
+  return String(name ?? "").trim().replace(CICAHUNTEK_SUFFIX_RE, "").trim();
+}
+
+export function normalizeMeetingSubject(subject = "") {
+  return String(subject ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function unwrapMeetingUids(rawUid = "") {
+  const out = new Set();
+  const trimmed = String(rawUid ?? "").trim();
+  if (!trimmed) return out;
+  out.add(trimmed.toLowerCase());
+  const upper = trimmed.toUpperCase();
+  const idx = upper.indexOf(VCAL_UID_HEX_MARKER);
+  if (idx !== -1) {
+    const rest = upper.slice(idx + VCAL_UID_HEX_MARKER.length);
+    if (rest.length > 8) {
+      let payloadHex = rest.slice(8);
+      if (payloadHex.endsWith("00")) {
+        payloadHex = payloadHex.slice(0, -2);
+      }
+      if (payloadHex.length >= 2 && payloadHex.length % 2 === 0 && /^[0-9A-F]+$/.test(payloadHex)) {
+        try {
+          const decoded = Buffer.from(payloadHex, "hex")
+            .toString("utf8")
+            .replace(/\0+$/g, "")
+            .trim();
+          if (decoded) out.add(decoded.toLowerCase());
+        } catch {
+          // ignore malformed hex
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function parseAddressList(raw = "") {
+  const values = Array.isArray(raw) ? raw : [raw];
+  const out = [];
+  for (const val of values) {
+    const text = String(val ?? "");
+    if (!text.trim()) continue;
+    const parts = [];
+    let current = "";
+    let inQuotes = false;
+    let inAngle = false;
+    let escaped = false;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (escaped) {
+        current += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\" && inQuotes) {
+        current += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        current += ch;
+        continue;
+      }
+      if (!inQuotes) {
+        if (ch === "<") inAngle = true;
+        else if (ch === ">") inAngle = false;
+        else if (ch === "," && !inAngle) {
+          parts.push(current);
+          current = "";
+          continue;
+        }
+      }
+      current += ch;
+    }
+    if (current) parts.push(current);
+
+    for (const part of parts) {
+      const token = part.trim();
+      if (!token) continue;
+      const angle = /^(.*?)<\s*([^<>\s@]+@[^<>\s@]+)\s*>$/.exec(token);
+      if (angle) {
+        let name = angle[1].trim();
+        if (name.length >= 2 && name.startsWith('"') && name.endsWith('"')) {
+          name = name.slice(1, -1).replace(/\\(["\\])/g, "$1").trim();
+        }
+        const email = angle[2].trim();
+        if (email) out.push({ name, email });
+        continue;
+      }
+      const bare = /^([^\s@<>]+@[^\s@<>]+)$/.exec(token);
+      if (bare) {
+        out.push({ name: "", email: bare[1].trim() });
+      }
+    }
+  }
+  return out;
+}
+
+export function loadSentMeetingForwards(
+  dbPath = DEFAULT_ARCHIVE_DB,
+  { scope = CICA_ARCHIVE_SCOPE, lookbackDays = 30, nowMs = Date.now() } = {}
+) {
+  if (!dbPath || !existsSync(dbPath)) return [];
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout=5000");
+    } catch {
+      // ignore pragma errors in read-only mode
+    }
+    const tables = new Set(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((r) => String(r.name ?? ""))
+    );
+    if (!tables.has("documents")) return [];
+    const hasMeetingUids = tables.has("meeting_uids");
+    const hasParticipants = tables.has("participants");
+    const sinceSec = nowMs / 1000 - lookbackDays * 86400;
+
+    const sql = hasMeetingUids
+      ? `
+        SELECT d.id, d.title, d.metadata, m.uid AS meeting_uid,
+               instr(coalesce(d.body, ''), 'BEGIN:VCALENDAR') > 0 AS has_vcal,
+               coalesce(json_extract(d.metadata, '$.date_received'),
+                        json_extract(d.metadata, '$.date_sent')) AS mail_ts
+        FROM documents d
+        LEFT JOIN meeting_uids m ON m.document = d.id
+        WHERE d.kind = 'email' AND d.scope = ? AND d.active = 1
+          AND coalesce(json_extract(d.metadata, '$.date_received'),
+                       json_extract(d.metadata, '$.date_sent')) >= ?
+          AND json_extract(d.metadata, '$.mailbox') = 'Sent Items'
+          AND coalesce(json_extract(d.metadata, '$.draft'), 0) = 0
+          AND (lower(d.title) LIKE 'fw:%' OR lower(d.title) LIKE 'fwd:%'
+               OR lower(coalesce(json_extract(d.metadata, '$.subject'), '')) LIKE 'fw:%'
+               OR lower(coalesce(json_extract(d.metadata, '$.subject'), '')) LIKE 'fwd:%')
+      `
+      : `
+        SELECT d.id, d.title, d.metadata, NULL AS meeting_uid,
+               instr(coalesce(d.body, ''), 'BEGIN:VCALENDAR') > 0 AS has_vcal,
+               coalesce(json_extract(d.metadata, '$.date_received'),
+                        json_extract(d.metadata, '$.date_sent')) AS mail_ts
+        FROM documents d
+        WHERE d.kind = 'email' AND d.scope = ? AND d.active = 1
+          AND coalesce(json_extract(d.metadata, '$.date_received'),
+                       json_extract(d.metadata, '$.date_sent')) >= ?
+          AND json_extract(d.metadata, '$.mailbox') = 'Sent Items'
+          AND coalesce(json_extract(d.metadata, '$.draft'), 0) = 0
+          AND (lower(d.title) LIKE 'fw:%' OR lower(d.title) LIKE 'fwd:%'
+               OR lower(coalesce(json_extract(d.metadata, '$.subject'), '')) LIKE 'fw:%'
+               OR lower(coalesce(json_extract(d.metadata, '$.subject'), '')) LIKE 'fwd:%')
+      `;
+
+    const rows = db.prepare(sql).all(scope, sinceSec);
+    const byDoc = new Map();
+    for (const row of rows) {
+      const docId = String(row.id ?? "").trim();
+      if (!docId) continue;
+      let entry = byDoc.get(docId);
+      if (!entry) {
+        let meta = {};
+        try {
+          meta = JSON.parse(row.metadata || "{}");
+        } catch {
+          meta = {};
+        }
+        const subject = String(meta.subject ?? row.title ?? "").trim();
+        if (!FW_SUBJECT_PREFIX_RE.test(subject)) continue;
+        const stripped = subject.replace(FW_SUBJECT_STRIP_RE, "");
+        const normalizedSubject = normalizeMeetingSubject(stripped);
+        if (!normalizedSubject) continue;
+        entry = {
+          docId,
+          subject,
+          normalizedSubject,
+          mailTs: Number(row.mail_ts ?? 0),
+          hasVcal: Boolean(row.has_vcal),
+          uids: new Set(),
+          meta,
+          recipients: [],
+        };
+        byDoc.set(docId, entry);
+      }
+      const uid = String(row.meeting_uid ?? "").trim();
+      if (uid) entry.uids.add(uid);
+      if (row.has_vcal) entry.hasVcal = true;
+    }
+
+    const kept = [...byDoc.values()].filter(
+      (entry) => entry.uids.size > 0 || entry.hasVcal
+    );
+    if (!kept.length) return [];
+
+    const participantsByDoc = new Map();
+    if (hasParticipants) {
+      const ids = kept.map((entry) => entry.docId);
+      const placeholders = ids.map(() => "?").join(",");
+      const pRows = db
+        .prepare(
+          `SELECT document, name, email FROM participants ` +
+            `WHERE document IN (${placeholders}) AND role IN ('To', 'Cc')`
+        )
+        .all(...ids);
+      for (const p of pRows) {
+        const docId = String(p.document ?? "");
+        const email = String(p.email ?? "").trim();
+        if (!email || !email.includes("@")) continue;
+        if (!participantsByDoc.has(docId)) participantsByDoc.set(docId, []);
+        participantsByDoc.get(docId).push({
+          name: String(p.name ?? "").trim(),
+          email,
+        });
+      }
+    }
+
+    return kept.map((entry) => {
+      const fromTable = participantsByDoc.get(entry.docId);
+      const recipients =
+        fromTable && fromTable.length > 0
+          ? fromTable
+          : [
+              ...parseAddressList(entry.meta.recipients),
+              ...parseAddressList(entry.meta.cc),
+            ];
+      return {
+        docId: entry.docId,
+        subject: entry.subject,
+        normalizedSubject: entry.normalizedSubject,
+        mailTs: entry.mailTs,
+        uids: [...entry.uids],
+        recipients,
+      };
+    });
+  } catch {
+    return [];
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close error
+    }
+  }
+}
+
+function normalizePersonKey(name = "") {
+  const cleaned = stripCompanySuffix(name).replace(/\s+/g, " ").toLowerCase();
+  if (!cleaned || cleaned.includes("@") || cleaned.length < 2) return "";
+  return cleaned;
+}
+
+export function augmentEventInvitees(
+  event,
+  forwards = [],
+  { ownerEmail = "chi.ejimofor.00018@cicahuntek.us", windowDays = 14 } = {}
+) {
+  const baseInvitees = Array.isArray(event?.invitees) ? [...event.invitees] : [];
+  if (!Array.isArray(forwards) || forwards.length === 0) return baseInvitees;
+
+  const startMs = Date.parse(String(event?.start ?? ""));
+  if (!Number.isFinite(startMs)) return baseInvitees;
+  const endMs = Date.parse(String(event?.end ?? ""));
+  const startSec = startMs / 1000;
+  const endSec = Number.isFinite(endMs) ? endMs / 1000 : startSec;
+  const windowStartSec = startSec - windowDays * 86400;
+  const windowEndSec = Math.max(endSec, startSec + 3600);
+
+  const eventUids = new Set([
+    ...unwrapMeetingUids(event?.iCalUId ?? ""),
+    ...unwrapMeetingUids(event?.provider_uid ?? ""),
+    ...unwrapMeetingUids(event?.uid ?? ""),
+  ]);
+  const normTitle = normalizeMeetingSubject(event?.title ?? "");
+
+  const ownerLower = String(ownerEmail ?? "").trim().toLowerCase();
+  const seenEmails = new Set();
+  const seenNames = new Set();
+  if (ownerLower) seenEmails.add(ownerLower);
+  for (const person of [
+    ...baseInvitees,
+    ...(event?.organizer ? [event.organizer] : []),
+  ]) {
+    const email = String(person?.email ?? "").trim().toLowerCase();
+    if (email) seenEmails.add(email);
+    const nameKey = normalizePersonKey(person?.name ?? "");
+    if (nameKey) seenNames.add(nameKey);
+  }
+
+  const added = [];
+  for (const fwd of forwards) {
+    const mailTs = Number(fwd?.mailTs ?? NaN);
+    if (!Number.isFinite(mailTs) || mailTs < windowStartSec || mailTs > windowEndSec) {
+      continue;
+    }
+    const fwdUids = new Set();
+    for (const u of fwd?.uids ?? []) {
+      for (const unwrapped of unwrapMeetingUids(u)) fwdUids.add(unwrapped);
+    }
+    const uidMatch =
+      eventUids.size > 0 &&
+      fwdUids.size > 0 &&
+      [...fwdUids].some((u) => eventUids.has(u));
+    const subjectMatch = Boolean(
+      normTitle && fwd?.normalizedSubject === normTitle
+    );
+    const matched =
+      uidMatch ||
+      (subjectMatch && (fwdUids.size === 0 || eventUids.size === 0));
+    if (!matched) continue;
+
+    for (const rcpt of fwd?.recipients ?? []) {
+      const email = String(rcpt?.email ?? "").trim();
+      const emailLower = email.toLowerCase();
+      if (!emailLower || !emailLower.includes("@")) continue;
+      const cleanName = stripCompanySuffix(rcpt?.name ?? "");
+      const nameKey = normalizePersonKey(cleanName);
+      if (seenEmails.has(emailLower)) continue;
+      if (nameKey && seenNames.has(nameKey)) continue;
+      seenEmails.add(emailLower);
+      if (nameKey) seenNames.add(nameKey);
+      added.push({
+        name: cleanName || email,
+        email,
+      });
+    }
+  }
+
+  return added.length > 0 ? [...baseInvitees, ...added] : baseInvitees;
+}
+
+export function applyDefaultBriefs(
+  db,
+  defaultBriefs,
+  { knownEventSeedHashes = null } = {}
+) {
+  const entries = Object.entries(defaultBriefs ?? {}).filter(([, n]) => Boolean(n));
+  if (!entries.length) return;
+  const selectExisting = db.prepare(
+    "SELECT version, notes FROM meeting_briefs WHERE item_key = ?"
+  );
+  const upsertEvent = db.prepare(
+    "INSERT INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1) " +
+      "ON CONFLICT(item_key) DO UPDATE SET notes = excluded.notes " +
+      "WHERE meeting_briefs.version = 1 AND meeting_briefs.notes != excluded.notes"
+  );
+  const insertTask = db.prepare(
+    "INSERT OR IGNORE INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1)"
+  );
+  for (const [key, notes] of entries) {
+    if (key.startsWith("event:")) {
+      if (knownEventSeedHashes && typeof knownEventSeedHashes === "object") {
+        const existing = selectExisting.get(key);
+        if (existing) {
+          if (Number(existing.version) !== 1) continue;
+          const existingSha = createHash("sha256")
+            .update(String(existing.notes ?? ""), "utf8")
+            .digest("hex");
+          const allowed = knownEventSeedHashes[key];
+          if (!Array.isArray(allowed) || !allowed.includes(existingSha)) {
+            continue;
+          }
+        }
+      }
+      upsertEvent.run(key, notes);
+    } else {
+      insertTask.run(key, notes);
+    }
+  }
+}
+
 function formatDisplayName(person) {
   const rawName = String(person?.name ?? "").trim();
   const email = String(person?.email ?? "").trim();
-  const cleanName = rawName.replace(/\s*\(Cicahuntek\)\s*$/i, "").trim();
+  const cleanName = stripCompanySuffix(rawName);
   if (cleanName && email && cleanName.toLowerCase() !== email.toLowerCase()) {
     return `${cleanName} (${email})`;
   }
@@ -251,7 +635,7 @@ function formatDisplayName(person) {
 
 function formatShortInternalName(person) {
   const rawName = String(person?.name ?? "").trim();
-  const cleanName = rawName.replace(/\s*\(Cicahuntek\)\s*$/i, "").trim();
+  const cleanName = stripCompanySuffix(rawName);
   if (cleanName && !cleanName.includes("@")) return cleanName;
   const email = String(person?.email ?? "").trim();
   if (!email) return "";

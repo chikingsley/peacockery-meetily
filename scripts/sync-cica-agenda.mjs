@@ -8,12 +8,15 @@ import { join } from "node:path";
 
 import {
   assignedCalls,
+  augmentEventInvitees,
   buildDefaultEventBrief,
   isSkippableMeeting,
   loadMirrorCompanyIndex,
+  loadSentMeetingForwards,
   matchMirrorCompany,
   recordingCommand,
   stageReviewedTranscripts,
+  stripCompanySuffix,
   syncVoiceprintGallery,
 } from "./lib/meeting-workspace.mjs";
 
@@ -63,9 +66,10 @@ const day = (date) =>
 const since = day(Date.now() - 7 * 86_400_000);
 const through = day(Date.now() + 7 * 86_400_000);
 const person = (p) => ({
-  name: p?.EmailAddress?.Name ?? "",
-  email: p?.EmailAddress?.Address ?? "",
+  name: stripCompanySuffix(p?.EmailAddress?.Name ?? ""),
+  email: String(p?.EmailAddress?.Address ?? "").trim(),
 });
+const sentForwards = !process.argv[2] ? loadSentMeetingForwards() : [];
 const events = source.events
   .filter(
     (e) =>
@@ -74,23 +78,41 @@ const events = source.events
       day(new Date(e.end)) >= since &&
       day(new Date(e.start)) <= through
   )
-  .map((e) => ({
-    id: e.provider_id,
-    title: e.title,
-    start: e.start,
-    end: e.end,
-    location: e.raw.Location?.DisplayName ?? "",
-    online:
-      Boolean(e.raw.OnlineMeetingUrl) ||
-      /teams\.microsoft\.com\/|zoom\.us\/|meet\.google\.com\//i.test(
-        e.raw.Body?.Content ?? ""
-      ),
-    organizer: e.raw.Organizer ? person(e.raw.Organizer) : null,
-    invitees: (e.raw.Attendees ?? [])
+  .map((e) => {
+    const organizer = e.raw.Organizer ? person(e.raw.Organizer) : null;
+    const baseInvitees = (e.raw.Attendees ?? [])
       .filter((a) => a.Type !== "Resource")
-      .map(person),
-    _notes: e.notes ?? "",
-  }));
+      .map(person);
+    const invitees = augmentEventInvitees(
+      {
+        title: e.title,
+        start: e.start,
+        end: e.end,
+        iCalUId: e.raw?.iCalUId ?? "",
+        provider_uid: e.provider_uid ?? "",
+        uid: e.uid ?? "",
+        organizer,
+        invitees: baseInvitees,
+      },
+      sentForwards,
+      { ownerEmail: calendar.owner }
+    );
+    return {
+      id: e.provider_id,
+      title: e.title,
+      start: e.start,
+      end: e.end,
+      location: e.raw.Location?.DisplayName ?? "",
+      online:
+        Boolean(e.raw.OnlineMeetingUrl) ||
+        /teams\.microsoft\.com\/|zoom\.us\/|meet\.google\.com\//i.test(
+          e.raw.Body?.Content ?? ""
+        ),
+      organizer,
+      invitees,
+      _notes: e.notes ?? "",
+    };
+  });
 const cacheDir = join(homedir(), ".cache/cica-portal");
 const cacheFile = join(cacheDir, "meetily-calls-chi.json");
 const stored = await readFile(cacheFile, "utf8")
@@ -257,9 +279,10 @@ console.log(JSON.stringify(db.prepare("SELECT notes,version FROM meeting_briefs 
 }
 // The PC already uses Node for prep and transcript readback. Send the agenda over
 // stdin as data and replace the file on the same volume after the account check.
-function receiveAgenda(packet, keepCalls, defaultBriefs) {
+function receiveAgenda(packet, keepCalls, defaultBriefs, knownEventSeedHashes) {
   const fs = require("node:fs");
   const path = require("node:path");
+  const { createHash } = require("node:crypto");
   const base = path.join(process.env.APPDATA, "studio.peacockery.meetily");
   const file = path.join(base, "managed-agenda.json");
   const selected = JSON.parse(
@@ -286,17 +309,56 @@ function receiveAgenda(packet, keepCalls, defaultBriefs) {
   if (entries.length && fs.existsSync(dbPath)) {
     try {
       const db = new (require("node:sqlite").DatabaseSync)(dbPath);
-      const insert = db.prepare(
-        "INSERT OR IGNORE INTO meeting_briefs(item_key, notes, version) VALUES (?, ?, 1)"
+      db.exec("PRAGMA busy_timeout=5000");
+      const selectExisting = db.prepare(
+        "SELECT version, notes FROM meeting_briefs WHERE item_key = ?"
+      );
+      const upsertEvent = db.prepare(
+        "INSERT INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1) " +
+          "ON CONFLICT(item_key) DO UPDATE SET notes = excluded.notes " +
+          "WHERE meeting_briefs.version = 1 AND meeting_briefs.notes != excluded.notes"
+      );
+      const insertTask = db.prepare(
+        "INSERT OR IGNORE INTO meeting_briefs (item_key, notes, version) VALUES (?, ?, 1)"
       );
       for (const [key, notes] of entries) {
-        insert.run(key, notes);
+        if (key.startsWith("event:")) {
+          if (knownEventSeedHashes && typeof knownEventSeedHashes === "object") {
+            const existing = selectExisting.get(key);
+            if (existing) {
+              if (Number(existing.version) !== 1) continue;
+              const existingSha = createHash("sha256")
+                .update(String(existing.notes ?? ""), "utf8")
+                .digest("hex");
+              const allowed = knownEventSeedHashes[key];
+              if (!Array.isArray(allowed) || !allowed.includes(existingSha)) {
+                continue;
+              }
+            }
+          }
+          upsertEvent.run(key, notes);
+        } else {
+          insertTask.run(key, notes);
+        }
       }
       db.close();
     } catch {
       // Agenda delivery still succeeded; brief seeding retries on the next tick.
     }
   }
+}
+const seededFile = join(cacheDir, "meetily-seeded-events.json");
+const prevSeeded = await readFile(seededFile, "utf8")
+  .then(JSON.parse)
+  .catch(() => ({}));
+const knownEventSeedHashes = {};
+for (const [k, entry] of Object.entries(prevSeeded ?? {})) {
+  const hashes = Array.isArray(entry?.hashes)
+    ? entry.hashes.filter((h) => typeof h === "string" && h)
+    : typeof entry?.sha256 === "string" && entry.sha256
+      ? [entry.sha256]
+      : [];
+  if (hashes.length) knownEventSeedHashes[k] = hashes;
 }
 const result = spawnSync(
   "ssh",
@@ -309,7 +371,7 @@ const result = spawnSync(
     "node --no-warnings -",
   ],
   {
-    input: `(${receiveAgenda.toString()})(${JSON.stringify(packet)},${calls === null},${JSON.stringify(defaultBriefs)});`,
+    input: `(${receiveAgenda.toString()})(${JSON.stringify(packet)},${calls === null},${JSON.stringify(defaultBriefs)},${JSON.stringify(knownEventSeedHashes)});`,
     timeout: 30000,
   }
 );
@@ -320,10 +382,6 @@ if (result.status !== 0) {
   );
 }
 if (Object.keys(seededEventHashes).length > 0) {
-  const seededFile = join(cacheDir, "meetily-seeded-events.json");
-  const prevSeeded = await readFile(seededFile, "utf8")
-    .then(JSON.parse)
-    .catch(() => ({}));
   const nowIso = new Date().toISOString();
   const cutoffMs = Date.now() - 30 * 86_400_000;
   const nextSeeded = {};
