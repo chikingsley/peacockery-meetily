@@ -1,0 +1,15 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'studio.peacockery.meetily'
+version = '0.1.0'
+
+android {
+  namespace "studio.peacockery.meetily.pcmrecorder"
+  defaultConfig {
+    versionCode 1
+    versionName "0.1.0"
+  }
+}

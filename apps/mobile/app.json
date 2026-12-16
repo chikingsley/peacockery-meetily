@@ -1,0 +1,55 @@
+{
+  "expo": {
+    "name": "Peacockery Meetily",
+    "slug": "peacockery-meetily",
+    "scheme": "peacockery-meetily",
+    "version": "0.1.0",
+    "orientation": "default",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "studio.peacockery.meetily.mobile",
+      "infoPlist": {
+        "UIBackgroundModes": ["audio"],
+        "NSMicrophoneUsageDescription": "Peacockery Meetily records meeting audio for real-time transcription, EN/Traditional Chinese translation, and speaker recognition.",
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "package": "studio.peacockery.meetily.mobile",
+      "permissions": [
+        "RECORD_AUDIO",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_MICROPHONE",
+        "POST_NOTIFICATIONS",
+        "WAKE_LOCK"
+      ],
+      "adaptiveIcon": {
+        "backgroundColor": "#0F172A",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-sqlite",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Peacockery Meetily records meeting audio for real-time transcription, EN/Traditional Chinese translation, and speaker recognition."
+        }
+      ],
+      "expo-secure-store",
+      "./plugins/withPcmRecorder"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

@@ -17,3 +17,15 @@ frontend/src-tauri/gen/schemas/
 .env
 *.log
 .DS_Store
+
+# Mobile prebuilt native dirs, caches, builds, and local dev seed (contains secrets/voiceprints)
+/apps/mobile/android/
+/apps/mobile/ios/
+/apps/mobile/modules/*/android/build/
+/apps/mobile/modules/*/ios/build/
+/apps/mobile/.expo/
+/apps/mobile/dist/
+/apps/mobile/src/config/local-seed.generated.ts
+*.apk
+*.aab
+

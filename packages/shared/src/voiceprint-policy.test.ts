@@ -1,0 +1,158 @@
+import { describe, expect, test } from "bun:test";
+
+import {
+  AUTO_MIN_MARGIN,
+  AUTO_THRESHOLD,
+  buildSpeakerGallery,
+  canonicalPersonName,
+  cosineSimilarity,
+  isGenericSpeakerLabel,
+  isUsableSpeechTurn,
+  l2Normalize,
+  LIVE_REPROBE_SPEECH_S,
+  liveProbeTier,
+  matchEmbeddingLocally,
+  matchSpeakersLocally,
+  MIN_LIVE_PROBE_SPEECH_S,
+  parseSyncedVoiceprintsFile,
+  removeSpeakerOverlaps,
+  selectStridedSegments,
+  SUGGEST_THRESHOLD,
+  totalIntervalSeconds,
+} from "./voiceprint-policy";
+
+describe("voiceprint-policy", () => {
+  test("exports calibrated open-set thresholds matching desktop voiceprints.rs", () => {
+    expect(AUTO_THRESHOLD).toBe(0.56);
+    expect(SUGGEST_THRESHOLD).toBe(0.46);
+    expect(AUTO_MIN_MARGIN).toBe(0.06);
+    expect(MIN_LIVE_PROBE_SPEECH_S).toBe(12);
+    expect(LIVE_REPROBE_SPEECH_S).toBe(30);
+  });
+
+  test("validates live probe tiers at 12s and 30s", () => {
+    expect(liveProbeTier(11.9, 0)).toBe(0);
+    expect(liveProbeTier(12.0, 0)).toBe(12);
+    expect(liveProbeTier(20.0, 12)).toBe(0);
+    expect(liveProbeTier(30.0, 12)).toBe(30);
+    expect(liveProbeTier(45.0, 30)).toBe(0);
+  });
+
+  test("filters non-speech turns and canonicalizes person names", () => {
+    expect(isUsableSpeechTurn("[laughter]", 4.0)).toBe(false);
+    expect(isUsableSpeechTurn("hello", 10.0)).toBe(false);
+    expect(isUsableSpeechTurn("We need the quote by Friday.", 4.0)).toBe(true);
+    expect(isGenericSpeakerLabel("Speaker 1")).toBe(true);
+    expect(isGenericSpeakerLabel("Chi Ejimofor")).toBe(false);
+    expect(canonicalPersonName("Luke Lee (CicaHuntek)")).toBe("Luke Lee");
+    expect(canonicalPersonName("Chi", "Chi Ejimofor")).toBe("Chi Ejimofor");
+    expect(canonicalPersonName("Voicemail")).toBeNull();
+  });
+
+  test("removes speaker overlaps and strides long segments cleanly", () => {
+    const clean = removeSpeakerOverlaps({
+      "Speaker 1": [
+        { start: 0, end: 5 },
+        { start: 10, end: 16 },
+      ],
+      "Speaker 2": [{ start: 4, end: 8 }],
+    });
+    expect(clean["Speaker 1"][0].end).toBeCloseTo(3.85, 2);
+    expect(clean["Speaker 2"][0].start).toBeCloseTo(5.15, 2);
+
+    const strided = selectStridedSegments([{ start: 0, end: 120 }], 40);
+    expect(totalIntervalSeconds(strided)).toBeLessThanOrEqual(40.1);
+    expect(strided.length).toBeGreaterThan(1);
+  });
+
+  test("builds per-source centroids and runs calibrated cosine matching", () => {
+    const gallery = buildSpeakerGallery([
+      {
+        speaker_name: "Chi Ejimofor",
+        source_id: "m1",
+        source_kind: "meeting",
+        embedding: [1, 0, 0, 0],
+        speech_seconds: 20,
+        is_seeded: true,
+      },
+      {
+        speaker_name: "Luke Lee",
+        source_id: "m2",
+        source_kind: "meeting",
+        embedding: [0, 1, 0, 0],
+        speech_seconds: 25,
+        is_seeded: true,
+      },
+      {
+        speaker_name: "Jerry Liu",
+        source_id: "m3",
+        source_kind: "meeting",
+        embedding: [0, 0, 1, 0],
+        speech_seconds: 18,
+        is_seeded: true,
+      },
+    ]);
+
+    expect(gallery.length).toBe(3);
+    expect(cosineSimilarity(l2Normalize([3, 4]), [0.6, 0.8])).toBeCloseTo(1, 5);
+
+    // High-confidence auto match
+    const auto = matchEmbeddingLocally(
+      "Speaker 1",
+      [0.95, 0.25, 0.1, 0],
+      gallery
+    );
+    expect(auto.tier).toBe("auto");
+    expect(auto.matchedLabel).toBe("Chi Ejimofor");
+
+    // Suggest match (above 0.46, below 0.56)
+    const suggest = matchEmbeddingLocally(
+      "Speaker 2",
+      [0.50, 0.2, 0.1, 0.83],
+      gallery
+    );
+    expect(suggest.tier).toBe("suggest");
+    expect(suggest.matchedLabel).toBe("Chi Ejimofor");
+
+    // Margin failure (ambiguous between Chi and Luke -> drops from auto to suggest)
+    const ambiguous = matchEmbeddingLocally(
+      "Speaker 3",
+      [0.72, 0.69, 0, 0],
+      gallery
+    );
+    expect(ambiguous.tier).toBe("suggest");
+
+    // Exclusive assignment prevents two speakers claiming the same person
+    const exclusive = matchSpeakersLocally(
+      [
+        { speaker: "Speaker 1", embedding: [0.98, 0.1, 0, 0] },
+        { speaker: "Speaker 2", embedding: [0.80, 0.58, 0, 0] },
+      ],
+      gallery
+    );
+    expect(exclusive[0].matchedLabel).toBe("Chi Ejimofor");
+    expect(exclusive[1].matchedLabel).toBe("Luke Lee");
+  });
+
+  test("parses SyncedVoiceprintsFile cleanly", () => {
+    const parsed = parseSyncedVoiceprintsFile({
+      namespace: "cica",
+      model: "wespeaker-samresnet100-vb2",
+      updated_at: "2026-12-16T01:20:34Z",
+      speaker_count: 1,
+      sample_count: 1,
+      samples: [
+        {
+          source_id: "s1",
+          source_kind: "meeting",
+          speaker_label: "Speaker 1",
+          speaker_name: "Chi Ejimofor",
+          speech_seconds: 22.5,
+          embedding: [0.5, 0.5, 0.5, 0.5],
+        },
+      ],
+    });
+    expect(parsed.samples.length).toBe(1);
+    expect(parsed.samples[0].speaker_name).toBe("Chi Ejimofor");
+  });
+});
