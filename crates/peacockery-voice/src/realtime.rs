@@ -754,8 +754,8 @@ mod tests {
     fn voxtral3_query() {
         let mut o = RealtimeOptions::new("mistral-voxtral-mini-transcribe-realtime-3");
         o.target_streaming_delay_ms = Some(480);
-        o.keyterms = vec!["Cica-Huntek".into(), " ".into(), "Netask".into()];
-        o.context_bias = vec!["Netask".into()];
+        o.keyterms = vec!["Acme-Corp".into(), " ".into(), "Kubernetes".into()];
+        o.context_bias = vec!["Kubernetes".into()];
 
         assert_eq!(
             keys(&o),
@@ -765,8 +765,8 @@ mod tests {
                 "sample_rate=16000",
                 "language=en",
                 "target_streaming_delay_ms=480",
-                "context_bias=Netask",
-                "context_bias=Cica-Huntek",
+                "context_bias=Kubernetes",
+                "context_bias=Acme-Corp",
             ]
         );
         let url = o.url(&client()).unwrap();
@@ -775,7 +775,7 @@ mod tests {
             .starts_with("wss://voice-lab.peacockery.studio/v1/realtime?model=mistral-voxtral"));
         assert!(url
             .as_str()
-            .contains("context_bias=Netask&context_bias=Cica-Huntek"));
+            .contains("context_bias=Kubernetes&context_bias=Acme-Corp"));
 
         o.diarize = true;
         assert!(keys(&o).contains(&"diarize=true".to_string()));
@@ -791,7 +791,7 @@ mod tests {
             let mut o = RealtimeOptions::new(model);
             o.target_streaming_delay_ms = Some(480);
             o.context_bias = vec!["X".into()];
-            o.keyterms = vec!["Netask".into(), "Netask".into()];
+            o.keyterms = vec!["Kubernetes".into(), "Kubernetes".into()];
 
             o.language = Some("auto".into());
             assert_eq!(
@@ -800,12 +800,12 @@ mod tests {
                     format!("model={model}"),
                     "encoding=linear16".into(),
                     "sample_rate=16000".into(),
-                    "keyterm=Netask".into()
+                    "keyterm=Kubernetes".into()
                 ]
             );
         }
         let mut o = RealtimeOptions::new("cohere-transcribe");
-        o.keyterms = vec!["Netask".into()];
+        o.keyterms = vec!["Kubernetes".into()];
         o.context_bias = vec!["X".into()];
         assert_eq!(keys(&o).len(), 4);
         let mut o = RealtimeOptions::new("mistral-voxtral-mini-transcribe-realtime-2602");

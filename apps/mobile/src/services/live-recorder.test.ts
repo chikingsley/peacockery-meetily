@@ -328,7 +328,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "auto",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
 
@@ -388,7 +388,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
 
@@ -430,7 +430,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "elevenlabs-scribe_v3",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
 
@@ -518,7 +518,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
 
@@ -584,7 +584,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
     hErr.sockets[0].open();
@@ -637,7 +637,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
     const ws1 = h.sockets[0];
@@ -671,7 +671,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
     expect(rec2.meetingId).not.toBe(rec1.meetingId);
@@ -787,7 +787,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
 
@@ -851,7 +851,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
 
@@ -907,7 +907,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
     hRecover.sockets[0].open();
@@ -957,7 +957,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
     hFail.sockets[0].open();
@@ -999,7 +999,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
 
@@ -1115,7 +1115,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
         liveModel: "cohere-transcribe-nano",
         novaFallback: true,
         language: "en",
-        meLabel: "Chi Ejimofor",
+        meLabel: "Alex Rivera",
         translationMode: "off",
       })
     ).rejects.toThrow("SQLite createMeeting boom");
@@ -1128,7 +1128,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
     expect(h.controller.isActive()).toBe(true);
@@ -1162,7 +1162,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
     expect(rec3.meetingId).toBeTruthy();
@@ -1184,7 +1184,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
 
@@ -1227,7 +1227,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
 
@@ -1278,7 +1278,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
 
@@ -1320,7 +1320,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
 
@@ -1408,7 +1408,7 @@ describe("LiveRecordingControllerCore reliability and P0/P1 invariants", () => {
       liveModel: "cohere-transcribe-nano",
       novaFallback: true,
       language: "en",
-      meLabel: "Chi Ejimofor",
+      meLabel: "Alex Rivera",
       translationMode: "off",
     });
 

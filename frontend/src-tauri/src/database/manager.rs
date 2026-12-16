@@ -74,11 +74,12 @@ mod tests {
         let path = dir.path().join("nested").join(DATABASE_FILE);
         let db = DatabaseManager::open(&path).await.unwrap();
         assert!(path.is_file());
-        let tables: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_%' ESCAPE '\\' ORDER BY name")
-                .fetch_all(db.pool())
-                .await
-                .unwrap();
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
         assert_eq!(
             tables,
             vec![
@@ -99,7 +100,11 @@ mod tests {
                 "voiceprint_deleted_slots",
                 "voiceprint_samples",
                 "voiceprint_suggestions",
-                "voiceprint_sync_state"
+                "voiceprint_sync_state",
+                "workspace_brief_sync",
+                "workspace_call_action_status",
+                "workspace_pending_call_actions",
+                "workspace_recording_sync"
             ]
         );
         db.cleanup().await;
@@ -354,6 +359,84 @@ mod tests {
                 Some("2026-12-15T00:00:00Z".to_string())
             )
         );
+
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_sync_migration_preserves_legacy_briefs_and_publications_at_empty_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .min_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+
+        let full = sqlx::migrate!("./migrations");
+        let prior_migrations: Vec<sqlx::migrate::Migration> = full
+            .migrations
+            .iter()
+            .filter(|m| m.version < 20261216020000)
+            .cloned()
+            .collect();
+        let prior = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(prior_migrations),
+            ignore_missing: false,
+            locking: true,
+            no_tx: false,
+        };
+        prior.run(&pool).await.unwrap();
+
+        sqlx::raw_sql(
+            "INSERT INTO meetings(id, title, status) VALUES ('m-legacy-pub', 'Legacy Meeting', 'stopped');
+             INSERT INTO meeting_publications(meeting_id, state) VALUES ('m-legacy-pub', 'queued');
+             INSERT INTO meeting_briefs(item_key, notes, version) VALUES ('event:legacy', 'Pre-migration brief', 3);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = DatabaseManager::open(&path).await.unwrap();
+
+        let pub_scope: String = sqlx::query_scalar(
+            "SELECT workspace_scope FROM meeting_publications WHERE meeting_id = 'm-legacy-pub'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(pub_scope, "");
+
+        let legacy_brief: (String, String, i64) = sqlx::query_as(
+            "SELECT workspace_scope, notes, version FROM meeting_briefs WHERE item_key = 'event:legacy'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            legacy_brief,
+            ("".to_string(), "Pre-migration brief".to_string(), 3)
+        );
+
+        // Scoped briefs on the same item_key coexist independently across workspaces.
+        sqlx::query(
+            "INSERT INTO meeting_briefs(workspace_scope, item_key, notes, version) VALUES ('sha256:ws-a', 'event:legacy', 'WS A brief', 1), ('sha256:ws-b', 'event:legacy', 'WS B brief', 1)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let brief_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM meeting_briefs WHERE item_key = 'event:legacy'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(brief_count, 3);
 
         db.cleanup().await;
     }

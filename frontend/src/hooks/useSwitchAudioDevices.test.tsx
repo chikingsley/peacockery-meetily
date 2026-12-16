@@ -48,7 +48,7 @@ let backendPrefs: RecordingPreferences = {
   mic_isolation: "on",
   preferred_mic_device: null,
   preferred_system_device: null,
-  save_folder: "/recordings/cica",
+  save_folder: "/recordings/team",
 };
 
 let currentSelectedDevices: SelectedDevices = {
@@ -150,7 +150,7 @@ describe("useSwitchAudioDevices", () => {
       mic_isolation: "on",
       preferred_mic_device: null,
       preferred_system_device: null,
-      save_folder: "/recordings/cica",
+      save_folder: "/recordings/team",
     };
     currentSelectedDevices = { micDevice: null, systemDevice: null };
     liveState.activeSystemName = "app:system";
@@ -185,7 +185,7 @@ describe("useSwitchAudioDevices", () => {
       mic_isolation: "auto",
       preferred_mic_device: null,
       preferred_system_device: null,
-      save_folder: "/recordings/cica",
+      save_folder: "/recordings/team",
     };
 
     const results: (RecordingPreferences | null)[] = [];
@@ -213,7 +213,7 @@ describe("useSwitchAudioDevices", () => {
       mic_isolation: "on",
       preferred_mic_device: "USB Mic (input)",
       preferred_system_device: "app:chrome (output)",
-      save_folder: "/recordings/cica",
+      save_folder: "/recordings/team",
     });
     expect(backendPrefs.mic_isolation).toBe("on");
     expect(currentSelectedDevices).toEqual({

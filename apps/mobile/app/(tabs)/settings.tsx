@@ -33,6 +33,7 @@ import {
   bootstrapSeededVoiceprints,
   importVoiceprintsJson,
 } from "../../src/services/voiceprints";
+import { canReuseSavedWorkspaceToken } from "../../src/services/workspace-sync";
 import { useApp } from "../../src/state/AppContext";
 import { useTheme } from "../../src/theme/tokens";
 
@@ -43,6 +44,11 @@ export default function SettingsScreen() {
     keyStatus,
     voiceClient,
     voiceprints,
+    workspace,
+    saveWorkspaceConfig,
+    testWorkspaceConnection,
+    syncWorkspace,
+    disconnectWorkspace,
     updateSettings,
     setTranslationMode,
     refreshCredentials,
@@ -57,6 +63,15 @@ export default function SettingsScreen() {
   const [showManualAuth, setShowManualAuth] = useState(false);
   const [manualBaseUrl, setManualBaseUrl] = useState(settings.baseUrl);
   const [manualApiKey, setManualApiKey] = useState("");
+  const [showWorkspaceConfig, setShowWorkspaceConfig] = useState(false);
+  const [wsUrlDraft, setWsUrlDraft] = useState(settings.workspaceUrl ?? "");
+  const [wsLabelDraft, setWsLabelDraft] = useState(settings.workspaceLabel ?? "");
+  const [wsTokenDraft, setWsTokenDraft] = useState("");
+  const [wsBusy, setWsBusy] = useState(false);
+  const [wsMessage, setWsMessage] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const [namespaceDraft, setNamespaceDraft] = useState(
     settings.voiceprintNamespace
   );
@@ -72,6 +87,115 @@ export default function SettingsScreen() {
   useEffect(() => {
     setNamespaceDraft(settings.voiceprintNamespace);
   }, [settings.voiceprintNamespace]);
+
+  useEffect(() => {
+    setWsUrlDraft(settings.workspaceUrl ?? "");
+    setWsLabelDraft(settings.workspaceLabel ?? "");
+  }, [settings.workspaceUrl, settings.workspaceLabel]);
+
+  const canReuseSavedWsToken =
+    Boolean(workspace.tokenMasked) &&
+    canReuseSavedWorkspaceToken(settings.workspaceUrl, wsUrlDraft);
+  const hasPersistedWorkspaceCredentials =
+    workspace.configured ||
+    Boolean(workspace.tokenMasked) ||
+    Boolean(settings.workspaceUrl);
+
+  const handleSaveWorkspace = async () => {
+    setWsBusy(true);
+    setWsMessage(null);
+    try {
+      await saveWorkspaceConfig({
+        url: wsUrlDraft,
+        label: wsLabelDraft,
+        token: wsTokenDraft,
+      });
+      setWsTokenDraft("");
+      setShowWorkspaceConfig(false);
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Success
+      ).catch(() => {});
+      setWsMessage({ ok: true, text: "Workspace Sync settings saved." });
+    } catch (error) {
+      setWsMessage({
+        ok: false,
+        text: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setWsBusy(false);
+    }
+  };
+
+  const handleTestWorkspace = async () => {
+    setWsBusy(true);
+    setWsMessage(null);
+    try {
+      const res = await testWorkspaceConnection({
+        url: wsUrlDraft,
+        token: wsTokenDraft,
+      });
+      setWsMessage({
+        ok: res.ok,
+        text: res.ok
+          ? `Connected to ${res.workspace_name ?? "workspace"}${res.features.length ? ` (${res.features.join(", ")})` : ""}.`
+          : "Workspace reported not ready.",
+      });
+    } catch (error) {
+      setWsMessage({
+        ok: false,
+        text: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setWsBusy(false);
+    }
+  };
+
+  const handleSyncWorkspace = async () => {
+    setWsBusy(true);
+    setWsMessage(null);
+    try {
+      const snap = await syncWorkspace();
+      if (!snap) {
+        setWsMessage({ ok: false, text: "Workspace Sync is not configured." });
+        return;
+      }
+      if (snap.lastSyncError) {
+        setWsMessage({ ok: false, text: snap.lastSyncError });
+      } else {
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Success
+        ).catch(() => {});
+        const eventCount = snap.agenda?.events.length ?? 0;
+        const briefCount = Object.keys(snap.briefsByKey).length;
+        setWsMessage({
+          ok: true,
+          text: `Synced ${eventCount} event(s), ${briefCount} brief(s), ${snap.contacts.length} contact(s).`,
+        });
+      }
+    } finally {
+      setWsBusy(false);
+    }
+  };
+
+  const handleDisconnectWorkspace = async () => {
+    setWsBusy(true);
+    setWsMessage(null);
+    try {
+      await disconnectWorkspace();
+      setWsUrlDraft("");
+      setWsLabelDraft("");
+      setWsTokenDraft("");
+      setShowWorkspaceConfig(false);
+      setWsMessage({ ok: true, text: "Workspace Sync disconnected." });
+    } catch (error) {
+      setWsMessage({
+        ok: false,
+        text: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setWsBusy(false);
+    }
+  };
 
   const filteredSpeakers = useMemo(() => {
     const q = speakerFilter.trim().toLowerCase();
@@ -496,6 +620,288 @@ export default function SettingsScreen() {
                     </Text>
                   </Pressable>
                 </View>
+              )}
+            </View>
+          </View>
+        </View>
+
+        {/* WORKSPACE SYNC (OPTIONAL) */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionHeader, { color: theme.textMuted }]}>
+            WORKSPACE SYNC (OPTIONAL)
+          </Text>
+          <View
+            style={[
+              styles.group,
+              {
+                backgroundColor: theme.surface,
+                borderColor: theme.border,
+              },
+            ]}
+          >
+            <View
+              style={[styles.kvRow, { borderBottomColor: theme.border }]}
+            >
+              <Text style={[styles.kvLabel, { color: theme.textSecondary }]}>
+                Status
+              </Text>
+              <Text
+                style={[
+                  styles.kvValue,
+                  {
+                    color: workspace.configured
+                      ? theme.success
+                      : theme.textMuted,
+                  },
+                ]}
+              >
+                {workspace.configured
+                  ? `Connected · ${workspace.label}`
+                  : workspace.tokenMasked
+                    ? "Disconnected (stored token pending removal)"
+                    : "Off (local-only)"}
+              </Text>
+            </View>
+
+            {workspace.configured && (
+              <>
+                <View
+                  style={[styles.kvRow, { borderBottomColor: theme.border }]}
+                >
+                  <Text
+                    style={[styles.kvLabel, { color: theme.textSecondary }]}
+                  >
+                    Workspace
+                  </Text>
+                  <Text
+                    style={[styles.kvValue, { color: theme.text }]}
+                    numberOfLines={1}
+                  >
+                    {(settings.workspaceUrl ?? "").replace(/^https?:\/\//, "")}
+                  </Text>
+                </View>
+                <View
+                  style={[styles.kvRow, { borderBottomColor: theme.border }]}
+                >
+                  <Text
+                    style={[styles.kvLabel, { color: theme.textSecondary }]}
+                  >
+                    Token
+                  </Text>
+                  <Text style={[styles.kvValue, { color: theme.text }]}>
+                    {workspace.tokenMasked ?? "Stored"}
+                  </Text>
+                </View>
+              </>
+            )}
+
+            <View style={styles.blockPadLast}>
+              <Text style={[styles.choiceNote, { color: theme.textMuted, marginBottom: 10 }]}>
+                Optional. Connects to a compatible workspace server for upcoming
+                meetings, prep briefs, and workspace contacts.
+              </Text>
+              <View style={styles.btnRow}>
+                <Pressable
+                  onPress={() => setShowWorkspaceConfig((v) => !v)}
+                  disabled={wsBusy}
+                  style={({ pressed }) => [
+                    styles.secondaryBtn,
+                    {
+                      backgroundColor: theme.surfaceMuted,
+                      borderColor: theme.borderStrong,
+                      opacity: pressed ? 0.75 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[styles.secondaryBtnText, { color: theme.text }]}
+                  >
+                    {showWorkspaceConfig
+                      ? "Hide"
+                      : workspace.configured
+                        ? "Edit"
+                        : "Configure"}
+                  </Text>
+                </Pressable>
+
+                {workspace.configured && (
+                  <Pressable
+                    onPress={() => void handleSyncWorkspace()}
+                    disabled={wsBusy || workspace.syncing}
+                    style={({ pressed }) => [
+                      styles.secondaryBtn,
+                      {
+                        backgroundColor: theme.primary,
+                        borderColor: theme.primary,
+                        opacity: pressed || workspace.syncing ? 0.8 : 1,
+                      },
+                    ]}
+                  >
+                    {workspace.syncing ? (
+                      <ActivityIndicator
+                        size="small"
+                        color={theme.primaryText}
+                      />
+                    ) : (
+                      <Text
+                        style={[
+                          styles.secondaryBtnText,
+                          { color: theme.primaryText },
+                        ]}
+                      >
+                        Sync Now
+                      </Text>
+                    )}
+                  </Pressable>
+                )}
+                {hasPersistedWorkspaceCredentials && (
+                  <Pressable
+                    onPress={() => void handleDisconnectWorkspace()}
+                    disabled={wsBusy}
+                    style={({ pressed }) => [
+                      styles.secondaryBtn,
+                      {
+                        backgroundColor: theme.surfaceMuted,
+                        borderColor: theme.border,
+                        opacity: pressed ? 0.75 : 1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.secondaryBtnText,
+                        { color: theme.danger },
+                      ]}
+                    >
+                      Disconnect
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+
+              {showWorkspaceConfig && (
+                <View style={styles.manualBox}>
+                  <TextInput
+                    value={wsUrlDraft}
+                    onChangeText={setWsUrlDraft}
+                    placeholder="https://portal.example.com"
+                    placeholderTextColor={theme.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={[
+                      styles.input,
+                      {
+                        backgroundColor: theme.surfaceMuted,
+                        borderColor: theme.border,
+                        color: theme.text,
+                      },
+                    ]}
+                  />
+                  <TextInput
+                    value={wsLabelDraft}
+                    onChangeText={setWsLabelDraft}
+                    placeholder="Display label (default: Workspace Portal)"
+                    placeholderTextColor={theme.textMuted}
+                    style={[
+                      styles.input,
+                      {
+                        backgroundColor: theme.surfaceMuted,
+                        borderColor: theme.border,
+                        color: theme.text,
+                      },
+                    ]}
+                  />
+                  <TextInput
+                    value={wsTokenDraft}
+                    onChangeText={setWsTokenDraft}
+                    placeholder={
+                      canReuseSavedWsToken && workspace.tokenMasked
+                        ? `Saved (${workspace.tokenMasked}) - leave blank to keep`
+                        : workspace.tokenMasked && wsUrlDraft.trim().length > 0
+                          ? "Enter new bearer token for this workspace URL"
+                          : "Paste workspace bearer token"
+                    }
+                    placeholderTextColor={theme.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    secureTextEntry
+                    style={[
+                      styles.input,
+                      {
+                        backgroundColor: theme.surfaceMuted,
+                        borderColor: theme.border,
+                        color: theme.text,
+                      },
+                    ]}
+                  />
+                  <View style={styles.btnRow}>
+                    <Pressable
+                      onPress={() => void handleTestWorkspace()}
+                      disabled={wsBusy}
+                      style={({ pressed }) => [
+                        styles.secondaryBtn,
+                        {
+                          backgroundColor: theme.surfaceMuted,
+                          borderColor: theme.borderStrong,
+                          opacity: pressed ? 0.75 : 1,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.secondaryBtnText,
+                          { color: theme.text },
+                        ]}
+                      >
+                        Test Connection
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => void handleSaveWorkspace()}
+                      disabled={wsBusy}
+                      style={({ pressed }) => [
+                        styles.primaryBtn,
+                        {
+                          flex: 1,
+                          backgroundColor: theme.primary,
+                          opacity: pressed ? 0.85 : 1,
+                        },
+                      ]}
+                    >
+                      {wsBusy ? (
+                        <ActivityIndicator
+                          size="small"
+                          color={theme.primaryText}
+                        />
+                      ) : (
+                        <Text
+                          style={[
+                            styles.primaryBtnText,
+                            { color: theme.primaryText },
+                          ]}
+                        >
+                          Save Workspace
+                        </Text>
+                      )}
+                    </Pressable>
+                  </View>
+                </View>
+              )}
+
+              {(wsMessage || workspace.lastSyncError) && (
+                <Text
+                  style={[
+                    styles.testResult,
+                    {
+                      color:
+                        wsMessage?.ok && !workspace.lastSyncError
+                          ? theme.success
+                          : theme.danger,
+                    },
+                  ]}
+                >
+                  {wsMessage?.text ?? workspace.lastSyncError}
+                </Text>
               )}
             </View>
           </View>

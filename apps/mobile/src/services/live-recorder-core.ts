@@ -122,6 +122,7 @@ export interface LiveRecorderDeps {
     isLiveProbe: boolean;
     alreadyProbedTiers?: Map<string, number>;
     selfCanonical?: string | null;
+    extraPriorLabels?: readonly string[];
     shouldPersist?: () => boolean;
   }) => Promise<IdentifySpeakersResult>;
   reconnectBackoffMs?: (attempt: number) => number;
@@ -177,6 +178,8 @@ export class LiveRecordingControllerCore {
   private novaFallbackEnabled = true;
   private language = "auto";
   private meLabel = "Me";
+  private keyterms: string[] = [];
+  private extraPriorLabels: string[] = [];
   private client: VoiceApiClient | null = null;
   private translationMode: CaptionTranslationMode = "both";
 
@@ -273,6 +276,8 @@ export class LiveRecordingControllerCore {
     language: string;
     meLabel: string;
     translationMode: CaptionTranslationMode;
+    keyterms?: readonly string[];
+    extraPriorLabels?: readonly string[];
   }): Promise<{ meetingId: string; audioPath: string }> {
     if (this.isRunning) {
       throw new Error("A recording is already active.");
@@ -298,6 +303,8 @@ export class LiveRecordingControllerCore {
     this.novaFallbackEnabled = params.novaFallback;
     this.language = params.language;
     this.meLabel = params.meLabel;
+    this.keyterms = [...(params.keyterms ?? [])];
+    this.extraPriorLabels = [...(params.extraPriorLabels ?? [])];
     this.translationMode = params.translationMode;
 
     this.pendingFrames = [];
@@ -888,6 +895,8 @@ export class LiveRecordingControllerCore {
     this.pendingReconnectModel = null;
     this.activeStopError = null;
     this.speakerAliases.clear();
+    this.keyterms = [];
+    this.extraPriorLabels = [];
     this.probedTiers.clear();
     this.voiceprintProbeInFlight = false;
     this.isRunning = false;
@@ -1103,6 +1112,7 @@ export class LiveRecordingControllerCore {
         sampleRate: 16_000,
         language: this.language,
         diarize,
+        ...(this.keyterms.length > 0 ? { keyterms: this.keyterms } : {}),
         clientSessionId: this.meetingId,
       },
       {
@@ -1424,6 +1434,8 @@ export class LiveRecordingControllerCore {
         isLiveProbe: true,
         alreadyProbedTiers: this.probedTiers,
         selfCanonical: this.meLabel,
+        extraPriorLabels:
+          this.extraPriorLabels.length > 0 ? this.extraPriorLabels : undefined,
         shouldPersist: () =>
           gen === this.sessionGeneration &&
           this.isRunning &&

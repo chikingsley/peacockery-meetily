@@ -591,3 +591,25 @@ export const DELETE_MEETING_SQL_STEPS: readonly string[] = [
   "DELETE FROM voiceprints WHERE source_id = ?",
   "DELETE FROM meetings WHERE id = ?",
 ];
+
+/**
+ * Persist a batch of key-value settings inside a single serialized SQLite transaction
+ * so a mid-patch failure (e.g. writing workspace_label after workspace_url) rolls back
+ * the entire batch atomically.
+ */
+export async function writeSettingsAtomically(
+  db: SqliteDatabaseLike,
+  entries: readonly (readonly [string, string])[]
+): Promise<void> {
+  if (entries.length === 0) {
+    return;
+  }
+  await withSerializedTransaction(db, async () => {
+    for (const [key, value] of entries) {
+      await db.runAsync(
+        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [key, value]
+      );
+    }
+  });
+}

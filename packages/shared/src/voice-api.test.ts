@@ -26,10 +26,10 @@ describe("voice-api", () => {
       model: "elevenlabs-scribe_v3",
       diarize: true,
       language: "auto",
-      keyterms: ["Cica-Huntek", "Cica-Huntek", "Netask"],
+      keyterms: ["Acme-Corp", "Acme-Corp", "Kubernetes"],
     });
     expect(scribeUrl).toBe(
-      "wss://voice-lab.peacockery.studio/v1/realtime?model=elevenlabs-scribe_v3&encoding=linear16&sample_rate=16000&diarize=true&keyterm=Cica-Huntek&keyterm=Netask"
+      "wss://voice-lab.peacockery.studio/v1/realtime?model=elevenlabs-scribe_v3&encoding=linear16&sample_rate=16000&diarize=true&keyterm=Acme-Corp&keyterm=Kubernetes"
     );
 
     const cohereDiarizedUrl = buildRealtimeUrl(
@@ -96,7 +96,7 @@ describe("voice-api", () => {
       return new Response(
         JSON.stringify({
           version: 1,
-          recipient: "Chi Ejimofor",
+          recipient: "Alex Rivera",
           base_url: "https://voice-lab.peacockery.studio",
           api_key: "pv_lab_testkey_0123456789",
         }),
@@ -109,7 +109,7 @@ describe("voice-api", () => {
       "12345678-1234-1234-1234-1234567890ab",
       { fetchImpl: mockFetch }
     );
-    expect(result.recipient).toBe("Chi Ejimofor");
+    expect(result.recipient).toBe("Alex Rivera");
     expect(result.base_url).toBe("https://voice-lab.peacockery.studio");
 
     const badHostFetch: typeof fetch = (async () =>
@@ -152,11 +152,11 @@ describe("voice-api", () => {
             speakers: [
               {
                 speaker: "Speaker 1",
-                matched_label: "Chi Ejimofor",
+                matched_label: "Alex Rivera",
                 score: 0.78,
                 margin: 0.21,
                 tier: "auto",
-                candidates: [{ label: "Chi Ejimofor", score: 0.78 }],
+                candidates: [{ label: "Alex Rivera", score: 0.78 }],
                 speech_seconds: 14.2,
                 windows_used: 5,
               },
@@ -220,7 +220,7 @@ describe("voice-api", () => {
       audio_base64: "AAAA",
       voiceprints: [],
     });
-    expect(idResp.speakers[0].matched_label).toBe("Chi Ejimofor");
+    expect(idResp.speakers[0].matched_label).toBe("Alex Rivera");
 
     const summary = await client.generateText({
       model: "google-gemini-3.8-flash",

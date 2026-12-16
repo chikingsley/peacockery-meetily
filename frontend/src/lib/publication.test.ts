@@ -29,7 +29,7 @@ describe("canTogglePublication", () => {
   test("locks toggling when upload has started, completed, has a URL, or errored", () => {
     expect(
       canTogglePublication(
-        status("failed", "https://cica.grassinside.com/#meetings/up-1"),
+        status("failed", "https://portal.example.test/#meetings/up-1"),
         null
       )
     ).toBe(false);

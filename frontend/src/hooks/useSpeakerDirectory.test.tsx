@@ -15,6 +15,7 @@ import type {
   OutlookContact,
   OutlookContactsSearchResult,
   VoiceprintSpeakerItem,
+  WorkspaceContactsSearchResult,
 } from "@/types/voice";
 
 const originalVoiceModule = { ...(await import("@/services/voiceService")) };
@@ -28,6 +29,15 @@ const searchContactsMock = mock(
   })
 );
 
+const searchWorkspaceContactsMock = mock(
+  async (_query?: string): Promise<WorkspaceContactsSearchResult> => ({
+    contacts: [],
+    total: 0,
+    truncated: false,
+    updated_at: null,
+  })
+);
+
 afterAll(() => {
   mock.module("@/services/voiceService", () => originalVoiceModule);
 });
@@ -38,6 +48,7 @@ mock.module("@/services/voiceService", () => ({
     ...originalVoiceModule.voiceService,
     listVoiceprintSpeakers: listSpeakersMock,
     searchOutlookContacts: searchContactsMock,
+    searchWorkspaceContacts: searchWorkspaceContactsMock,
   },
 }));
 
@@ -81,6 +92,13 @@ describe("useSpeakerDirectory account-scoped caching", () => {
     searchContactsMock.mockImplementation(async () => ({
       contacts: [],
       truncated: false,
+    }));
+    searchWorkspaceContactsMock.mockReset();
+    searchWorkspaceContactsMock.mockImplementation(async () => ({
+      contacts: [],
+      total: 0,
+      truncated: false,
+      updated_at: null,
     }));
   });
 
@@ -373,5 +391,195 @@ describe("useSpeakerDirectory account-scoped caching", () => {
     expect(latestContacts.map((c) => c.display_name)).toContain(
       "Aaron PageOne"
     );
+  });
+
+  test("merges workspace contacts preserving case-sensitive IDs and clears immediately on workspace disconnect or switch", async () => {
+    const wsAContacts: WorkspaceContactsSearchResult = {
+      contacts: [
+        {
+          company: "Acme Corp",
+          contact_ref: "workspace:CaseIdA",
+          display_name: "John Smith",
+          email: "john.a@acme.example",
+          id: "CaseIdA",
+          phone: "+1-555-0100",
+          role: "VP",
+          source: "crm",
+        },
+        {
+          company: "Beta LLC",
+          contact_ref: "workspace:CaseIda",
+          display_name: "John Smith",
+          email: "john.b@beta.example",
+          id: "CaseIda",
+          phone: "+1-555-0200",
+          role: "Lead",
+          source: "crm",
+        },
+      ],
+      total: 2,
+      truncated: false,
+      updated_at: "2026-12-16T20:00:00Z",
+    };
+
+    const wsBContacts: WorkspaceContactsSearchResult = {
+      contacts: [
+        {
+          company: "Northwind",
+          contact_ref: "workspace:NW1",
+          display_name: "Dana Reyes",
+          email: "dana@northwind.example",
+          id: "NW1",
+          phone: null,
+          role: null,
+          source: "crm",
+        },
+      ],
+      total: 1,
+      truncated: false,
+      updated_at: "2026-12-16T20:01:00Z",
+    };
+
+    let activeWs = wsAContacts;
+    searchWorkspaceContactsMock.mockImplementation(async () => activeWs);
+
+    let latestContacts: OutlookContact[] = [];
+
+    function Probe({
+      enabled,
+      workspaceScope,
+    }: {
+      enabled: boolean;
+      workspaceScope: string | null;
+    }) {
+      const state = useSpeakerDirectory(enabled, { workspaceScope });
+      latestContacts = state.directoryContacts;
+
+      return null;
+    }
+
+    await act(async () => {
+      renderer = create(<Probe enabled workspaceScope="sha256:ws-alpha" />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latestContacts).toHaveLength(2);
+    expect(latestContacts.map((c) => c.contact_ref)).toEqual([
+      "workspace:CaseIdA",
+      "workspace:CaseIda",
+    ]);
+
+    activeWs = wsBContacts;
+    await act(async () => {
+      renderer?.update(<Probe enabled workspaceScope="sha256:ws-beta" />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latestContacts.map((c) => c.display_name)).toEqual(["Dana Reyes"]);
+
+    // Disconnecting clears workspace contacts immediately.
+    await act(async () => {
+      renderer?.update(<Probe enabled workspaceScope={null} />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latestContacts).toEqual([]);
+  });
+
+  test("preserves distinct case-sensitive contact IDs sharing one email while deduplicating ref-less email matches", async () => {
+    const sharedEmailOutlook: OutlookContact[] = [
+      {
+        company: "Acme Corp",
+        contact_ref: "outlook:contact:AbC",
+        display_name: "Alice Team",
+        email: "team@acme.example",
+        phone: "+1-555-0100",
+      },
+      {
+        company: "Acme Corp",
+        contact_ref: null,
+        display_name: "Legacy Desk",
+        email: "desk@acme.example",
+        phone: null,
+      },
+    ];
+
+    const sharedEmailWorkspace: WorkspaceContactsSearchResult = {
+      contacts: [
+        {
+          company: "Acme Corp",
+          contact_ref: "outlook:contact:aBc",
+          display_name: "Bob Team",
+          email: "TEAM@acme.example",
+          id: "aBc",
+          phone: "+1-555-0200",
+          role: "Sales",
+          source: "crm",
+        },
+        {
+          company: "Acme Corp",
+          contact_ref: "outlook:contact:AbC",
+          display_name: "Alice Team Exact Dup",
+          email: "team@acme.example",
+          id: "AbC",
+          phone: null,
+          role: null,
+          source: "crm",
+        },
+        {
+          company: "Acme Corp",
+          contact_ref: "workspace:desk-1",
+          display_name: "Desk Duplicate Of Refless",
+          email: "DESK@acme.example",
+          id: "desk-1",
+          phone: null,
+          role: null,
+          source: "crm",
+        },
+      ],
+      total: 3,
+      truncated: false,
+      updated_at: "2026-12-16T20:05:00Z",
+    };
+
+    searchContactsMock.mockImplementation(async () => ({
+      contacts: sharedEmailOutlook,
+      truncated: false,
+    }));
+    searchWorkspaceContactsMock.mockImplementation(
+      async () => sharedEmailWorkspace
+    );
+
+    let latestContacts: OutlookContact[] = [];
+
+    function Probe() {
+      const state = useSpeakerDirectory(true, {
+        accountKey: "user@acme.example",
+        workspaceScope: "sha256:ws-shared-email",
+      });
+
+      latestContacts = state.directoryContacts;
+
+      return null;
+    }
+
+    await act(async () => {
+      renderer = create(<Probe />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Both case-distinct non-empty contact_refs sharing team@acme.example are preserved!
+    // Exact duplicate `outlook:contact:AbC` and ref-less email match `desk@acme.example` are deduplicated.
+    expect(latestContacts.map((c) => c.contact_ref)).toEqual([
+      "outlook:contact:AbC",
+      null,
+      "outlook:contact:aBc",
+    ]);
+    expect(latestContacts.map((c) => c.display_name)).toEqual([
+      "Alice Team",
+      "Legacy Desk",
+      "Bob Team",
+    ]);
   });
 });

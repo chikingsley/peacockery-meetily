@@ -172,6 +172,7 @@ pub async fn api_get_meeting_transcripts(
 
 #[tauri::command]
 pub async fn api_save_meeting_title(
+    app: AppHandle,
     state: State<'_, AppState>,
     meeting_id: String,
     title: String,
@@ -184,6 +185,7 @@ pub async fn api_save_meeting_title(
         .await
         .map_err(|e| db_error("Failed to save title", e))?;
     if updated {
+        crate::workspace_sync::mark_recording_dirty_and_spawn_sync(app, meeting_id);
         Ok(())
     } else {
         Err(format!("Meeting not found: {}", meeting_id))
@@ -248,6 +250,7 @@ pub async fn rename_speaker(
             to,
         )
         .await;
+        crate::workspace_sync::mark_recording_dirty_and_spawn_sync(app.clone(), meeting_id.clone());
         crate::voiceprints::spawn_on_speaker_renamed(app, meeting_id, to.to_string(), tickets);
     }
     Ok(changed)

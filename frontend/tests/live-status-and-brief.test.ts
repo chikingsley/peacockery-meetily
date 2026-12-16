@@ -125,11 +125,11 @@ describe("evaluateRecordingHealth", () => {
 describe("useMeetingBrief helpers", () => {
   test("splits source URLs out of editable brief notes and labels sections", () => {
     const split = splitBrief(
-      "Purpose: Confirm pricing\n\nhttps://trello.com/c/oUBZhEjv"
+      "Purpose: Confirm pricing\n\nhttps://tracker.example.test/c/card123"
     );
 
     expect(split.body).toBe("Purpose: Confirm pricing");
-    expect(split.sources).toEqual(["https://trello.com/c/oUBZhEjv"]);
+    expect(split.sources).toEqual(["https://tracker.example.test/c/card123"]);
     expect(briefSectionTitle("task:abc")).toBe("Call prep");
     expect(briefSectionTitle("event:xyz")).toBe("Meeting prep");
   });
@@ -137,25 +137,25 @@ describe("useMeetingBrief helpers", () => {
   test("parses structured headings, inline labels, bullet lists, and paragraphs", () => {
     const blocks = parseBriefBlocks(
       [
-        "Purpose: Line up Unistrut account rep.",
+        "Purpose: Line up account rep.",
         "",
         "Script:",
-        "Hi, this is Chi Ejimofor at CicaHuntek.",
+        "Hi, this is Alex Rivera at Acme Corp.",
         "",
         "Fallbacks:",
-        "- Main branch: 602-272-2384",
-        "- Corporate: 602-455-9141",
+        "- Main branch: 555-010-2384",
+        "- Corporate: 555-019-9141",
       ].join("\n")
     );
 
     expect(blocks).toEqual([
       { text: "Purpose", type: "heading" },
-      { text: "Line up Unistrut account rep.", type: "paragraph" },
+      { text: "Line up account rep.", type: "paragraph" },
       { text: "Script", type: "heading" },
-      { text: "Hi, this is Chi Ejimofor at CicaHuntek.", type: "paragraph" },
+      { text: "Hi, this is Alex Rivera at Acme Corp.", type: "paragraph" },
       { text: "Fallbacks", type: "heading" },
       {
-        items: ["Main branch: 602-272-2384", "Corporate: 602-455-9141"],
+        items: ["Main branch: 555-010-2384", "Corporate: 555-019-9141"],
         type: "list",
       },
     ]);

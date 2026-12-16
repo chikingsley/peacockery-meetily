@@ -43,8 +43,8 @@ export function CallTaskActions({
         const next = value ?? "";
 
         if (
-          prevStatusRef.current === "Queued for Trello" &&
-          next !== "Queued for Trello"
+          prevStatusRef.current === "Queued for sync" &&
+          next !== "Queued for sync"
         ) {
           onChangedRef.current?.();
         }
@@ -73,7 +73,7 @@ export function CallTaskActions({
     try {
       await voiceService.changeCallTask(id, due, reopen);
 
-      const nextStatus = reopen && pendingStatus ? "" : "Queued for Trello";
+      const nextStatus = reopen && pendingStatus ? "" : "Queued for sync";
 
       prevStatusRef.current = nextStatus;
       setStatus(nextStatus);
@@ -97,14 +97,14 @@ export function CallTaskActions({
 
   if (completed) {
     const showError =
-      status && status !== "Queued for Trello" && status !== "Saved";
+      status && status !== "Queued for sync" && status !== "Saved";
 
     return (
       <div className="space-y-2">
         <div className="flex flex-wrap items-center gap-3 rounded-md border bg-muted/40 px-3 py-2">
           <span className="inline-flex items-center gap-1.5 text-sm font-medium">
             <CheckCircle2 className="size-4 text-success" />
-            {pendingStatus ? "Completed · Syncing to Trello" : "Completed"}
+            {pendingStatus ? "Completed · Syncing..." : "Completed"}
           </span>
           <Button
             type="button"
@@ -127,7 +127,7 @@ export function CallTaskActions({
     );
   }
 
-  const locked = busy || status === "Queued for Trello";
+  const locked = busy || status === "Queued for sync";
 
   return (
     <div className="space-y-2">

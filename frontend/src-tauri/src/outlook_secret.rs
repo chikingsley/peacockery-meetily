@@ -1,15 +1,18 @@
-//! Windows DPAPI protects the Outlook session for the current Windows user.
-//! JWTs exceed Credential Manager's single-entry size limit.
+//! Windows DPAPI protects local session secrets for the current Windows user.
+//! JWTs and tokens that exceed or cannot use Credential Manager use DPAPI with app entropy.
 #[cfg(windows)]
-pub fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+pub fn protect_with_entropy(
+    data: &[u8],
+    encrypt: bool,
+    entropy_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
     let input = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(data.len()).map_err(|_| "Session is too large.")?,
+        cbData: u32::try_from(data.len()).map_err(|_| "Secret data is too large.")?,
         pbData: data.as_ptr().cast_mut(),
     };
-    let entropy_bytes = b"studio.peacockery.meetily/outlook-calendar/v1";
     let entropy = CRYPT_INTEGER_BLOB {
-        cbData: entropy_bytes.len() as u32,
+        cbData: u32::try_from(entropy_bytes.len()).map_err(|_| "Entropy is too large.")?,
         pbData: entropy_bytes.as_ptr().cast_mut(),
     };
     let mut output = CRYPT_INTEGER_BLOB {
@@ -41,7 +44,7 @@ pub fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
         }
     };
     if ok == 0 {
-        return Err("Windows session storage failed. Reconnect Outlook.".into());
+        return Err("Windows credential storage failed.".into());
     }
     let bytes =
         unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
@@ -51,8 +54,17 @@ pub fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 #[cfg(not(windows))]
-pub fn protect(_: &[u8], _: bool) -> Result<Vec<u8>, String> {
-    Err("Outlook session storage is available in the Windows app.".into())
+pub fn protect_with_entropy(_: &[u8], _: bool, _: &[u8]) -> Result<Vec<u8>, String> {
+    Err("Windows credential storage is available in the Windows app.".into())
+}
+
+pub fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+    protect_with_entropy(
+        data,
+        encrypt,
+        b"studio.peacockery.meetily/outlook-calendar/v1",
+    )
+    .map_err(|_| "Windows session storage failed. Reconnect Outlook.".into())
 }
 #[cfg(all(test, windows))]
 mod tests {

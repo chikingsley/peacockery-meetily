@@ -442,7 +442,7 @@ mod tests {
         let mut writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         sqlx::query(
             "INSERT INTO speaker_names(meeting_id,source,label,name,evidence,manual)
-            VALUES ('one','live','A','Chi','Manual rename',1)",
+            VALUES ('one','live','A','Alex','Manual rename',1)",
         )
         .execute(&mut *writer)
         .await
@@ -467,7 +467,7 @@ mod tests {
         let first = TranscriptsRepository::all(pool, "one", "final")
             .await
             .unwrap();
-        assert_eq!(first[0].speaker.as_deref(), Some("Chi"));
+        assert_eq!(first[0].speaker.as_deref(), Some("Alex"));
         assert_eq!(first[0].transcript, "first final");
         let second = TranscriptsRepository::all(pool, "two", "final")
             .await

@@ -314,14 +314,14 @@ mod tests {
             "language": "EN-us",
             "auto_summary": true,
             "unknown": 1,
-            "me_label": "  Simon "
+            "me_label": "  Alex "
         });
         let settings = VoiceSettings::from_stored(Some(&stored));
         assert!(!settings.live_enabled);
         assert_eq!(settings.final_model, "elevenlabs-scribe_v3");
         assert_eq!(settings.language, "auto");
         assert!(settings.auto_summary);
-        assert_eq!(settings.me_label, "Simon");
+        assert_eq!(settings.me_label, "Alex");
         assert_eq!(VoiceSettings::from_stored(None), VoiceSettings::default());
         assert_eq!(
             VoiceSettings::from_stored(Some(&json!("junk"))),
@@ -390,10 +390,10 @@ mod tests {
         let mut s = VoiceSettings {
             base_url: " https://voice-lab.peacockery.studio/ ".into(),
             keyterms: vec![
-                " Cica-Huntek ".into(),
+                " Acme Corp ".into(),
                 "".into(),
-                "Cica-Huntek".into(),
-                "Netask".into(),
+                "Acme Corp".into(),
+                "Kubernetes".into(),
             ],
             summary_fallback_models: vec![
                 "google-gemini-3.8-flash".into(),
@@ -404,7 +404,7 @@ mod tests {
         };
         s = s.normalized().unwrap();
         assert_eq!(s.base_url, "https://voice-lab.peacockery.studio");
-        assert_eq!(s.keyterms, vec!["Cica-Huntek", "Netask"]);
+        assert_eq!(s.keyterms, vec!["Acme Corp", "Kubernetes"]);
         assert_eq!(s.summary_fallback_models, vec!["openai-gpt-5.4-mini"]);
         assert_eq!(s.language, "auto");
 

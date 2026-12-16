@@ -330,7 +330,7 @@ pub async fn start_recording_with_devices_and_meeting(
     meeting_name: String,
     recording_mode: RecordingMode,
     calendar_event: Option<CalendarEvent>,
-    publish_to_cica: bool,
+    publish_to_workspace: bool,
     brief_key: Option<String>,
     contact: Option<crate::briefs::CallContact>,
 ) -> Result<RecordingStarted, String> {
@@ -345,7 +345,7 @@ pub async fn start_recording_with_devices_and_meeting(
         meeting_name,
         recording_mode,
         calendar_event,
-        publish_to_cica,
+        publish_to_workspace,
         brief_key,
         contact,
     )
@@ -363,7 +363,7 @@ async fn start_recording(
     meeting_name: String,
     mode: RecordingMode,
     calendar_event: Option<CalendarEvent>,
-    publish_to_cica: bool,
+    publish_to_workspace: bool,
     brief_key: Option<String>,
     contact: Option<crate::briefs::CallContact>,
 ) -> Result<RecordingStarted, String> {
@@ -453,8 +453,14 @@ async fn start_recording(
             log::warn!("Could not enable auto_title for {}: {}", meeting_id, e);
         }
     }
-    if publish_to_cica {
-        if let Err(error) = crate::publication::enqueue(&pool, &meeting_id).await {
+    let ws_epoch = crate::workspace_sync::workspace_epoch();
+    let active_ws = if publish_to_workspace {
+        crate::workspace_sync::active_config(app)
+    } else {
+        None
+    };
+    if let Some(ws_cfg) = &active_ws {
+        if let Err(error) = crate::publication::enqueue(&pool, &meeting_id, &ws_cfg.scope).await {
             let _ = sqlx::query("DELETE FROM meetings WHERE id=?")
                 .bind(&meeting_id)
                 .execute(&pool)
@@ -463,6 +469,25 @@ async fn start_recording(
             return Err(format!("Could not save publishing preference: {error}"));
         }
     }
+    let live_title = title.clone();
+    let live_participants: Vec<serde_json::Value> = context
+        .calendar_event
+        .as_ref()
+        .map(|ev| {
+            ev.organizer
+                .iter()
+                .chain(&ev.invitees)
+                .map(|p| serde_json::json!({ "name": p.name, "email": p.email }))
+                .collect()
+        })
+        .unwrap_or_default();
+    let live_brief_key = context.brief_key.clone();
+    let live_mode_str = match mode {
+        RecordingMode::InPerson => "in_person",
+        RecordingMode::Online => "online",
+        RecordingMode::Phone => "phone",
+    }
+    .to_string();
     let target = MeetingTarget {
         meeting_id: meeting_id.clone(),
         meeting_name: title,
@@ -568,6 +593,23 @@ async fn start_recording(
     }
     if let Some(receiver) = system_error_receiver {
         spawn_system_recovery_processor(app.clone(), receiver, system_error_sender, session);
+    }
+
+    if let Some(ws_cfg) = active_ws {
+        crate::workspace_sync::start_live_heartbeat_for_config(
+            app,
+            ws_cfg,
+            ws_epoch,
+            crate::workspace_sync::LiveHeartbeatInfo {
+                meeting_id: meeting_id.clone(),
+                title: live_title,
+                started_at: crate::database::now_rfc3339(),
+                brief_key: live_brief_key,
+                mode: live_mode_str,
+                participants: live_participants,
+                paused: false,
+            },
+        );
     }
 
     let started = RecordingStarted {
@@ -730,6 +772,7 @@ pub async fn stop_recording(app: AppHandle) -> Result<RecordingStopped, String> 
 
     let folder_path = target.folder.to_string_lossy().to_string();
     drop(stopping);
+    crate::workspace_sync::stop_live_heartbeat_and_clear().await;
     crate::meeting_focus::changed(&app);
     let _ = app.emit(
         "recording-stopped",
@@ -881,6 +924,8 @@ pub async fn discard_recording(app: AppHandle) -> Result<RecordingDiscarded, Str
     let _ = tokio::task::spawn_blocking(move || remove_folder_with_retry(&folder)).await;
 
     drop(stopping);
+    // ALWAYS clear remote live heartbeat on discard so discarded recordings leave zero remote state.
+    crate::workspace_sync::stop_live_heartbeat_and_clear().await;
     crate::meeting_focus::changed(&app);
     let discarded = RecordingDiscarded {
         meeting_id: target.meeting_id,
@@ -919,6 +964,7 @@ pub async fn pause_recording(app: AppHandle) -> Result<(), String> {
             .ok_or_else(|| "No recording manager found".to_string())?;
         manager.pause_recording().map_err(|e| e.to_string())?;
     }
+    crate::workspace_sync::set_live_heartbeat_paused(true);
     let _ = app.emit("recording-paused", serde_json::json!({}));
     crate::tray::update_tray_menu(&app);
     Ok(())
@@ -936,6 +982,7 @@ pub async fn resume_recording(app: AppHandle) -> Result<(), String> {
             .ok_or_else(|| "No recording manager found".to_string())?;
         manager.resume_recording().map_err(|e| e.to_string())?;
     }
+    crate::workspace_sync::set_live_heartbeat_paused(false);
     let _ = app.emit("recording-resumed", serde_json::json!({}));
     crate::tray::update_tray_menu(&app);
     Ok(())
@@ -4564,7 +4611,7 @@ mod recovery_concurrency_tests {
 
     #[tokio::test]
     async fn second_failed_system_switch_during_backoff_never_loses_recovery() {
-        // Finding 4 (HIGH) regression test — exact `gpt-6.3-astra` probe:
+        // Finding 4 (HIGH) regression test: exact `gpt-6.3-astra` probe:
         //   1. First failed manual switch queues `EmptySlotRequest(id_1)`.
         //   2. System recovery processor claims token 1 and enters backoff sleep.
         //   3. During backoff, a second failed manual switch clears token 1 and queues
@@ -4739,7 +4786,7 @@ mod recovery_concurrency_tests {
     #[tokio::test]
     async fn default_change_recovery_survives_policy_only_override_reset_and_never_swallows_live_gen_error(
     ) {
-        // Finding 5 (HIGH) regression test — exact `gpt-6.3-astra` probe:
+        // Finding 5 (HIGH) regression test: exact `gpt-6.3-astra` probe:
         // Part A: `DefaultChanged` claims recovery while `gen 1` mic stays installed
         // (`has_microphone == true`). During backoff, a policy-only override reset runs (without
         // reopening the stream) -> `mic_recovery_token` MUST remain intact and recovery completes!
@@ -4861,7 +4908,7 @@ mod recovery_concurrency_tests {
         // Finding 6 (MEDIUM) regression test:
         // Queued `MicEvent::DefaultChanged { from: "Headset", to: "Webcam", monitored_generation: Some(1) }`
         // MUST be rejected when manager has manually pinned `"Headset"` at `gen 2` with
-        // `follow_default_mic = false` — AND also rejected when `follow_default_mic = true` with
+        // `follow_default_mic = false`, AND also rejected when `follow_default_mic = true` with
         // mismatched `gen 2 != Some(1)`!
         let stale_default = MicEvent::DefaultChanged {
             from: "Headset".into(),
@@ -4929,7 +4976,7 @@ mod recovery_concurrency_tests {
 
     #[tokio::test(start_paused = true)]
     async fn stop_pre_lock_freeze_blocks_capture_and_rejects_inflight_recovery_open() {
-        // Finding 3 (HIGH) regression test — exact `gpt-6.3-astra` probe:
+        // Finding 3 (HIGH) regression test: exact `gpt-6.3-astra` probe:
         // Hold `LIFECYCLE_LOCK` inside a 3-second recovery stream open, invoke the pre-lock Stop
         // freeze, feed 3.00 s (144,000 samples) of mic audio during the 3-second wait, and assert:
         //   1. 0 post-stop samples admitted (vs 141,600 previously),
@@ -5395,7 +5442,7 @@ mod recovery_concurrency_tests {
 
     #[tokio::test]
     async fn l1_in_flight_mic_discovery_cancels_immediately_on_session_shutdown() {
-        // LOW (L1) regression test — exact `gpt-6.3-astra` probe:
+        // LOW (L1) regression test: exact `gpt-6.3-astra` probe:
         // Block `gather_candidates()` for 3 seconds (Part A: 3 s sleep; Part B: real blocked
         // `DeviceDiscovery::scan_since`) -> trigger session shutdown -> assert recovery exits with
         // `MicRecoveryOutcome::Superseded` in `< 100 ms`, AND verify `DeviceDiscovery`'s freshness

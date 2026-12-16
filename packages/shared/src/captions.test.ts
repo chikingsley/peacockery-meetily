@@ -22,11 +22,11 @@ describe("captions", () => {
 
     expect(hasEnglishSpeech("[laughter]")).toBe(false);
     expect(hasEnglishSpeech("你好")).toBe(false);
-    expect(hasEnglishSpeech("Hey Luke, can you hear us?")).toBe(true);
+    expect(hasEnglishSpeech("Hey Jordan, can you hear us?")).toBe(true);
   });
 
   test("extracts CJK vs English cleanly without misrouting part numbers", () => {
-    expect(captionSource("[软件铃声] Hello, Jerry.")).toBe("[软件铃声]");
+    expect(captionSource("[软件铃声] Hello, Morgan.")).toBe("[软件铃声]");
     expect(captionSource("你好。You're muted.")).toBe("你好。");
     expect(captionSource("Hello! 请确认 Schedule 40 的配件。")).toBe(
       "请确认 Schedule 40 的配件。"
@@ -34,22 +34,22 @@ describe("captions", () => {
 
     expect(englishSource("Schedule 40 的配件。")).toBe("");
     expect(englishSource("请确认 Schedule 40 的配件。")).toBe("");
-    expect(englishSource("[music] Hey Luke, can you hear us?")).toBe(
-      "Hey Luke, can you hear us?"
+    expect(englishSource("[music] Hey Jordan, can you hear us?")).toBe(
+      "Hey Jordan, can you hear us?"
     );
     expect(englishSource("你好。You're muted.")).toBe("You're muted.");
     expect(englishSource("Hello! 请确认 Schedule 40 的配件。")).toBe("Hello!");
   });
 
   test("plans bidirectional translations across all 4 modes", () => {
-    expect(planCaptionTranslations("Hey Luke", "off")).toEqual([]);
+    expect(planCaptionTranslations("Hey Jordan", "off")).toEqual([]);
     expect(planCaptionTranslations("你好。", "en")).toEqual([
       { sourceLang: "zh", sourceText: "你好。", targetLang: "en" },
     ]);
-    expect(planCaptionTranslations("Hey Luke", "en")).toEqual([]);
+    expect(planCaptionTranslations("Hey Jordan", "en")).toEqual([]);
     expect(planCaptionTranslations("Schedule 40 的配件。", "zh-TW")).toEqual([]);
-    expect(planCaptionTranslations("Hey Luke, ready?", "zh-TW")).toEqual([
-      { sourceLang: "en", sourceText: "Hey Luke, ready?", targetLang: "zh-TW" },
+    expect(planCaptionTranslations("Hey Jordan, ready?", "zh-TW")).toEqual([
+      { sourceLang: "en", sourceText: "Hey Jordan, ready?", targetLang: "zh-TW" },
     ]);
     expect(planCaptionTranslations("你好。You're muted.", "both")).toEqual([
       { sourceLang: "zh", sourceText: "你好。", targetLang: "en" },

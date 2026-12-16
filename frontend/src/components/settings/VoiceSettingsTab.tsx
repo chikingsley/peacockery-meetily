@@ -260,7 +260,7 @@ function LanguageSection({
         <Textarea
           id="keyterms"
           rows={4}
-          placeholder={"Cica-Huntek\nAltaflo\nNetask"}
+          placeholder={"Acme Corp\nKubernetes\nPostgreSQL"}
           value={keyterms.draft}
           onChange={(e) => keyterms.setDraft(e.target.value)}
           onBlur={keyterms.flush}
@@ -279,7 +279,7 @@ function LanguageSection({
           value={corrections.draft}
           onChange={(e) => corrections.setDraft(e.target.value)}
           onBlur={corrections.flush}
-          placeholder="Sika Huntech => Cica-Huntek"
+          placeholder="Acmie => Acme"
         />
         <p className="text-xs text-muted-foreground">
           One heard phrase =&gt; correct spelling per line. Applies to future

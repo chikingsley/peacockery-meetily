@@ -14,6 +14,7 @@ import {
   initializeDatabaseSchema,
   withSerializedTransaction,
   withSerializedWrite,
+  writeSettingsAtomically,
 } from "./schema-sql";
 import {
   applyCloudGalleryDeltaDb,
@@ -125,6 +126,13 @@ export async function setSetting(key: string, value: string): Promise<void> {
       [key, value]
     );
   });
+}
+
+export async function setSettingsAtomic(
+  entries: readonly (readonly [string, string])[]
+): Promise<void> {
+  const db = await getDatabase();
+  await writeSettingsAtomically(db, entries);
 }
 
 // ---------------------------------------------------------------------------

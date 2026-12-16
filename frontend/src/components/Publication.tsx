@@ -9,45 +9,107 @@ import {
   SettingsSection,
   ToggleRow,
 } from "@/components/settings/SettingsParts";
+import { WORKSPACE_CHANGED_EVENT } from "@/components/settings/WorkspaceSyncCard";
 import { Button } from "@/components/ui/button";
 import { canTogglePublication } from "@/lib/publication";
 import { errorMessage, voiceService } from "@/services/voiceService";
-import type { PublicationStatus } from "@/types/voice";
+import type { PublicationStatus, WorkspaceSettings } from "@/types/voice";
 
-export function usePublicationDefault() {
-  const [enabled, setEnabled] = useState<boolean | null>(null);
+const DEFAULT_PORTAL_LABEL = "Workspace Portal";
+
+export function useWorkspaceSettings() {
+  const [settings, setSettings] = useState<WorkspaceSettings | null>(null);
+  const [loaded, setLoaded] = useState(() => !isTauri());
+
   useEffect(() => {
+    if (!isTauri()) {
+      return;
+    }
+
     let active = true;
 
-    if (isTauri()) {
+    const load = () => {
       void voiceService
-        .getPublicationDefault()
+        .getWorkspaceSettings()
         .then((value) => {
           if (active) {
-            setEnabled(value);
+            setSettings(value);
+            setLoaded(true);
           }
         })
-        .catch((error) => {
+        .catch(() => {
           if (active) {
-            setEnabled(false);
-            toast.error("Check publishing settings", {
-              description: errorMessage(error),
-            });
+            setSettings(null);
+            setLoaded(true);
           }
         });
+    };
+
+    load();
+    window.addEventListener(WORKSPACE_CHANGED_EVENT, load);
+
+    return () => {
+      active = false;
+      window.removeEventListener(WORKSPACE_CHANGED_EVENT, load);
+    };
+  }, []);
+
+  const configured = Boolean(settings?.configured);
+
+  const portalLabel = settings?.workspace_label?.trim() || DEFAULT_PORTAL_LABEL;
+
+  return { configured, loaded, portalLabel, settings };
+}
+
+export function usePublicationDefault() {
+  const {
+    configured,
+    loaded: workspaceLoaded,
+    portalLabel,
+  } = useWorkspaceSettings();
+
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    if (!workspaceLoaded) {
+      return;
     }
+
+    if (!isTauri() || !configured) {
+      setEnabled(false);
+
+      return;
+    }
+
+    let active = true;
+
+    void voiceService
+      .getPublicationDefault()
+      .then((value) => {
+        if (active) {
+          setEnabled(value);
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          setEnabled(false);
+          toast.error("Check publishing settings", {
+            description: errorMessage(error),
+          });
+        }
+      });
 
     return () => {
       active = false;
     };
-  }, []);
+  }, [configured, workspaceLoaded]);
 
-  return { enabled, setEnabled };
+  return { configured, enabled, portalLabel, setEnabled };
 }
 
 function DestinationToggle({
   publish,
-  portalLabel = "CICA Portal",
+  portalLabel = DEFAULT_PORTAL_LABEL,
   disabled,
   onChange,
 }: {
@@ -109,6 +171,12 @@ export function PublicationChoice({
   enabled: boolean | null;
   onChange: (enabled: boolean) => void;
 }) {
+  const { configured, portalLabel } = useWorkspaceSettings();
+
+  if (!configured) {
+    return null;
+  }
+
   const publish = enabled ?? false;
 
   return (
@@ -117,14 +185,15 @@ export function PublicationChoice({
         <span className="text-sm font-medium">Sharing</span>
         <DestinationToggle
           publish={publish}
+          portalLabel={portalLabel}
           disabled={enabled === null}
           onChange={onChange}
         />
       </div>
       <p className="text-xs text-muted-foreground">
         {enabled === false
-          ? "Personal (local only). Stays on this PC. You can still publish it to the CICA Meetings Portal during or after recording."
-          : "Audio uploads after recording. The website generates the shared notes and transcript. Anyone with the CICA site link can read and play published meetings. Choose Personal for a private recording."}
+          ? `Personal (local only). Stays on this PC. You can still publish it to ${portalLabel} during or after recording.`
+          : `Audio and transcript upload to ${portalLabel} after recording. Anyone with access to your workspace portal can read and play published meetings. Choose Personal for a private recording.`}
       </p>
     </div>
   );
@@ -132,8 +201,15 @@ export function PublicationChoice({
 
 export function PublicationSettings() {
   const id = useId();
-  const { enabled, setEnabled } = usePublicationDefault();
+
+  const { configured, enabled, portalLabel, setEnabled } =
+    usePublicationDefault();
+
   const [saving, setSaving] = useState(false);
+
+  if (!configured) {
+    return null;
+  }
 
   const save = async (next: boolean) => {
     setSaving(true);
@@ -151,11 +227,11 @@ export function PublicationSettings() {
   };
 
   return (
-    <SettingsSection title="CICA Meetings Portal">
+    <SettingsSection title={portalLabel}>
       <ToggleRow
         id={id}
-        label="Publish new meetings to CICA Meetings Portal"
-        description="Audio is uploaded after recording. The website generates the shared notes and transcript. Anyone with the CICA site link can read and play published meetings. Applies to new meetings; each recording also has its own switch."
+        label={`Publish new meetings to ${portalLabel}`}
+        description="Audio and reviewed transcripts upload after recording. Anyone with access to your workspace portal can read and play published meetings. Applies to new meetings; each recording also has its own switch."
         checked={enabled ?? false}
         disabled={saving || enabled === null}
         onChange={(next) => void save(next)}
@@ -165,11 +241,13 @@ export function PublicationSettings() {
 }
 
 function LockedPublicationStatus({
+  portalLabel,
   status,
   error,
   onRetry,
   onOpen,
 }: {
+  portalLabel: string;
   status: PublicationStatus | null;
   error: string | null;
   onRetry: () => void;
@@ -216,12 +294,12 @@ function LockedPublicationStatus({
         size="sm"
         variant="ghost"
         title={label || undefined}
-        aria-label={`CICA Meetings Portal · ${label}`}
+        aria-label={`${portalLabel} · ${label}`}
         disabled={!actionable}
         onClick={() => (failed || held ? onRetry() : onOpen())}
       >
         {icon}
-        <span className="hidden sm:inline">CICA Meetings Portal</span>
+        <span className="hidden sm:inline">{portalLabel}</span>
         {(!filed || status?.state === "partial") && <span>{stateLabel}</span>}
       </Button>
     </div>
@@ -235,6 +313,7 @@ export function PublicationProgress({
   meetingId: string;
   recording?: boolean;
 }) {
+  const { configured, portalLabel } = useWorkspaceSettings();
   const [status, setStatus] = useState<PublicationStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -282,6 +361,10 @@ export function PublicationProgress({
     return null;
   }
 
+  if (!configured && status === null && !error) {
+    return null;
+  }
+
   const setEnabled = async (next: boolean) => {
     setSaving(true);
 
@@ -292,7 +375,7 @@ export function PublicationProgress({
     } catch (error_) {
       toast.error(
         next
-          ? "Publish to CICA Meetings Portal needs attention"
+          ? `Publish to ${portalLabel} needs attention`
           : "Switch to Personal needs attention",
         {
           description: errorMessage(error_),
@@ -320,7 +403,7 @@ export function PublicationProgress({
     try {
       await voiceService.openPublication(meetingId);
     } catch (error_) {
-      toast.error("Open the CICA website", {
+      toast.error(`Open ${portalLabel}`, {
         description: errorMessage(error_),
       });
     }
@@ -329,6 +412,7 @@ export function PublicationProgress({
   if (!canTogglePublication(status, error)) {
     return (
       <LockedPublicationStatus
+        portalLabel={portalLabel}
         status={status}
         error={error}
         onRetry={() => void retry()}
@@ -340,10 +424,10 @@ export function PublicationProgress({
   const failed = status?.state === "failed";
   const held = status?.state === "held";
 
-  const portalLabel =
+  const toggleLabel =
     !recording && (status?.state === "queued" || status?.state === "approved")
-      ? "CICA Portal · Queued"
-      : "CICA Portal";
+      ? `${portalLabel} · Queued`
+      : portalLabel;
 
   return (
     <div role="status" className="ml-auto flex shrink-0 items-center gap-2">
@@ -361,7 +445,7 @@ export function PublicationProgress({
       )}
       <DestinationToggle
         publish={status !== null}
-        portalLabel={portalLabel}
+        portalLabel={toggleLabel}
         disabled={saving}
         onChange={(next) => void setEnabled(next)}
       />

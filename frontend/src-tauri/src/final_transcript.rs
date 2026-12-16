@@ -589,6 +589,10 @@ async fn execute(reporter: &Reporter) {
                     ),
                 )
                 .await;
+                crate::workspace_sync::mark_recording_dirty_and_spawn_sync(
+                    app.clone(),
+                    reporter.meeting_id.clone(),
+                );
             }
             if settings.auto_summary
                 && outcome.segments_count > 0
@@ -982,7 +986,7 @@ mod tests {
     fn job_options_follow_settings() {
         let meeting = bare_meeting(meeting_status::IMPORTED);
         let settings = VoiceSettings {
-            keyterms: vec!["Netask".into()],
+            keyterms: vec!["Contoso".into()],
             language: "auto".into(),
             ..VoiceSettings::default()
         };
@@ -995,7 +999,7 @@ mod tests {
         );
         assert!(!job.options.diarize);
         assert!(job.recorded_at.is_none(), "imports have no wall clock");
-        assert_eq!(job.options.keyterms, vec!["Netask"]);
+        assert_eq!(job.options.keyterms, vec!["Contoso"]);
         assert!(job.options.request_body("k").get("language").is_none());
         let job = FinalJob::new(
             &meeting,

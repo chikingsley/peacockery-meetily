@@ -21,6 +21,7 @@ import { AppUpdates } from "./AppUpdates";
 import { OutlookCalendar } from "./OutlookCalendar";
 import { useRecordingPreferences } from "./RecordingTab";
 import { SettingsSection } from "./SettingsParts";
+import { WorkspaceSyncCard } from "./WorkspaceSyncCard";
 
 /** Settings → General: where recordings are saved. */
 export function GeneralTab() {
@@ -66,6 +67,7 @@ export function GeneralTab() {
         </Button>
       </SettingsSection>
       <OutlookCalendar />
+      <WorkspaceSyncCard />
       <PublicationSettings />
       <AppUpdates />
       <About />

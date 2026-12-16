@@ -1,3 +1,4 @@
-- Added bidirectional English and Taiwan Traditional Chinese (`zh-TW`) live and post-call caption translation backed by GMK's Intel iGPU `Hy-MT2-1.8B` model via `POST /v1/text/translate`, including automatic chunking for long spoken turns.
-- Added a compact `Translate` toolbar toggle to both Live Recording and Past Meeting Details with four persisted modes (`en`, `zh-TW`, `both`, and `off`) that stay reactively synced across live caption prefetching and saved transcripts.
-- Added additive SQLite `caption_translations_v2` caching (migration `20261215000000_caption_translations_v2`) keyed by `(source_lang, target_lang, source_text)`, backfilling legacy English caption rows automatically.
+- Added optional, generic HTTPS Workspace Sync (`/api/workspace/v1/*`) across Desktop and Mobile, disabled by default for local-only users and isolated per workspace with URL-bound credentials and immediate disconnect teardown.
+- Added two-way meeting prep brief sync with optimistic version checks and non-destructive conflict resolution, durable FIFO call-action queueing, live recording heartbeat sync, and scoped recording publication.
+- Added multi-device Cloud Voiceprints sync (`peacockery-voice` gallery API), a Settings Voiceprints manager for renaming, merging, and deleting profiles, and native contact search in the speaker picker.
+- Hardened recording consent gates, concurrent local-edit preservation during recording pull and push, monotonic version guards, and bounded HTTP error sanitization.

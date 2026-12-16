@@ -9,21 +9,21 @@ describe("SpeakerAliasMap", () => {
     expect(map.resolve("Speaker 1")).toBe("Speaker 1");
     expect(map.resolve(null)).toBeNull();
 
-    // Live voiceprint auto-names Speaker 1 -> Chi Ejimofor
-    map.rename("Speaker 1", "Chi Ejimofor");
-    expect(map.resolve("Speaker 1")).toBe("Chi Ejimofor");
+    // Live voiceprint auto-names Speaker 1 -> Alex Rivera
+    map.rename("Speaker 1", "Alex Rivera");
+    expect(map.resolve("Speaker 1")).toBe("Alex Rivera");
     expect(map.resolve("Speaker 2")).toBe("Speaker 2");
 
-    // Subsequent diarizer split Speaker 2 also matches Chi Ejimofor
-    map.rename("Speaker 2", "Chi Ejimofor");
-    expect(map.resolve("Speaker 1")).toBe("Chi Ejimofor");
-    expect(map.resolve("Speaker 2")).toBe("Chi Ejimofor");
+    // Subsequent diarizer split Speaker 2 also matches Alex Rivera
+    map.rename("Speaker 2", "Alex Rivera");
+    expect(map.resolve("Speaker 1")).toBe("Alex Rivera");
+    expect(map.resolve("Speaker 2")).toBe("Alex Rivera");
 
-    // User manually refines Chi Ejimofor -> Simon Ejimofor; both raw labels stay mapped
-    map.rename("Chi Ejimofor", "Simon Ejimofor");
-    expect(map.resolve("Speaker 1")).toBe("Simon Ejimofor");
-    expect(map.resolve("Speaker 2")).toBe("Simon Ejimofor");
-    expect(map.resolve("Chi Ejimofor")).toBe("Simon Ejimofor");
+    // User manually refines Alex Rivera -> Alexander Rivera; both raw labels stay mapped
+    map.rename("Alex Rivera", "Alexander Rivera");
+    expect(map.resolve("Speaker 1")).toBe("Alexander Rivera");
+    expect(map.resolve("Speaker 2")).toBe("Alexander Rivera");
+    expect(map.resolve("Alex Rivera")).toBe("Alexander Rivera");
 
     map.clear();
     expect(map.resolve("Speaker 1")).toBe("Speaker 1");
@@ -31,10 +31,10 @@ describe("SpeakerAliasMap", () => {
 
   test("remaps active live preview speaker immediately on auto-name or manual rename", () => {
     const preview = { speaker: "Speaker 1", text: "Continuing the sentence" };
-    const autoRenamed = new Map([["Speaker 1", "Chi Ejimofor"]]);
+    const autoRenamed = new Map([["Speaker 1", "Alex Rivera"]]);
 
     expect(remapPreviewSpeaker(preview, autoRenamed)).toEqual({
-      speaker: "Chi Ejimofor",
+      speaker: "Alex Rivera",
       text: "Continuing the sentence",
     });
 

@@ -21,8 +21,8 @@ describe("speaker colours", () => {
   });
 
   test("uses the configured me label", () => {
-    expect(speakerColorClass("Simon", "Simon")).toContain("blue");
-    expect(speakerColorClass("Me", "Simon")).not.toContain("blue");
+    expect(speakerColorClass("Alex", "Alex")).toContain("blue");
+    expect(speakerColorClass("Me", "Alex")).not.toContain("blue");
   });
 
   test("is stable per speaker and distinct for numbered speakers", () => {

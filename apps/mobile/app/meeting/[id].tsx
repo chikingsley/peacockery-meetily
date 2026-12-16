@@ -83,6 +83,7 @@ export default function MeetingDetailScreen() {
     settings,
     voiceClient,
     voiceprints,
+    workspace,
     setTranslationMode,
     refreshMeetings,
     refreshVoiceprints,
@@ -1091,6 +1092,7 @@ export default function MeetingDetailScreen() {
         meetingSpeakers={meetingSpeakers}
         suggestedNames={suggestedForTarget}
         voiceprintSpeakers={voiceprints.speakers}
+        workspaceContacts={workspace.contacts}
         meLabel={settings.meLabel}
         onClose={() => setRenameTarget(null)}
         onConfirm={(from, selection) => handleRenameSpeaker(from, selection)}

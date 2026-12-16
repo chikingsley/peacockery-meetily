@@ -31,15 +31,12 @@ mod tests {
     #[test]
     fn corrects_whole_phrases_preserving_other_words_and_literal_replacements() {
         let rules = vec![TranscriptCorrection {
-            heard: "Sika Huntech".into(),
-            replacement: "Cica-Huntek".into(),
+            heard: "Acmie Corp".into(),
+            replacement: "Acme-Corp".into(),
         }];
         assert_eq!(
-            correct_text(
-                "SIKA HUNTECH's work; Sika and Sika Huntechs remain.",
-                &rules
-            ),
-            "Cica-Huntek's work; Sika and Sika Huntechs remain."
+            correct_text("ACMIE CORP's work; Acmie and Acmie Corps remain.", &rules),
+            "Acme-Corp's work; Acmie and Acmie Corps remain."
         );
         assert_eq!(correct_text("Original", &[]), "Original");
     }

@@ -48,6 +48,7 @@ pub struct ProcessTranscriptResponse {
 /// Expected format: { "markdown": "...", "summary_json": [...BlockNote blocks...] }
 #[tauri::command]
 pub async fn api_save_meeting_summary(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
     meeting_id: String,
     summary: serde_json::Value,
@@ -67,6 +68,7 @@ pub async fn api_save_meeting_summary(
     match SummaryProcessesRepository::update_meeting_summary(pool, &meeting_id, &summary).await {
         Ok(true) => {
             log_info!("Summary saved successfully for meeting_id: {}", meeting_id);
+            crate::workspace_sync::mark_recording_dirty_and_spawn_sync(app, meeting_id);
             Ok(serde_json::json!({
                 "message": "Meeting summary saved successfully"
             }))
@@ -165,13 +167,14 @@ fn sanitize_summary(mut result: serde_json::Value) -> serde_json::Value {
 /// Returns summary status (pending/processing/completed/failed) and parsed result data
 #[tauri::command]
 pub async fn api_get_summary(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
     meeting_id: String,
 ) -> Result<SummaryResponse, String> {
     log_info!("api_get_summary called for meeting_id: {}", meeting_id);
     let pool = state.db_manager.pool();
 
-    if let Err(error) = crate::publication::import_published_notes(pool, &meeting_id).await {
+    if let Err(error) = crate::publication::import_published_notes(&app, pool, &meeting_id).await {
         log_warn!("Published notes readback for {meeting_id}: {error}");
     }
     match SummaryProcessesRepository::get_summary_data(pool, &meeting_id).await {

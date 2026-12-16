@@ -3,6 +3,7 @@ import { toast } from "sonner";
 
 import { EnglishCaption } from "@/components/EnglishCaption";
 import { SpeakerRenameDialog } from "@/components/MeetingDetails/SpeakerRenameDialog";
+import { useWorkspaceSettings } from "@/components/Publication";
 import { SpeakerChip } from "@/components/SpeakerChip";
 import { useCalendar } from "@/contexts/CalendarContext";
 import { useConfig } from "@/contexts/ConfigContext";
@@ -80,6 +81,7 @@ export const LiveTranscriptView = memo(
   }: LiveTranscriptViewProps) => {
     const { account, now, snapshot } = useCalendar();
     const { voiceSettings, keyStatus } = useConfig();
+    const { settings: workspaceSettings } = useWorkspaceSettings();
 
     const [renaming, setRenaming] = useState<string | null>(null);
 
@@ -93,6 +95,7 @@ export const LiveTranscriptView = memo(
       accountKey: account,
       namespaceKey: voiceSettings?.voiceprint_namespace ?? null,
       voiceAccountKey: buildVoiceAccountKey(voiceSettings?.base_url, keyStatus),
+      workspaceScope: workspaceSettings?.workspace_scope ?? null,
     });
 
     const empty = lines.length === 0 && interims.length === 0;

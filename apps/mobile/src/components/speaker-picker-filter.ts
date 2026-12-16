@@ -4,25 +4,32 @@
  * phone contacts without needing React Native rendering.
  */
 
-import { isGenericSpeakerLabel } from "@peacockery-meetily/shared";
+import {
+  isGenericSpeakerLabel,
+  type WorkspaceContact,
+} from "@peacockery-meetily/shared";
 
 import type { VoiceprintSummary } from "../db/voiceprint-db";
 import { filterPhoneContacts, type PhoneContact } from "../services/contacts";
+import { filterWorkspaceContacts } from "../services/workspace-sync";
 
 export interface MeetingSpeakerOption {
   name: string;
-  badge: "Suggested" | "You" | "In meeting";
+  badge: "Suggested" | "You" | "Invitee" | "In meeting";
 }
 
 export interface SpeakerPickerSections {
   meetingOptions: MeetingSpeakerOption[];
   cloudSpeakers: VoiceprintSummary[];
+  workspaceContacts: WorkspaceContact[];
+  totalWorkspaceContactsCount: number;
   contacts: PhoneContact[];
   totalContactsCount: number;
   isFiltered: boolean;
 }
 
 const DEFAULT_UNFILTERED_CLOUD_LIMIT = 40;
+const DEFAULT_UNFILTERED_WORKSPACE_CONTACTS_LIMIT = 25;
 const DEFAULT_UNFILTERED_CONTACTS_LIMIT = 25;
 
 export function buildSpeakerPickerSections(params: {
@@ -30,8 +37,10 @@ export function buildSpeakerPickerSections(params: {
   query: string;
   meLabel?: string | null;
   meetingSpeakers?: readonly string[];
+  meetingParticipants?: readonly string[];
   suggestedNames?: readonly string[];
   voiceprintSpeakers: readonly VoiceprintSummary[];
+  workspaceContacts?: readonly WorkspaceContact[];
   phoneContacts: readonly PhoneContact[];
 }): SpeakerPickerSections {
   const currentLow = params.currentSpeaker.trim().toLowerCase();
@@ -64,6 +73,9 @@ export function buildSpeakerPickerSections(params: {
   }
   if (params.meLabel && params.meLabel.trim() !== "Me") {
     pushMeeting(params.meLabel, "You");
+  }
+  for (const name of params.meetingParticipants ?? []) {
+    pushMeeting(name, "Invitee");
   }
   for (const name of params.meetingSpeakers ?? []) {
     pushMeeting(name, "In meeting");
@@ -105,7 +117,17 @@ export function buildSpeakerPickerSections(params: {
     ? matchingCloud
     : matchingCloud.slice(0, DEFAULT_UNFILTERED_CLOUD_LIMIT);
 
-  // 3. Phone Contacts (never cap at 14 when searching; cap unfiltered list for responsiveness)
+  // 3. Workspace Contacts (preserve exact case-sensitive id; never collapse distinct same-name people)
+  const rawWorkspaceContacts = params.workspaceContacts ?? [];
+  const workspaceContacts = filterWorkspaceContacts(
+    rawWorkspaceContacts,
+    effectiveQuery,
+    {
+      limit: isFiltered ? undefined : DEFAULT_UNFILTERED_WORKSPACE_CONTACTS_LIMIT,
+    }
+  ).filter((c) => c.display_name.trim().toLowerCase() !== currentLow);
+
+  // 4. Phone Contacts (never cap at 14 when searching; cap unfiltered list for responsiveness)
   const contacts = filterPhoneContacts(params.phoneContacts, effectiveQuery, {
     limit: isFiltered ? undefined : DEFAULT_UNFILTERED_CONTACTS_LIMIT,
   }).filter((c) => c.name.trim().toLowerCase() !== currentLow);
@@ -113,6 +135,8 @@ export function buildSpeakerPickerSections(params: {
   return {
     meetingOptions,
     cloudSpeakers,
+    workspaceContacts,
+    totalWorkspaceContactsCount: rawWorkspaceContacts.length,
     contacts,
     totalContactsCount: params.phoneContacts.length,
     isFiltered,

@@ -68,7 +68,7 @@ function stripTrailingOrgTags(value: string): string {
       .trim();
   }
 
-  // Handle Outlook entries cut off mid-tag (e.g. "Watson Tseng （Cicahuntek").
+  // Handle Outlook entries cut off mid-tag (e.g. "Watson Tseng （AcmeCorp").
   const unclosed = result.match(/^(.+?)\s*[(\uFF08][^()\uFF08\uFF09]+$/);
 
   if (unclosed?.[1]?.trim()) {
@@ -198,7 +198,7 @@ function emailLocalTokens(email: string): string[] {
 
 /**
  * True when a calendar participant represents the same person as a custom `meLabel`
- * (e.g. `meLabel = "Chi"` and Outlook entry `"Chibuzor Ejimofor"` / `chi.ejimofor...@...`),
+ * (e.g. `meLabel = "Alex"` and Outlook entry `"Alexander Rivera"` / `alex.rivera...@...`),
  * so the rename picker does not offer the user twice under two different names.
  */
 function isCalendarSelfDuplicate(
@@ -241,13 +241,13 @@ function isCalendarSelfDuplicate(
     return false;
   }
 
-  // Exact first-name match (e.g. "Chi" vs "Chi Ejimofor") when unambiguous in this meeting.
+  // Exact first-name match (e.g. "Alex" vs "Alex Rivera") when unambiguous in this meeting.
   if (firstWord === meFirst && (firstWordCounts.get(firstWord) ?? 0) === 1) {
     return true;
   }
 
   // Nickname/prefix match confirmed by an exact email local-part token
-  // (e.g. "Chi" + "Chibuzor Ejimofor" + "chi.ejimofor.00018@cicahuntek.us").
+  // (e.g. "Alex" + "Alexander Rivera" + "alex.rivera.00018@acme.example").
   const prefixMatch =
     firstWord.startsWith(meFirst) || meFirst.startsWith(firstWord);
 
@@ -414,7 +414,8 @@ function formatContactSubtitle(
 function addVoiceprintSpeakerSuggestions(
   input: SpeakerSuggestionInput,
   tryAdd: (raw: string | null | undefined) => string | null,
-  seenEmails: Set<string>
+  seenEmailsWithoutRef: Set<string>,
+  seenContactRefs: Set<string>
 ): SpeakerSuggestion[] {
   const voiceprints: SpeakerSuggestion[] = [];
   const normalizedSelfEmail = input.selfEmail?.trim().toLowerCase() ?? "";
@@ -429,6 +430,7 @@ function addVoiceprintSpeakerSuggestions(
     }
 
     const emailKey = speaker.email?.trim().toLowerCase() ?? "";
+    const contactRefKey = speaker.contact_ref?.trim() ?? "";
 
     if (meIsCustom && normalizedSelfEmail && emailKey === normalizedSelfEmail) {
       continue;
@@ -436,16 +438,14 @@ function addVoiceprintSpeakerSuggestions(
 
     const added = tryAdd(speaker.display_name);
 
-    if (!added) {
-      if (emailKey) {
-        seenEmails.add(emailKey);
-      }
-
-      continue;
+    if (contactRefKey) {
+      seenContactRefs.add(contactRefKey);
+    } else if (emailKey) {
+      seenEmailsWithoutRef.add(emailKey);
     }
 
-    if (emailKey) {
-      seenEmails.add(emailKey);
+    if (!added) {
+      continue;
     }
 
     const subtitle = formatContactSubtitle(speaker.company, speaker.email);
@@ -482,10 +482,11 @@ function addDirectoryContactSuggestions(
   input: SpeakerSuggestionInput,
   currentKey: string,
   seen: Set<string>,
-  seenEmails: Set<string>
+  seenEmailsWithoutRef: Set<string>,
+  seenContactRefs: Set<string>
 ): SpeakerSuggestion[] {
   const contacts: SpeakerSuggestion[] = [];
-  const seenContactRefs = new Set<string>();
+  const seenEmailsAll = new Set<string>(seenEmailsWithoutRef);
   const normalizedSelfEmail = input.selfEmail?.trim().toLowerCase() ?? "";
 
   const meIsCustom =
@@ -505,7 +506,9 @@ function addDirectoryContactSuggestions(
       continue;
     }
 
-    // Email matching is case-insensitive; contact_ref IDs (e.g. Base64 Graph/Outlook IDs) are case-sensitive.
+    // Contact IDs / contact_ref are exact case-sensitive identifiers.
+    // Never collapse two contacts that have distinct non-empty case-sensitive IDs even if they share an email.
+    // Only fall back to lowercase email deduplication when at least one record has no contact_ref.
     const emailKey = contact.email?.trim().toLowerCase() ?? "";
     const contactRefKey = contact.contact_ref?.trim() ?? "";
 
@@ -513,28 +516,34 @@ function addDirectoryContactSuggestions(
       continue;
     }
 
-    if (emailKey && seenEmails.has(emailKey)) {
-      continue;
-    }
+    if (contactRefKey) {
+      if (seenContactRefs.has(contactRefKey)) {
+        continue;
+      }
 
-    if (contactRefKey && seenContactRefs.has(contactRefKey)) {
-      continue;
-    }
-
-    // Never collapse distinct same-name people who have their own email or contact_ref.
-    // Only deduplicate by display name when no stable contact identifier is present.
-    if (!emailKey && !contactRefKey && seen.has(nameKey)) {
+      if (emailKey && seenEmailsWithoutRef.has(emailKey)) {
+        continue;
+      }
+    } else if (emailKey) {
+      if (seenEmailsAll.has(emailKey)) {
+        continue;
+      }
+    } else if (seen.has(nameKey)) {
+      // Only deduplicate by display name when no stable contact identifier or email is present.
       continue;
     }
 
     seen.add(nameKey);
 
-    if (emailKey) {
-      seenEmails.add(emailKey);
-    }
-
     if (contactRefKey) {
       seenContactRefs.add(contactRefKey);
+
+      if (emailKey) {
+        seenEmailsAll.add(emailKey);
+      }
+    } else if (emailKey) {
+      seenEmailsAll.add(emailKey);
+      seenEmailsWithoutRef.add(emailKey);
     }
 
     const subtitle = formatContactSubtitle(contact.company, contact.email);
@@ -616,7 +625,8 @@ export function buildSpeakerSuggestions(
 ): SpeakerSuggestionGroups {
   const currentKey = (input.currentSpeaker?.trim() ?? "").toLowerCase();
   const seen = new Set<string>();
-  const seenEmails = new Set<string>();
+  const seenEmailsWithoutRef = new Set<string>();
+  const seenContactRefs = new Set<string>();
 
   const tryAdd = (raw: string | null | undefined): string | null => {
     const trimmed = raw?.trim();
@@ -636,20 +646,22 @@ export function buildSpeakerSuggestions(
     return trimmed;
   };
 
-  const people = addParticipantSuggestions(input, tryAdd, seenEmails);
+  const people = addParticipantSuggestions(input, tryAdd, seenEmailsWithoutRef);
   const transcript = addTranscriptSuggestions(input, tryAdd);
 
   const voiceprints = addVoiceprintSpeakerSuggestions(
     input,
     tryAdd,
-    seenEmails
+    seenEmailsWithoutRef,
+    seenContactRefs
   );
 
   const contacts = addDirectoryContactSuggestions(
     input,
     currentKey,
     seen,
-    seenEmails
+    seenEmailsWithoutRef,
+    seenContactRefs
   );
 
   return { contacts, people, transcript, voiceprints };

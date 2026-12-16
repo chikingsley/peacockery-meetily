@@ -423,9 +423,10 @@ async fn capture(app: &tauri::AppHandle, interactive: bool) -> Result<Connection
         if !interactive {
             command.arg("--headless=new");
         }
+        let sign_in_url = crate::workspace_sync::outlook_sign_in_url(app);
         let mut child = command
             .arg(format!("--user-data-dir={}", dir.display()))
-            .arg("https://outlook.office365.com/cicahuntek.us")
+            .arg(sign_in_url)
             .creation_flags(0x08000000)
             .spawn()
             .map_err(|e| e.to_string())?;
@@ -613,26 +614,56 @@ fn person(v: &Value) -> CalendarPerson {
         email: a["Address"].as_str().unwrap_or("").into(),
     }
 }
-/// The selected calendar's events from yesterday to two days ahead; `None` without a selected
-/// calendar or a saved session. Disconnect clears both, so Microsoft is not contacted.
+/// Today's meetings and tasks from Workspace Sync (when configured) or the connected
+/// Outlook account; `None` without either source. Disconnect clears both, so Microsoft
+/// is not contacted.
 pub async fn snapshot(app: &tauri::AppHandle) -> Result<Option<CalendarSnapshot>, String> {
+    let ws_epoch = crate::workspace_sync::workspace_epoch();
+    if crate::workspace_sync::is_configured(app) {
+        let pool = app
+            .state::<crate::state::AppState>()
+            .db_manager
+            .pool()
+            .clone();
+        match crate::workspace_sync::fetch_or_cached_agenda(app, &pool).await {
+            Ok(Some(ws_snapshot)) => {
+                if crate::workspace_sync::workspace_epoch() == ws_epoch {
+                    return Ok(Some(ws_snapshot));
+                }
+                return Ok(None);
+            }
+            Ok(None) => {
+                if crate::workspace_sync::workspace_epoch() != ws_epoch {
+                    return Ok(None);
+                }
+            }
+            Err(err) => {
+                if crate::workspace_sync::workspace_epoch() != ws_epoch {
+                    return Ok(None);
+                }
+                log::warn!("Workspace agenda unavailable, trying Outlook fallback: {err}");
+            }
+        }
+    }
     let s = selection(app);
     if s.calendar.is_empty() {
         return Ok(None);
     }
-    // Managed installations receive a private agenda for their explicitly selected calendar.
-    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    if let Ok(bytes) = std::fs::read(base.join("managed-agenda.json")) {
-        if let Some(mut snapshot) = managed_snapshot(&bytes, &s.calendar, chrono::Utc::now()) {
-            if snapshot.account.is_none() {
-                snapshot.account = read_auth(app).ok().flatten().map(|a| a.account);
+    // Legacy local agenda fallback is used ONLY when Workspace Sync is unconfigured.
+    if !crate::workspace_sync::is_configured(app) {
+        let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        if let Ok(bytes) = std::fs::read(base.join("managed-agenda.json")) {
+            if let Some(mut snapshot) = managed_snapshot(&bytes, &s.calendar, chrono::Utc::now()) {
+                if snapshot.account.is_none() {
+                    snapshot.account = read_auth(app).ok().flatten().map(|a| a.account);
+                }
+                apply_pending_call_changes(
+                    &base.join("call-changes"),
+                    &s.calendar,
+                    &mut snapshot.calls,
+                );
+                return Ok(Some(snapshot));
             }
-            apply_pending_call_changes(
-                &base.join("call-changes"),
-                &s.calendar,
-                &mut snapshot.calls,
-            );
-            return Ok(Some(snapshot));
         }
     }
     let Some(auth) = current_auth(app).await? else {
@@ -824,7 +855,7 @@ mod tests {
             due: due.into(),
             high_priority: false,
             company: "Co".into(),
-            source: "https://trello.com/c/x".into(),
+            source: "https://tasks.example.test/c/x".into(),
         };
         std::fs::write(
             dir.path().join("t-complete.json"),
@@ -854,20 +885,11 @@ mod tests {
         ];
         apply_pending_call_changes(dir.path(), "cal-a", &mut calls);
         assert!(calls[0].completed);
-        assert_eq!(
-            calls[0].pending_status.as_deref(),
-            Some("Syncing to Trello")
-        );
+        assert_eq!(calls[0].pending_status.as_deref(), Some("Syncing..."));
         assert!(!calls[1].completed);
-        assert_eq!(
-            calls[1].pending_status.as_deref(),
-            Some("Syncing to Trello")
-        );
+        assert_eq!(calls[1].pending_status.as_deref(), Some("Syncing..."));
         assert_eq!(calls[2].due, "2099-01-01T15:00:00Z");
-        assert_eq!(
-            calls[2].pending_status.as_deref(),
-            Some("Syncing to Trello")
-        );
+        assert_eq!(calls[2].pending_status.as_deref(), Some("Syncing..."));
         assert!(!calls[3].completed);
         assert!(calls[3].pending_status.is_none());
     }
@@ -914,16 +936,16 @@ fn apply_pending_call_changes(
         match call_change_action(&change) {
             "complete" => {
                 call.completed = true;
-                call.pending_status = Some("Syncing to Trello".into());
+                call.pending_status = Some("Syncing...".into());
             }
             "reopen" => {
                 call.completed = false;
-                call.pending_status = Some("Syncing to Trello".into());
+                call.pending_status = Some("Syncing...".into());
             }
             "reschedule" => {
                 if let Some(due) = change["due"].as_str() {
                     call.due = due.to_string();
-                    call.pending_status = Some("Syncing to Trello".into());
+                    call.pending_status = Some("Syncing...".into());
                 }
             }
             _ => {}
@@ -931,7 +953,7 @@ fn apply_pending_call_changes(
     }
 }
 
-/// Stage an edit for the authenticated GMK agenda publisher. The PC holds no Trello credential.
+/// Queue a call task action via Workspace Sync (durable SQLite queue) or the legacy local spool.
 #[tauri::command]
 pub async fn change_call_task(
     app: tauri::AppHandle,
@@ -939,6 +961,21 @@ pub async fn change_call_task(
     due: Option<String>,
     reopen: Option<bool>,
 ) -> Result<(), String> {
+    if crate::workspace_sync::is_configured(&app) {
+        let pool = app
+            .state::<crate::state::AppState>()
+            .db_manager
+            .pool()
+            .clone();
+        return crate::workspace_sync::enqueue_call_action(
+            &app,
+            &pool,
+            &task_id,
+            due,
+            reopen.unwrap_or(false),
+        )
+        .await;
+    }
     let calendar = selection(&app).calendar;
     let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let bytes = std::fs::read(base.join("managed-agenda.json"))
@@ -1001,10 +1038,18 @@ pub async fn change_call_task(
 }
 
 #[tauri::command]
-pub fn call_change_status(
+pub async fn call_change_status(
     app: tauri::AppHandle,
     task_id: String,
 ) -> Result<Option<String>, String> {
+    if let Some(cfg) = crate::workspace_sync::active_config(&app) {
+        let pool = app
+            .state::<crate::state::AppState>()
+            .db_manager
+            .pool()
+            .clone();
+        return crate::workspace_sync::call_action_status(&pool, &cfg.scope, &task_id).await;
+    }
     let id = uuid::Uuid::parse_str(&task_id).map_err(|_| "Invalid task ID")?;
     let dir = app
         .path()
@@ -1012,7 +1057,7 @@ pub fn call_change_status(
         .map_err(|e| e.to_string())?
         .join("call-changes");
     if dir.join(format!("{id}.json")).exists() {
-        return Ok(Some("Queued for Trello".into()));
+        return Ok(Some("Queued for sync".into()));
     }
     let file = dir.join(format!("{id}.json.result"));
     match std::fs::read(file) {

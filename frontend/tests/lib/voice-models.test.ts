@@ -115,13 +115,13 @@ describe("final transcript rule", () => {
 describe("vocabulary hints", () => {
   test("splits on commas and lines, trims, drops blanks and case-insensitive repeats", () => {
     expect(
-      parseKeyterms("Cica-Huntek, Altaflo\n\n  Netask \ncica-huntek,")
-    ).toEqual(["Cica-Huntek", "Altaflo", "Netask"]);
+      parseKeyterms("Acme Corp, Kubernetes\n\n  PostgreSQL \nacme corp,")
+    ).toEqual(["Acme Corp", "Kubernetes", "PostgreSQL"]);
     expect(parseKeyterms("")).toEqual([]);
   });
 
   test("round-trips through the textarea format", () => {
-    const terms = ["Simon Ejimofor", "GMK"];
+    const terms = ["Alex Rivera", "Northwind"];
     expect(parseKeyterms(formatKeyterms(terms))).toEqual(terms);
   });
 });

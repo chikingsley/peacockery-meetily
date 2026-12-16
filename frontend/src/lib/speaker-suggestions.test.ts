@@ -30,14 +30,14 @@ function makeEvent(overrides: Partial<CalendarEvent> = {}): CalendarEvent {
 
 describe("cleanParticipantName", () => {
   test("strips ASCII, fullwidth, and unclosed trailing org tags", () => {
-    expect(cleanParticipantName("Chibuzor Ejimofor (Cicahuntek)")).toBe(
-      "Chibuzor Ejimofor"
+    expect(cleanParticipantName("Alexander Rivera (AcmeCorp)")).toBe(
+      "Alexander Rivera"
     );
-    expect(cleanParticipantName("Watson Tseng （Cicahuntek）")).toBe(
+    expect(cleanParticipantName("Watson Tseng （AcmeCorp）")).toBe(
       "Watson Tseng"
     );
-    expect(cleanParticipantName("Howard Hsu (Cicahuntek）")).toBe("Howard Hsu");
-    expect(cleanParticipantName("Watson Tseng （Cicahuntek")).toBe(
+    expect(cleanParticipantName("Howard Hsu (AcmeCorp）")).toBe("Howard Hsu");
+    expect(cleanParticipantName("Watson Tseng （AcmeCorp")).toBe(
       "Watson Tseng"
     );
   });
@@ -128,9 +128,9 @@ describe("buildSpeakerSuggestions", () => {
       invitees: [
         { email: "m@jh.com", name: "Brown-Williams, Michole" },
         { email: "e@jh.com", name: "Wilson, Evan" },
-        { email: "c@cica.us", name: "Chi (Cicahuntek)" },
+        { email: "a@acme.example", name: "Alex (AcmeCorp)" },
         { email: "raw@example.com", name: "raw@example.com" },
-        { email: "h@cica.us", name: "Howard Hsu (Cicahuntek）" },
+        { email: "h@acme.example", name: "Howard Hsu (AcmeCorp）" },
       ],
       organizer: { email: "m@jh.com", name: "Brown-Williams, Michole" },
     });
@@ -139,13 +139,13 @@ describe("buildSpeakerSuggestions", () => {
       calendarEvents: [event],
       contactName: "Chris Morrison",
       currentSpeaker: "Speaker 2",
-      existingSpeakers: ["Speaker 2", "Chi", "Dana Reyes", "Speaker 3"],
-      meLabel: "Chi",
+      existingSpeakers: ["Speaker 2", "Alex", "Dana Reyes", "Speaker 3"],
+      meLabel: "Alex",
       themLabel: "Them",
     });
 
     expect(groups.people).toEqual([
-      { isMe: true, name: "Chi" },
+      { isMe: true, name: "Alex" },
       { name: "Chris Morrison" },
       { name: "Michole Brown-Williams" },
       { name: "Evan Wilson" },
@@ -169,10 +169,10 @@ describe("buildSpeakerSuggestions", () => {
       contactName: "Primary contact",
       currentSpeaker: "Evan Wilson",
       existingSpeakers: ["speaker 1", "Speaker 1"],
-      meLabel: "Chi",
+      meLabel: "Alex",
     });
 
-    expect(groups.people).toEqual([{ isMe: true, name: "Chi" }]);
+    expect(groups.people).toEqual([{ isMe: true, name: "Alex" }]);
     expect(groups.transcript).toEqual([{ name: "speaker 1" }]);
   });
 
@@ -180,11 +180,11 @@ describe("buildSpeakerSuggestions", () => {
     const event = makeEvent({
       invitees: [
         {
-          email: "chi.ejimofor.00018@cicahuntek.us",
-          name: "Chibuzor Ejimofor (Cicahuntek)",
+          email: "alex.rivera.00018@acme.example",
+          name: "Alexander Rivera (AcmeCorp)",
         },
-        { email: "chip.jones@vendor.com", name: "Chip Jones" },
-        { email: "howard@cicahuntek.us", name: "Howard Hsu (Cicahuntek)" },
+        { email: "alexis.jones@vendor.com", name: "Alexis Jones" },
+        { email: "howard@acme.example", name: "Howard Hsu (AcmeCorp)" },
       ],
     });
 
@@ -192,27 +192,27 @@ describe("buildSpeakerSuggestions", () => {
     const withSelfEmail = buildSpeakerSuggestions({
       calendarEvents: [event],
       currentSpeaker: "Local speaker 1",
-      meLabel: "Chi",
-      selfEmail: "chi.ejimofor.00018@cicahuntek.us",
+      meLabel: "Alex",
+      selfEmail: "alex.rivera.00018@acme.example",
     });
 
     expect(withSelfEmail.people).toEqual([
-      { isMe: true, name: "Chi" },
-      { name: "Chip Jones" },
+      { isMe: true, name: "Alex" },
+      { name: "Alexis Jones" },
       { name: "Howard Hsu" },
     ]);
 
     // Also works without selfEmail via nickname prefix + exact email local-part token,
-    // without falsely dropping "Chip Jones".
+    // without falsely dropping "Alexis Jones".
     const withoutSelfEmail = buildSpeakerSuggestions({
       calendarEvents: [event],
       currentSpeaker: "Local speaker 1",
-      meLabel: "Chi",
+      meLabel: "Alex",
     });
 
     expect(withoutSelfEmail.people).toEqual([
-      { isMe: true, name: "Chi" },
-      { name: "Chip Jones" },
+      { isMe: true, name: "Alex" },
+      { name: "Alexis Jones" },
       { name: "Howard Hsu" },
     ]);
   });
@@ -223,20 +223,20 @@ describe("buildSpeakerSuggestions", () => {
         makeEvent({
           invitees: [
             {
-              email: "chi.ejimofor.00018@cicahuntek.us",
-              name: "Chibuzor Ejimofor (Cicahuntek)",
+              email: "alex.rivera.00018@acme.example",
+              name: "Alexander Rivera (AcmeCorp)",
             },
           ],
         }),
       ],
       currentSpeaker: "Speaker 1",
       meLabel: "Me",
-      selfEmail: "chi.ejimofor.00018@cicahuntek.us",
+      selfEmail: "alex.rivera.00018@acme.example",
     });
 
     expect(groups.people).toEqual([
       { isMe: true, name: "Me" },
-      { name: "Chibuzor Ejimofor" },
+      { name: "Alexander Rivera" },
     ]);
   });
 
@@ -245,16 +245,16 @@ describe("buildSpeakerSuggestions", () => {
       calendarEvents: [
         makeEvent({
           invitees: [
-            { email: "howard@cicahuntek.us", name: "Howard Hsu (Cicahuntek)" },
+            { email: "howard@acme.example", name: "Howard Hsu (AcmeCorp)" },
             {
-              email: "david@cicahuntek.us",
-              name: "David Kenzler (Cicahuntek)",
+              email: "david@acme.example",
+              name: "David Kenzler (AcmeCorp)",
             },
           ],
         }),
       ],
       currentSpeaker: "Speaker 2",
-      meLabel: "Chi",
+      meLabel: "Alex",
       voiceprintSuggestions: [
         {
           candidate_name: "Howard Hsu",
@@ -273,7 +273,7 @@ describe("buildSpeakerSuggestions", () => {
 
     expect(groups.people).toEqual([
       { badge: "52% voice", name: "Howard Hsu" },
-      { isMe: true, name: "Chi" },
+      { isMe: true, name: "Alex" },
       { name: "David Kenzler" },
     ]);
   });
@@ -553,6 +553,68 @@ describe("buildSpeakerSuggestions", () => {
       "alice.two@beta.example",
       null,
       null,
+    ]);
+  });
+
+  test("never collapses distinct case-sensitive contact_ref IDs sharing one email, but deduplicates when a record lacks contact_ref", () => {
+    const groups = buildSpeakerSuggestions({
+      currentSpeaker: "Speaker 1",
+      directoryContacts: [
+        {
+          company: "Acme Corp",
+          contact_ref: "workspace:AbC",
+          display_name: "Alice Alpha",
+          email: "shared@acme.example",
+          phone: "+1-555-1001",
+        },
+        {
+          company: "Acme Corp",
+          contact_ref: "workspace:aBc",
+          display_name: "Bob Beta",
+          email: "SHARED@acme.example",
+          phone: "+1-555-1002",
+        },
+        {
+          company: "Acme Corp",
+          contact_ref: "workspace:AbC",
+          display_name: "Alice Exact Dup",
+          email: "shared@acme.example",
+          phone: null,
+        },
+        {
+          company: "Acme Corp",
+          contact_ref: null,
+          display_name: "Shared Inbox Refless",
+          email: "shared@acme.example",
+          phone: null,
+        },
+        {
+          company: "Beta Co",
+          contact_ref: null,
+          display_name: "Support Desk",
+          email: "support@beta.example",
+          phone: null,
+        },
+        {
+          company: "Beta Co",
+          contact_ref: "workspace:support-1",
+          display_name: "Support Desk Named",
+          email: "SUPPORT@beta.example",
+          phone: null,
+        },
+      ],
+      meLabel: "Host",
+    });
+
+    expect(groups.contacts.map((c) => c.contact?.contact_ref)).toEqual([
+      "workspace:AbC",
+      "workspace:aBc",
+      null,
+    ]);
+    expect(groups.contacts.map((c) => c.name)).toEqual([
+      "Alice Alpha",
+      "Bob Beta",
+      "Support Desk",
     ]);
   });
 });

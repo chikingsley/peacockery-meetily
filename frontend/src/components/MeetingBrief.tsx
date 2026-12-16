@@ -254,6 +254,42 @@ export function MeetingBrief({
         </div>
       )}
 
+      {brief.conflictNotes !== null && (
+        <div
+          role="alert"
+          className="space-y-2 rounded-md border border-warning/60 bg-warning/10 p-3 text-xs"
+        >
+          <p className="font-medium text-foreground">
+            Sync conflict: a newer server version (v
+            {brief.conflictVersion ?? "?"}) exists. Your local edits were
+            preserved.
+          </p>
+          <pre className="max-h-28 overflow-y-auto rounded bg-background/80 p-2 whitespace-pre-wrap text-muted-foreground">
+            {brief.conflictNotes}
+          </pre>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              size="xs"
+              variant="default"
+              disabled={brief.saving}
+              onClick={() => void brief.resolveConflict("keep_local")}
+            >
+              Keep local &amp; push
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={brief.saving}
+              onClick={() => void brief.resolveConflict("use_remote")}
+            >
+              Use server version
+            </Button>
+          </div>
+        </div>
+      )}
+
       {brief.error && (
         <p role="alert" className="text-sm text-destructive">
           {brief.error}

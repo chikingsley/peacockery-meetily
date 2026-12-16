@@ -117,7 +117,7 @@ test("callRecordingTitle produces clean short starting titles for call tasks", (
       },
       { name: "Brad Standridge" }
     )
-  ).toBe("Call Brad Standridge — GEMU");
+  ).toBe("Call Brad Standridge - GEMU");
 
   expect(
     callRecordingTitle(

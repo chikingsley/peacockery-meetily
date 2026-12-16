@@ -14,6 +14,9 @@ import {
   defaultMeetingTitle,
   type CaptionTranslationMode,
   type VoiceApiClient,
+  type WorkspaceAgendaEvent,
+  type WorkspaceApiClient,
+  type WorkspaceStatusResponse,
 } from "@peacockery-meetily/shared";
 
 import {
@@ -27,10 +30,15 @@ import {
 } from "../db/database";
 import {
   createVoiceClient,
+  createWorkspaceClient,
   DEFAULT_MOBILE_SETTINGS,
+  disconnectWorkspaceCredentials,
   getApiKeyStatus,
+  getWorkspaceTokenStatus,
   loadMobileSettings,
+  readWorkspaceToken,
   saveMobileSettingsPatch,
+  storeWorkspaceToken,
   type MobileSettings,
 } from "../services/credentials";
 import {
@@ -58,6 +66,15 @@ import {
   makeSyncTargetKey,
   VoiceprintSyncCoordinator,
 } from "../services/voiceprint-sync-coordinator";
+import {
+  createEmptyWorkspaceSnapshot,
+  executeDisconnectWorkspace,
+  executeSaveWorkspaceConfig,
+  executeTestWorkspaceConnection,
+  extractMeetingContextHints,
+  WorkspaceSyncCoordinator,
+  type WorkspaceSyncSnapshot,
+} from "../services/workspace-sync";
 
 const FOREGROUND_SYNC_THROTTLE_MS = 60_000;
 
@@ -90,6 +107,14 @@ export interface LiveRecordingState {
   interimTranslations: InterimTranslationItem[];
   suggestions: SuggestedSpeakerMatch[];
   lastAutoNamedBanner: string | null;
+  meetingParticipants: string[];
+  activeBriefKey: string | null;
+}
+
+export interface WorkspaceState extends WorkspaceSyncSnapshot {
+  configured: boolean;
+  label: string;
+  tokenMasked: string | null;
 }
 
 export type AudioLevelListener = (rms: number) => void;
@@ -100,6 +125,20 @@ interface AppContextValue {
   keyStatus: { configured: boolean; masked: string | null };
   voiceClient: VoiceApiClient | null;
   voiceprints: VoiceprintLibraryStats;
+  workspace: WorkspaceState;
+  selectedAgendaEvent: WorkspaceAgendaEvent | null;
+  setSelectedAgendaEvent: (event: WorkspaceAgendaEvent | null) => void;
+  saveWorkspaceConfig: (input: {
+    url: string;
+    label?: string;
+    token?: string;
+  }) => Promise<void>;
+  testWorkspaceConnection: (draft?: {
+    url?: string;
+    token?: string;
+  }) => Promise<WorkspaceStatusResponse>;
+  syncWorkspace: () => Promise<WorkspaceSyncSnapshot | null>;
+  disconnectWorkspace: () => Promise<void>;
   meetings: MeetingListSummary[];
   recording: LiveRecordingState;
   subscribeAudioLevel: (listener: AudioLevelListener) => () => void;
@@ -113,7 +152,10 @@ interface AppContextValue {
   }) => Promise<SyncCloudVoiceprintsResult | null>;
   refreshMeetings: (query?: string) => Promise<void>;
   setMeetingTitleDraft: (title: string) => void;
-  startRecording: (title?: string) => Promise<void>;
+  startRecording: (
+    title?: string,
+    options?: { event?: WorkspaceAgendaEvent | null }
+  ) => Promise<void>;
   pauseRecording: () => Promise<void>;
   resumeRecording: () => Promise<void>;
   stopRecording: () => Promise<string | null>;
@@ -158,6 +200,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     masked: string | null;
   }>({ configured: false, masked: null });
   const [voiceClient, setVoiceClient] = useState<VoiceApiClient | null>(null);
+  const [workspaceClient, setWorkspaceClient] =
+    useState<WorkspaceApiClient | null>(null);
+  const [workspaceTokenStatus, setWorkspaceTokenStatus] = useState<{
+    configured: boolean;
+    masked: string | null;
+  }>({ configured: false, masked: null });
+  const [workspaceSnapshot, setWorkspaceSnapshot] =
+    useState<WorkspaceSyncSnapshot>(() => createEmptyWorkspaceSnapshot(""));
+  const [selectedAgendaEvent, setSelectedAgendaEventState] =
+    useState<WorkspaceAgendaEvent | null>(null);
   const [voiceprints, setVoiceprints] = useState<VoiceprintLibraryStats>({
     totalSamples: 0,
     speakerCount: 0,
@@ -188,14 +240,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     interimTranslations: [],
     suggestions: [],
     lastAutoNamedBanner: null,
+    meetingParticipants: [],
+    activeBriefKey: null,
   });
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const voiceClientRef = useRef(voiceClient);
   voiceClientRef.current = voiceClient;
+  const workspaceClientRef = useRef(workspaceClient);
+  workspaceClientRef.current = workspaceClient;
+  const selectedAgendaEventRef = useRef(selectedAgendaEvent);
+  selectedAgendaEventRef.current = selectedAgendaEvent;
   const recordingRef = useRef(recording);
   recordingRef.current = recording;
+  const workspaceCoordinatorRef = useRef<WorkspaceSyncCoordinator | null>(null);
+  if (!workspaceCoordinatorRef.current) {
+    workspaceCoordinatorRef.current = new WorkspaceSyncCoordinator((snap) => {
+      setWorkspaceSnapshot(snap);
+    });
+  }
+  const workspaceOpGenRef = useRef(0);
   const uiSessionGenRef = useRef(0);
   const discardedMeetingIdsRef = useRef<Set<string>>(new Set());
   const pendingOpErrorRef = useRef<string | null>(null);
@@ -434,15 +499,127 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const syncWorkspace = useCallback(async (): Promise<WorkspaceSyncSnapshot | null> => {
+    const client = workspaceClientRef.current;
+    if (!client) {
+      return null;
+    }
+    return workspaceCoordinatorRef.current!.requestSync({ client });
+  }, []);
+
+  const setSelectedAgendaEvent = useCallback(
+    (event: WorkspaceAgendaEvent | null) => {
+      selectedAgendaEventRef.current = event;
+      setSelectedAgendaEventState(event);
+      if (event && !recordingRef.current.isRecording) {
+        setRecording((prev) => ({ ...prev, meetingTitle: event.title }));
+      }
+    },
+    []
+  );
+
+  const saveWorkspaceConfig = useCallback(
+    async (input: { url: string; label?: string; token?: string }) => {
+      await executeSaveWorkspaceConfig({
+        savedUrl: settingsRef.current.workspaceUrl,
+        input,
+        readSavedToken: readWorkspaceToken,
+        storeToken: storeWorkspaceToken,
+        saveSettings: saveMobileSettingsPatch,
+        getTokenStatus: getWorkspaceTokenStatus,
+        coordinator: workspaceCoordinatorRef.current!,
+        onBeginCommit: () => {
+          const opGen = ++workspaceOpGenRef.current;
+          return () => opGen === workspaceOpGenRef.current;
+        },
+        onCommit: ({ settings: updated, tokenStatus, client }) => {
+          setSettings(updated);
+          settingsRef.current = updated;
+          setWorkspaceTokenStatus(tokenStatus);
+          setWorkspaceClient(client);
+          workspaceClientRef.current = client;
+          selectedAgendaEventRef.current = null;
+          setSelectedAgendaEventState(null);
+        },
+        onRollbackClient: () => {
+          workspaceClientRef.current = null;
+          setWorkspaceClient(null);
+          selectedAgendaEventRef.current = null;
+          setSelectedAgendaEventState(null);
+        },
+      });
+    },
+    []
+  );
+
+  const testWorkspaceConnection = useCallback(
+    async (draft?: {
+      url?: string;
+      token?: string;
+    }): Promise<WorkspaceStatusResponse> =>
+      executeTestWorkspaceConnection({
+        savedUrl: settingsRef.current.workspaceUrl,
+        draft,
+        readSavedToken: readWorkspaceToken,
+      }),
+    []
+  );
+
+  const disconnectWorkspace = useCallback(async () => {
+    const opGen = ++workspaceOpGenRef.current;
+    const previousSelectedEvent = selectedAgendaEventRef.current;
+    await executeDisconnectWorkspace({
+      coordinator: workspaceCoordinatorRef.current!,
+      onClearSyncState: () => {
+        workspaceClientRef.current = null;
+        setWorkspaceClient(null);
+        selectedAgendaEventRef.current = null;
+        setSelectedAgendaEventState(null);
+        if (
+          previousSelectedEvent &&
+          !recordingRef.current.isRecording &&
+          recordingRef.current.meetingTitle === previousSelectedEvent.title
+        ) {
+          setRecording((prev) =>
+            prev.isRecording ? prev : { ...prev, meetingTitle: "" }
+          );
+        }
+      },
+      clearCredentialsAndSettings: disconnectWorkspaceCredentials,
+      onCredentialsCleared: (updated) => {
+        if (opGen !== workspaceOpGenRef.current) {
+          return;
+        }
+        setSettings(updated);
+        settingsRef.current = updated;
+        setWorkspaceTokenStatus({ configured: false, masked: null });
+      },
+      onClearFailed: async () => {
+        if (opGen !== workspaceOpGenRef.current) {
+          return;
+        }
+        const tokenStatus = await getWorkspaceTokenStatus().catch(() => null);
+        if (tokenStatus && opGen === workspaceOpGenRef.current) {
+          setWorkspaceTokenStatus(tokenStatus);
+        }
+      },
+    });
+  }, []);
+
   const refreshMeetings = useCallback(async (query?: string) => {
     const rows = await listMeetings(query);
     setMeetings(rows);
   }, []);
 
   const refreshCredentials = useCallback(async () => {
+    const wsOpGen = ++workspaceOpGenRef.current;
     const loaded = await loadMobileSettings();
-    const status = await getApiKeyStatus();
-    const client = await createVoiceClient(loaded);
+    const [status, client, wsTokenStatus, wsClient] = await Promise.all([
+      getApiKeyStatus(),
+      createVoiceClient(loaded),
+      getWorkspaceTokenStatus(loaded.workspaceUrl),
+      createWorkspaceClient(loaded),
+    ]);
     const ownerScope = client?.ownerScope ?? "";
     syncCoordinatorRef.current!.setActiveTarget(
       ownerScope,
@@ -454,6 +631,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     voiceClientRef.current = client;
     settingsRef.current = loaded;
     controllerRef.current?.setTranslationMode(loaded.captionTranslationMode);
+    if (wsOpGen === workspaceOpGenRef.current) {
+      setWorkspaceTokenStatus(wsTokenStatus);
+      setWorkspaceClient(wsClient);
+      workspaceClientRef.current = wsClient;
+      if (wsClient) {
+        workspaceCoordinatorRef.current!.setActiveScope(wsClient.workspaceScope);
+        void workspaceCoordinatorRef.current!.requestSync({ client: wsClient });
+      } else {
+        workspaceCoordinatorRef.current!.clear();
+        selectedAgendaEventRef.current = null;
+        setSelectedAgendaEventState(null);
+      }
+    }
     await refreshVoiceprints(loaded.voiceprintNamespace, ownerScope);
     if (client) {
       void syncVoiceprints({ namespace: loaded.voiceprintNamespace });
@@ -463,13 +653,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let mounted = true;
     const bootstrap = async () => {
+      const wsOpGen = workspaceOpGenRef.current;
       try {
         const loaded = await loadMobileSettings();
-        const [status, client, meetingRows] = await Promise.all([
-          getApiKeyStatus(),
-          createVoiceClient(loaded),
-          listMeetings(),
-        ]);
+        const [status, client, wsTokenStatus, wsClient, meetingRows] =
+          await Promise.all([
+            getApiKeyStatus(),
+            createVoiceClient(loaded),
+            getWorkspaceTokenStatus(loaded.workspaceUrl),
+            createWorkspaceClient(loaded),
+            listMeetings(),
+          ]);
         const ownerScope = client?.ownerScope ?? "";
         syncCoordinatorRef.current!.setActiveTarget(
           ownerScope,
@@ -487,6 +681,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setKeyStatus(status);
         setVoiceClient(client);
         voiceClientRef.current = client;
+        if (wsOpGen === workspaceOpGenRef.current) {
+          setWorkspaceTokenStatus(wsTokenStatus);
+          setWorkspaceClient(wsClient);
+          workspaceClientRef.current = wsClient;
+        }
         setVoiceprints({
           ...vpSummary,
           updatedAt: syncState?.last_synced_at ?? vpSeed.updatedAt,
@@ -503,9 +702,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           loaded.captionTranslationMode
         );
 
-        // Non-blocking boot sync once client is ready.
+        // Non-blocking boot sync once clients are ready.
         if (client) {
           void syncVoiceprints({ namespace: loaded.voiceprintNamespace });
+        }
+        if (wsOpGen === workspaceOpGenRef.current) {
+          if (wsClient) {
+            workspaceCoordinatorRef.current!.setActiveScope(
+              wsClient.workspaceScope
+            );
+            void workspaceCoordinatorRef.current!.requestSync({
+              client: wsClient,
+            });
+          } else {
+            workspaceCoordinatorRef.current!.clear();
+          }
         }
       } finally {
         if (mounted) {
@@ -528,18 +739,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       previousState = nextState;
       if (wasBackground && nextState === "active") {
         const elapsed = Date.now() - lastSyncAttemptMsRef.current;
-        if (
-          voiceClientRef.current &&
-          elapsed >= FOREGROUND_SYNC_THROTTLE_MS
-        ) {
-          void syncVoiceprints();
+        if (elapsed >= FOREGROUND_SYNC_THROTTLE_MS) {
+          if (voiceClientRef.current) {
+            void syncVoiceprints();
+          }
+          if (workspaceClientRef.current) {
+            void syncWorkspace();
+          }
         }
       }
     });
     return () => {
       sub.remove();
     };
-  }, [syncVoiceprints]);
+  }, [syncVoiceprints, syncWorkspace]);
 
   const updateSettings = useCallback(
     async (patch: Partial<MobileSettings>) => {
@@ -589,9 +802,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const startRecording = useCallback(
-    async (titleArg?: string) => {
+    async (
+      titleArg?: string,
+      options?: { event?: WorkspaceAgendaEvent | null }
+    ) => {
       await requestMobileRecordingPermissions();
-      const rawTitle = (titleArg ?? recordingRef.current.meetingTitle).trim();
+      const activeEvent =
+        options?.event !== undefined
+          ? options.event
+          : selectedAgendaEventRef.current;
+      const hints = extractMeetingContextHints(
+        activeEvent,
+        settingsRef.current.meLabel
+      );
+      const rawTitle = (
+        titleArg ??
+        activeEvent?.title ??
+        recordingRef.current.meetingTitle
+      ).trim();
       const title = rawTitle || defaultMeetingTitle();
       const uiGen = ++uiSessionGenRef.current;
       pendingOpErrorRef.current = null;
@@ -616,6 +844,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           language: settingsRef.current.language,
           meLabel: settingsRef.current.meLabel,
           translationMode: settingsRef.current.captionTranslationMode,
+          keyterms: hints.keyterms,
+          extraPriorLabels: hints.priorLabels,
         });
       } catch (error) {
         await deactivateKeepAwake("meetily-live-recording").catch(() => {});
@@ -657,6 +887,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         interimTranslations: [],
         suggestions: [],
         lastAutoNamedBanner: null,
+        meetingParticipants: hints.participantNames,
+        activeBriefKey: activeEvent ? `event:${activeEvent.id}` : null,
       }));
     },
     [emitAudioLevel]
@@ -726,6 +958,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           interimTranslations: [],
           suggestions: [],
           lastAutoNamedBanner: null,
+          meetingParticipants: [],
+          activeBriefKey: null,
         }));
       }
       return result.meetingId;
@@ -759,6 +993,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 interimTranslations: [],
                 suggestions: [],
                 lastAutoNamedBanner: null,
+                meetingParticipants: [],
+                activeBriefKey: null,
               }),
           statusMessage: prev.statusMessage ?? opError ?? detail,
         }));
@@ -820,6 +1056,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         interimTranslations: [],
         suggestions: [],
         lastAutoNamedBanner: null,
+        meetingParticipants: [],
+        activeBriefKey: null,
       }));
     }
   }, [refreshMeetings, refreshVoiceprints, emitAudioLevel]);
@@ -934,6 +1172,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     );
   }, []);
 
+  const workspace = useMemo<WorkspaceState>(
+    () => ({
+      ...workspaceSnapshot,
+      configured: Boolean(workspaceClient),
+      label: settings.workspaceLabel?.trim() || "Workspace Portal",
+      tokenMasked: workspaceTokenStatus.masked,
+    }),
+    [
+      workspaceSnapshot,
+      workspaceClient,
+      settings.workspaceLabel,
+      workspaceTokenStatus.masked,
+    ]
+  );
+
   const value = useMemo<AppContextValue>(
     () => ({
       ready,
@@ -941,6 +1194,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       keyStatus,
       voiceClient,
       voiceprints,
+      workspace,
+      selectedAgendaEvent,
+      setSelectedAgendaEvent,
+      saveWorkspaceConfig,
+      testWorkspaceConnection,
+      syncWorkspace,
+      disconnectWorkspace,
       meetings,
       recording,
       subscribeAudioLevel,
@@ -966,6 +1226,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       keyStatus,
       voiceClient,
       voiceprints,
+      workspace,
+      selectedAgendaEvent,
+      setSelectedAgendaEvent,
+      saveWorkspaceConfig,
+      testWorkspaceConnection,
+      syncWorkspace,
+      disconnectWorkspace,
       meetings,
       recording,
       subscribeAudioLevel,

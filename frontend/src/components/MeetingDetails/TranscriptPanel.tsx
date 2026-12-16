@@ -3,6 +3,7 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
+import { useWorkspaceSettings } from "@/components/Publication";
 import { Textarea } from "@/components/ui/textarea";
 import { useCalendar } from "@/contexts/CalendarContext";
 import { useConfig } from "@/contexts/ConfigContext";
@@ -73,6 +74,7 @@ export function TranscriptPanel({
 }: TranscriptPanelProps) {
   const { voiceSettings, voiceModels, keyStatus } = useConfig();
   const { account, snapshot } = useCalendar();
+  const { settings: workspaceSettings } = useWorkspaceSettings();
   const { review } = useMeetingReview(meeting.id);
   const audioRef = useRef<HTMLAudioElement>(null);
   const [playhead, setPlayhead] = useState<number | null>(null);
@@ -88,6 +90,7 @@ export function TranscriptPanel({
     accountKey: account,
     namespaceKey: voiceSettings?.voiceprint_namespace ?? null,
     voiceAccountKey: buildVoiceAccountKey(voiceSettings?.base_url, keyStatus),
+    workspaceScope: workspaceSettings?.workspace_scope ?? null,
   });
 
   const finalModelLabel = modelLabel(

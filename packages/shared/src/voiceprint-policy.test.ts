@@ -96,7 +96,7 @@ describe("voiceprint-policy", () => {
   test("builds per-source centroids and runs calibrated cosine matching", () => {
     const gallery = buildSpeakerGallery([
       {
-        speaker_name: "Chi Ejimofor",
+        speaker_name: "Alex Rivera",
         source_id: "m1",
         source_kind: "meeting",
         embedding: [1, 0, 0, 0],
@@ -104,7 +104,7 @@ describe("voiceprint-policy", () => {
         is_seeded: true,
       },
       {
-        speaker_name: "Luke Lee",
+        speaker_name: "Jordan Patel",
         source_id: "m2",
         source_kind: "meeting",
         embedding: [0, 1, 0, 0],
@@ -112,7 +112,7 @@ describe("voiceprint-policy", () => {
         is_seeded: true,
       },
       {
-        speaker_name: "Jerry Liu",
+        speaker_name: "Morgan Kim",
         source_id: "m3",
         source_kind: "meeting",
         embedding: [0, 0, 1, 0],
@@ -131,7 +131,7 @@ describe("voiceprint-policy", () => {
       gallery
     );
     expect(auto.tier).toBe("auto");
-    expect(auto.matchedLabel).toBe("Chi Ejimofor");
+    expect(auto.matchedLabel).toBe("Alex Rivera");
 
     // Suggest match (above 0.46, below 0.56)
     const suggest = matchEmbeddingLocally(
@@ -140,9 +140,9 @@ describe("voiceprint-policy", () => {
       gallery
     );
     expect(suggest.tier).toBe("suggest");
-    expect(suggest.matchedLabel).toBe("Chi Ejimofor");
+    expect(suggest.matchedLabel).toBe("Alex Rivera");
 
-    // Margin failure (ambiguous between Chi and Luke -> drops from auto to suggest)
+    // Margin failure (ambiguous between Alex and Jordan -> drops from auto to suggest)
     const ambiguous = matchEmbeddingLocally(
       "Speaker 3",
       [0.72, 0.69, 0, 0],
@@ -158,13 +158,13 @@ describe("voiceprint-policy", () => {
       ],
       gallery
     );
-    expect(exclusive[0].matchedLabel).toBe("Chi Ejimofor");
-    expect(exclusive[1].matchedLabel).toBe("Luke Lee");
+    expect(exclusive[0].matchedLabel).toBe("Alex Rivera");
+    expect(exclusive[1].matchedLabel).toBe("Jordan Patel");
   });
 
   test("parses SyncedVoiceprintsFile cleanly", () => {
     const parsed = parseSyncedVoiceprintsFile({
-      namespace: "cica",
+      namespace: "acme",
       model: "wespeaker-samresnet100-vb2",
       updated_at: "2026-12-16T01:20:34Z",
       speaker_count: 1,
@@ -174,13 +174,13 @@ describe("voiceprint-policy", () => {
           source_id: "s1",
           source_kind: "meeting",
           speaker_label: "Speaker 1",
-          speaker_name: "Chi Ejimofor",
+          speaker_name: "Alex Rivera",
           speech_seconds: 22.5,
           embedding: [0.5, 0.5, 0.5, 0.5],
         },
       ],
     });
     expect(parsed.samples.length).toBe(1);
-    expect(parsed.samples[0].speaker_name).toBe("Chi Ejimofor");
+    expect(parsed.samples[0].speaker_name).toBe("Alex Rivera");
   });
 });

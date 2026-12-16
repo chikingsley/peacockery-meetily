@@ -122,6 +122,7 @@ export async function identifyMeetingSpeakersCore(params: {
   isLiveProbe: boolean;
   alreadyProbedTiers?: Map<string, number>;
   selfCanonical?: string | null;
+  extraPriorLabels?: readonly string[];
   packSegments: (
     segmentsBySpeaker: Record<string, VoiceprintSegment[]>
   ) => Promise<PackedAudioPayload>;
@@ -137,6 +138,7 @@ export async function identifyMeetingSpeakersCore(params: {
     isLiveProbe,
     alreadyProbedTiers,
     selfCanonical,
+    extraPriorLabels,
     packSegments,
     onAutoNamed,
   } = params;
@@ -158,6 +160,15 @@ export async function identifyMeetingSpeakersCore(params: {
     const rawSpeaker = row.speaker?.trim();
     if (!rawSpeaker) continue;
     const canon = canonicalPersonName(rawSpeaker, selfCanonical);
+    if (canon) {
+      const key = canon.toLowerCase();
+      if (!priorByKey.has(key)) {
+        priorByKey.set(key, canon);
+      }
+    }
+  }
+  for (const extra of extraPriorLabels ?? []) {
+    const canon = canonicalPersonName(extra, selfCanonical);
     if (canon) {
       const key = canon.toLowerCase();
       if (!priorByKey.has(key)) {

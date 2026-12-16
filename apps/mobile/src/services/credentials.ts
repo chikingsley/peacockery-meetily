@@ -6,16 +6,26 @@ import {
   isCaptionTranslationMode,
   isValidVoiceprintNamespace,
   maskApiKey,
+  maskWorkspaceToken,
+  normalizeWorkspaceUrl,
   redeemActivationCode,
   VoiceApiClient,
+  WorkspaceApiClient,
   type CaptionTranslationMode,
 } from "@peacockery-meetily/shared";
 
 import { getLocalDevSeed } from "../config/local-seed";
-import { getSetting, setSetting } from "../db/database";
+import { getSetting, setSetting, setSettingsAtomic } from "../db/database";
+import {
+  clearWorkspaceTokenInStore,
+  disconnectWorkspaceCredentialsWithDeps,
+  readWorkspaceTokenFromStore,
+  storeWorkspaceTokenInStore,
+} from "./workspace-sync";
 
 const SECURE_API_KEY = "peacockery_meetily_voice_api_key";
 const SECURE_INSTALL_ID = "peacockery_meetily_installation_id";
+const SECURE_WORKSPACE_TOKEN = "peacockery_meetily_workspace_token";
 
 export interface MobileSettings {
   baseUrl: string;
@@ -28,6 +38,8 @@ export interface MobileSettings {
   translateLiveInterim: boolean;
   meLabel: string;
   voiceprintNamespace: string;
+  workspaceUrl: string | null;
+  workspaceLabel: string | null;
 }
 
 export const DEFAULT_MOBILE_SETTINGS: MobileSettings = {
@@ -41,6 +53,8 @@ export const DEFAULT_MOBILE_SETTINGS: MobileSettings = {
   translateLiveInterim: true,
   meLabel: "Me",
   voiceprintNamespace: DEFAULT_VOICEPRINT_NAMESPACE,
+  workspaceUrl: null,
+  workspaceLabel: null,
 };
 
 function generateUuidV4(): string {
@@ -110,6 +124,54 @@ export async function getApiKeyStatus(): Promise<{
   return { configured: true, masked: maskApiKey(key) };
 }
 
+export async function readWorkspaceToken(
+  expectedUrl?: string | null
+): Promise<string | null> {
+  try {
+    const targetUrl =
+      expectedUrl !== undefined
+        ? expectedUrl
+        : await getSetting("workspace_url").catch(() => null);
+    return await readWorkspaceTokenFromStore(
+      SecureStore,
+      SECURE_WORKSPACE_TOKEN,
+      targetUrl
+    );
+  } catch {
+    // SecureStore unavailable in non-native environments.
+  }
+  return null;
+}
+
+export async function clearWorkspaceCredentials(): Promise<void> {
+  await clearWorkspaceTokenInStore(SecureStore, SECURE_WORKSPACE_TOKEN);
+}
+
+export async function storeWorkspaceToken(
+  token: string,
+  workspaceUrl?: string | null
+): Promise<void> {
+  await storeWorkspaceTokenInStore(
+    SecureStore,
+    SECURE_WORKSPACE_TOKEN,
+    token,
+    workspaceUrl
+  );
+}
+
+export async function getWorkspaceTokenStatus(
+  expectedUrl?: string | null
+): Promise<{
+  configured: boolean;
+  masked: string | null;
+}> {
+  const token = await readWorkspaceToken(expectedUrl);
+  if (!token) {
+    return { configured: false, masked: null };
+  }
+  return { configured: true, masked: maskWorkspaceToken(token) };
+}
+
 export async function loadMobileSettings(): Promise<MobileSettings> {
   const seed = getLocalDevSeed();
 
@@ -146,6 +208,8 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
     translateLiveInterim,
     meLabel,
     storedNamespace,
+    storedWorkspaceUrl,
+    storedWorkspaceLabel,
   ] = await Promise.all([
     getSetting("base_url"),
     getSetting("recipient"),
@@ -157,6 +221,8 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
     getSetting("translate_live_interim"),
     getSetting("me_label"),
     getSetting("voiceprint_namespace"),
+    getSetting("workspace_url"),
+    getSetting("workspace_label"),
   ]);
 
   const seedRecipient = seed.recipient?.trim() || null;
@@ -176,6 +242,16 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
   if (!validStoredNamespace && seedNamespace) {
     await setSetting("voiceprint_namespace", seedNamespace);
   }
+
+  let validWorkspaceUrl: string | null = null;
+  if (storedWorkspaceUrl && storedWorkspaceUrl.trim()) {
+    try {
+      validWorkspaceUrl = normalizeWorkspaceUrl(storedWorkspaceUrl);
+    } catch {
+      validWorkspaceUrl = null;
+    }
+  }
+  const cleanWorkspaceLabel = storedWorkspaceLabel?.trim() || null;
 
   return {
     baseUrl: baseUrl || seed.baseUrl || DEFAULT_MOBILE_SETTINGS.baseUrl,
@@ -199,43 +275,44 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
       validStoredNamespace ||
       seedNamespace ||
       DEFAULT_MOBILE_SETTINGS.voiceprintNamespace,
+    workspaceUrl: validWorkspaceUrl,
+    workspaceLabel: cleanWorkspaceLabel,
   };
 }
 
 export async function saveMobileSettingsPatch(
   patch: Partial<MobileSettings>
 ): Promise<MobileSettings> {
-  const writes: Promise<void>[] = [];
+  const entries: [string, string][] = [];
   if (patch.baseUrl !== undefined) {
-    writes.push(setSetting("base_url", patch.baseUrl.trim()));
+    entries.push(["base_url", patch.baseUrl.trim()]);
   }
   if (patch.recipient !== undefined) {
-    writes.push(setSetting("recipient", patch.recipient ?? ""));
+    entries.push(["recipient", patch.recipient ?? ""]);
   }
   if (patch.liveModel !== undefined) {
-    writes.push(setSetting("live_model", patch.liveModel));
+    entries.push(["live_model", patch.liveModel]);
   }
   if (patch.novaFallback !== undefined) {
-    writes.push(setSetting("nova_fallback", String(patch.novaFallback)));
+    entries.push(["nova_fallback", String(patch.novaFallback)]);
   }
   if (patch.summaryModel !== undefined) {
-    writes.push(setSetting("summary_model", patch.summaryModel));
+    entries.push(["summary_model", patch.summaryModel]);
   }
   if (patch.language !== undefined) {
-    writes.push(setSetting("language", patch.language));
+    entries.push(["language", patch.language]);
   }
   if (patch.captionTranslationMode !== undefined) {
-    writes.push(
-      setSetting("caption_translation_mode", patch.captionTranslationMode)
-    );
+    entries.push(["caption_translation_mode", patch.captionTranslationMode]);
   }
   if (patch.translateLiveInterim !== undefined) {
-    writes.push(
-      setSetting("translate_live_interim", String(patch.translateLiveInterim))
-    );
+    entries.push([
+      "translate_live_interim",
+      String(patch.translateLiveInterim),
+    ]);
   }
   if (patch.meLabel !== undefined) {
-    writes.push(setSetting("me_label", patch.meLabel));
+    entries.push(["me_label", patch.meLabel]);
   }
   if (patch.voiceprintNamespace !== undefined) {
     const trimmed = patch.voiceprintNamespace.trim();
@@ -243,10 +320,59 @@ export async function saveMobileSettingsPatch(
       trimmed && isValidVoiceprintNamespace(trimmed)
         ? trimmed
         : DEFAULT_VOICEPRINT_NAMESPACE;
-    writes.push(setSetting("voiceprint_namespace", nextNamespace));
+    entries.push(["voiceprint_namespace", nextNamespace]);
   }
-  await Promise.all(writes);
+  if (patch.workspaceUrl !== undefined) {
+    const trimmed = patch.workspaceUrl?.trim() ?? "";
+    if (!trimmed) {
+      entries.push(["workspace_url", ""]);
+    } else {
+      const normalized = normalizeWorkspaceUrl(trimmed);
+      entries.push(["workspace_url", normalized]);
+    }
+  }
+  if (patch.workspaceLabel !== undefined) {
+    entries.push(["workspace_label", patch.workspaceLabel?.trim() ?? ""]);
+  }
+  await setSettingsAtomic(entries);
   return loadMobileSettings();
+}
+
+export async function createWorkspaceClient(
+  settingsOverride?: Partial<MobileSettings>
+): Promise<WorkspaceApiClient | null> {
+  const settings =
+    settingsOverride?.workspaceUrl !== undefined
+      ? settingsOverride
+      : await loadMobileSettings();
+  const rawUrl = settings.workspaceUrl?.trim();
+  if (!rawUrl) {
+    return null;
+  }
+  const token = await readWorkspaceToken(rawUrl);
+  if (!token) {
+    return null;
+  }
+  try {
+    return new WorkspaceApiClient({
+      baseUrl: rawUrl,
+      token,
+      client: "mobile",
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function disconnectWorkspaceCredentials(): Promise<MobileSettings> {
+  return disconnectWorkspaceCredentialsWithDeps({
+    clearToken: clearWorkspaceCredentials,
+    clearSettings: () =>
+      saveMobileSettingsPatch({
+        workspaceUrl: null,
+        workspaceLabel: null,
+      }),
+  });
 }
 
 export async function createVoiceClient(

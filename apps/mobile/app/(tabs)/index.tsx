@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -25,6 +26,7 @@ import { SpeakerRenameModal } from "../../src/components/SpeakerRenameModal";
 import { TranslatedCaptionLine } from "../../src/components/TranslatedCaptionLine";
 import { TranslationModeButton } from "../../src/components/TranslationModeButton";
 import type { TranscriptRow } from "../../src/db/database";
+import { selectUpcomingAgendaEvents } from "../../src/services/workspace-sync";
 import { useApp } from "../../src/state/AppContext";
 import { useTheme } from "../../src/theme/tokens";
 
@@ -41,6 +43,9 @@ export default function RecordScreen() {
     keyStatus,
     voiceClient,
     voiceprints,
+    workspace,
+    selectedAgendaEvent,
+    setSelectedAgendaEvent,
     recording,
     updateSettings,
     setTranslationMode,
@@ -59,6 +64,26 @@ export default function RecordScreen() {
   const [starting, setStarting] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleInputValue, setTitleInputValue] = useState("");
+  const [upcomingExpanded, setUpcomingExpanded] = useState(true);
+  const [prepExpanded, setPrepExpanded] = useState(false);
+
+  const upcomingEvents = useMemo(
+    () =>
+      workspace.configured && workspace.agenda
+        ? selectUpcomingAgendaEvents(workspace.agenda.events)
+        : [],
+    [workspace.configured, workspace.agenda]
+  );
+
+  const activeBriefKey = recording.isRecording
+    ? recording.activeBriefKey
+    : selectedAgendaEvent
+      ? `event:${selectedAgendaEvent.id}`
+      : null;
+
+  const activeBriefNotes = activeBriefKey
+    ? (workspace.briefsByKey[activeBriefKey]?.notes?.trim() ?? "")
+    : "";
 
   const meetingSpeakers = useMemo(() => {
     const names = new Set<string>();
@@ -448,6 +473,179 @@ export default function RecordScreen() {
         </Pressable>
       )}
 
+      {/* Collapsible Upcoming & Prep Strip (only shown when Workspace Sync is configured) */}
+      {workspace.configured &&
+        (upcomingEvents.length > 0 || activeBriefNotes.length > 0) && (
+          <View
+            style={[
+              styles.workspaceCard,
+              {
+                backgroundColor: theme.surface,
+                borderBottomColor: theme.border,
+              },
+            ]}
+          >
+            {!recording.isRecording && upcomingEvents.length > 0 && (
+              <>
+                <Pressable
+                  onPress={() => setUpcomingExpanded((v) => !v)}
+                  style={styles.workspaceCardHeader}
+                >
+                  <View style={styles.workspaceCardHeaderLeft}>
+                    <Ionicons
+                      name="calendar-outline"
+                      size={14}
+                      color={theme.accent}
+                    />
+                    <Text
+                      style={[
+                        styles.workspaceCardTitle,
+                        { color: theme.textSecondary },
+                      ]}
+                    >
+                      Upcoming ({upcomingEvents.length})
+                    </Text>
+                  </View>
+                  <View style={styles.workspaceCardHeaderRight}>
+                    {selectedAgendaEvent && (
+                      <Pressable
+                        onPress={() => {
+                          setSelectedAgendaEvent(null);
+                          setMeetingTitleDraft("");
+                        }}
+                        hitSlop={8}
+                      >
+                        <Text
+                          style={[
+                            styles.workspaceClearText,
+                            { color: theme.accent },
+                          ]}
+                        >
+                          Clear
+                        </Text>
+                      </Pressable>
+                    )}
+                    <Ionicons
+                      name={upcomingExpanded ? "chevron-up" : "chevron-down"}
+                      size={15}
+                      color={theme.textMuted}
+                    />
+                  </View>
+                </Pressable>
+                {upcomingExpanded && (
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.agendaChipsRow}
+                  >
+                    {upcomingEvents.slice(0, 8).map((ev) => {
+                      const isSelected = selectedAgendaEvent?.id === ev.id;
+                      const startLabel = new Date(ev.start).toLocaleTimeString(
+                        [],
+                        { hour: "numeric", minute: "2-digit" }
+                      );
+                      return (
+                        <Pressable
+                          key={ev.id}
+                          onPress={() => {
+                            if (isSelected) {
+                              setSelectedAgendaEvent(null);
+                              setMeetingTitleDraft("");
+                            } else {
+                              setSelectedAgendaEvent(ev);
+                            }
+                          }}
+                          style={({ pressed }) => [
+                            styles.agendaChip,
+                            {
+                              backgroundColor: isSelected
+                                ? theme.accentSoft
+                                : theme.surfaceMuted,
+                              borderColor: isSelected
+                                ? theme.accentBorder
+                                : theme.border,
+                              opacity: pressed ? 0.78 : 1,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.agendaChipTime,
+                              {
+                                color: isSelected
+                                  ? theme.accent
+                                  : theme.textMuted,
+                              },
+                            ]}
+                          >
+                            {startLabel}
+                            {ev.invitees.length > 0
+                              ? ` · ${ev.invitees.length} invitee${ev.invitees.length === 1 ? "" : "s"}`
+                              : ""}
+                          </Text>
+                          <Text
+                            style={[
+                              styles.agendaChipTitle,
+                              { color: theme.text },
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {ev.title}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                )}
+              </>
+            )}
+
+            {activeBriefNotes.length > 0 && (
+              <View style={styles.prepSection}>
+                <Pressable
+                  onPress={() => setPrepExpanded((v) => !v)}
+                  style={styles.workspaceCardHeader}
+                >
+                  <View style={styles.workspaceCardHeaderLeft}>
+                    <Ionicons
+                      name="document-text-outline"
+                      size={14}
+                      color={theme.accent}
+                    />
+                    <Text
+                      style={[
+                        styles.workspaceCardTitle,
+                        { color: theme.textSecondary },
+                      ]}
+                    >
+                      Meeting prep
+                    </Text>
+                  </View>
+                  <Ionicons
+                    name={prepExpanded ? "chevron-up" : "chevron-down"}
+                    size={15}
+                    color={theme.textMuted}
+                  />
+                </Pressable>
+                {prepExpanded ? (
+                  <ScrollView style={styles.prepScroll} nestedScrollEnabled>
+                    <Text style={[styles.prepBody, { color: theme.text }]}>
+                      {activeBriefNotes}
+                    </Text>
+                  </ScrollView>
+                ) : (
+                  <Text
+                    style={[styles.prepPreview, { color: theme.textMuted }]}
+                    numberOfLines={2}
+                  >
+                    {activeBriefNotes}
+                  </Text>
+                )}
+              </View>
+            )}
+          </View>
+        )}
+
       {/* Cardless Editorial Transcript Stream */}
       <View style={styles.listWrap}>
         {recording.lines.length === 0 && !recording.preview?.text ? (
@@ -633,8 +831,10 @@ export default function RecordScreen() {
         visible={renameTarget !== null}
         currentSpeaker={renameTarget}
         meetingSpeakers={meetingSpeakers}
+        meetingParticipants={recording.meetingParticipants}
         suggestedNames={suggestedForTarget}
         voiceprintSpeakers={voiceprints.speakers}
+        workspaceContacts={workspace.contacts}
         meLabel={settings.meLabel}
         onClose={() => setRenameTarget(null)}
         onConfirm={(from, selection) =>
@@ -906,5 +1106,69 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
+  },
+  workspaceCard: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  workspaceCardHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  workspaceCardHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  workspaceCardHeaderRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  workspaceCardTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+    letterSpacing: 0.2,
+  },
+  workspaceClearText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  agendaChipsRow: {
+    gap: 8,
+    paddingVertical: 2,
+  },
+  agendaChip: {
+    width: 176,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 2,
+  },
+  agendaChipTime: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  agendaChipTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  prepSection: {
+    gap: 4,
+  },
+  prepScroll: {
+    maxHeight: 120,
+  },
+  prepBody: {
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  prepPreview: {
+    fontSize: 12.5,
+    lineHeight: 17,
   },
 });

@@ -25,7 +25,7 @@ pub struct RecordingPreferences {
 }
 
 /// `<Music>\Peacockery Meetily`, or `<app data>\recordings` when the Music known folder
-/// is unavailable. Never Documents (OneDrive-redirected on CICA).
+/// is unavailable. Never Documents (commonly OneDrive-redirected on Windows).
 pub fn default_recordings_folder<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
     if let Some(music_dir) = dirs::audio_dir() {
         return music_dir.join(RECORDINGS_FOLDER_NAME);
@@ -402,7 +402,7 @@ mod tests {
         // preserves `mic_isolation: On` and `save_folder`, and updates ONLY the device fields!
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         let disk = Arc::new(Mutex::new(RecordingPreferences {
-            save_folder: PathBuf::from("/recordings/cica"),
+            save_folder: PathBuf::from("/recordings/team"),
             preferred_mic_device: Some("Old Mic (input)".to_string()),
             preferred_system_device: None,
             mic_isolation: MicIsolationPreference::Auto,
@@ -469,7 +469,7 @@ mod tests {
             final_disk.preferred_system_device.as_deref(),
             Some("app:chrome (output)")
         );
-        assert_eq!(final_disk.save_folder, PathBuf::from("/recordings/cica"));
+        assert_eq!(final_disk.save_folder, PathBuf::from("/recordings/team"));
     }
 
     #[tokio::test]
@@ -482,7 +482,7 @@ mod tests {
         // `mic_isolation`, preserves `USB` + `Chrome` and `save_folder`, and applies live in order.
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         let disk = Arc::new(Mutex::new(RecordingPreferences {
-            save_folder: PathBuf::from("/recordings/cica"),
+            save_folder: PathBuf::from("/recordings/team"),
             preferred_mic_device: Some("Old Mic (input)".to_string()),
             preferred_system_device: None,
             mic_isolation: MicIsolationPreference::Auto,
@@ -562,7 +562,7 @@ mod tests {
             "isolation save MUST preserve newer Chrome system selection"
         );
         assert_eq!(final_disk.mic_isolation, MicIsolationPreference::On);
-        assert_eq!(final_disk.save_folder, PathBuf::from("/recordings/cica"));
+        assert_eq!(final_disk.save_folder, PathBuf::from("/recordings/team"));
         assert_eq!(applied, Some(MicIsolationPreference::On));
     }
 }

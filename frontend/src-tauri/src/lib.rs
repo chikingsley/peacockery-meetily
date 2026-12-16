@@ -19,6 +19,7 @@ mod updates;
 pub mod utils;
 pub mod voice;
 pub mod voiceprints;
+pub mod workspace_sync;
 
 use log::LevelFilter;
 use tauri::Manager;
@@ -65,6 +66,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     publication::start(app.handle());
     summary::review::start(app.handle());
     voiceprints::start(app.handle());
+    workspace_sync::start(app.handle());
 
     let handle = app.handle().clone();
     tauri::async_runtime::spawn(async move {
@@ -147,6 +149,7 @@ pub fn run() {
             outlook_contacts::search_outlook_contacts,
             summary::review::meeting_review,
             briefs::meeting_brief,
+            briefs::resolve_brief_conflict,
             outlook_calendar::change_call_task,
             outlook_calendar::call_change_status,
             meeting_focus::meeting_focus_enabled,
@@ -160,6 +163,12 @@ pub fn run() {
             outlook_calendar::outlook_connect,
             outlook_calendar::outlook_select,
             outlook_calendar::outlook_disconnect,
+            workspace_sync::get_workspace_settings,
+            workspace_sync::save_workspace_settings,
+            workspace_sync::test_workspace_connection,
+            workspace_sync::disconnect_workspace,
+            workspace_sync::sync_workspace_now,
+            workspace_sync::search_workspace_contacts,
             publication::publication_default,
             publication::publication_set_default,
             publication::publication_status,

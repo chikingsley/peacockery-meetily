@@ -13,7 +13,10 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
-import { isGenericSpeakerLabel } from "@peacockery-meetily/shared";
+import {
+  isGenericSpeakerLabel,
+  type WorkspaceContact,
+} from "@peacockery-meetily/shared";
 
 import type { VoiceprintSummary } from "../db/database";
 import {
@@ -40,8 +43,10 @@ interface Props {
   visible: boolean;
   currentSpeaker: string | null;
   meetingSpeakers?: string[];
+  meetingParticipants?: string[];
   suggestedNames?: string[];
   voiceprintSpeakers: VoiceprintSummary[];
+  workspaceContacts?: readonly WorkspaceContact[];
   meLabel?: string;
   onClose: () => void;
   onConfirm: (
@@ -54,8 +59,10 @@ export function SpeakerRenameModal({
   visible,
   currentSpeaker,
   meetingSpeakers = [],
+  meetingParticipants = [],
   suggestedNames = [],
   voiceprintSpeakers,
+  workspaceContacts = [],
   meLabel,
   onClose,
   onConfirm,
@@ -97,6 +104,8 @@ export function SpeakerRenameModal({
       return {
         meetingOptions: [],
         cloudSpeakers: [],
+        workspaceContacts: [],
+        totalWorkspaceContactsCount: 0,
         contacts: [],
         totalContactsCount: 0,
         isFiltered: false,
@@ -107,8 +116,10 @@ export function SpeakerRenameModal({
       query: name,
       meLabel,
       meetingSpeakers,
+      meetingParticipants,
       suggestedNames,
       voiceprintSpeakers,
+      workspaceContacts,
       phoneContacts,
     });
   }, [
@@ -116,8 +127,10 @@ export function SpeakerRenameModal({
     name,
     meLabel,
     meetingSpeakers,
+    meetingParticipants,
     suggestedNames,
     voiceprintSpeakers,
+    workspaceContacts,
     phoneContacts,
   ]);
 
@@ -405,7 +418,103 @@ export function SpeakerRenameModal({
               </View>
             )}
 
-            {/* 3. Phone Contacts */}
+            {/* 3. Workspace Contacts */}
+            {sections.workspaceContacts.length > 0 && (
+              <View style={styles.sectionBlock}>
+                <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>
+                  Workspace Contacts ({sections.workspaceContacts.length}
+                  {sections.isFiltered ||
+                  sections.workspaceContacts.length ===
+                    sections.totalWorkspaceContactsCount
+                    ? ""
+                    : ` of ${sections.totalWorkspaceContactsCount}`}
+                  )
+                </Text>
+                <View
+                  style={[
+                    styles.listCard,
+                    {
+                      backgroundColor: theme.surface,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                >
+                  {sections.workspaceContacts.map((contact, idx) => {
+                    const subtitle = [
+                      contact.company,
+                      contact.role,
+                      contact.email ?? contact.phone,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    const isLast = idx === sections.workspaceContacts.length - 1;
+                    return (
+                      <Pressable
+                        key={`workspace:${contact.id}`}
+                        disabled={submitting}
+                        onPress={() =>
+                          handleConfirm({
+                            name: contact.display_name,
+                            email: contact.email,
+                            company: contact.company,
+                            phone: contact.phone,
+                            contactRef: `workspace:${contact.id}`,
+                          })
+                        }
+                        style={({ pressed }) => [
+                          styles.personRow,
+                          !isLast && {
+                            borderBottomWidth: StyleSheet.hairlineWidth,
+                            borderBottomColor: theme.border,
+                          },
+                          pressed && { backgroundColor: theme.surfacePressed },
+                        ]}
+                      >
+                        <View style={styles.personTextWrap}>
+                          <Text
+                            style={[styles.personName, { color: theme.text }]}
+                            numberOfLines={1}
+                          >
+                            {contact.display_name}
+                          </Text>
+                          {subtitle.length > 0 && (
+                            <Text
+                              style={[
+                                styles.personSub,
+                                { color: theme.textMuted },
+                              ]}
+                              numberOfLines={1}
+                            >
+                              {subtitle}
+                            </Text>
+                          )}
+                        </View>
+                        <View
+                          style={[
+                            styles.badgePill,
+                            {
+                              backgroundColor: theme.surfaceMuted,
+                              borderColor: theme.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.badgeText,
+                              { color: theme.textSecondary },
+                            ]}
+                          >
+                            Workspace
+                          </Text>
+                        </View>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            )}
+
+            {/* 4. Phone Contacts */}
             {contactsStatus !== "unavailable" && (
               <View style={styles.sectionBlock}>
                 <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>

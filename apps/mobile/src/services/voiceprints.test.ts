@@ -183,8 +183,8 @@ function makeSampleView(
 
 describe("identifyMeetingSpeakersCore", () => {
   const gallery: VoiceprintEntry[] = [
-    { id: "chi ejimofor", label: "Chi Ejimofor", voiceprint: [1, 0, 0, 0] },
-    { id: "luke lee", label: "Luke Lee", voiceprint: [0, 1, 0, 0] },
+    { id: "alex rivera", label: "Alex Rivera", voiceprint: [1, 0, 0, 0] },
+    { id: "jordan patel", label: "Jordan Patel", voiceprint: [0, 1, 0, 0] },
   ];
 
   test("auto-names Speaker 1 at 6s early tier and resolves mid-monologue Speaker 2 split via prior_labels + exclusive:false", async () => {
@@ -195,12 +195,12 @@ describe("identifyMeetingSpeakersCore", () => {
       const segs = body.segments_by_speaker as Record<string, unknown>;
       const speakers = Object.keys(segs).map((speaker) => ({
         speaker,
-        matched_label: "Chi Ejimofor",
-        matched_id: "chi ejimofor",
+        matched_label: "Alex Rivera",
+        matched_id: "alex rivera",
         score: 0.72,
         margin: 0.25,
         tier: "auto",
-        candidates: [{ id: "chi ejimofor", label: "Chi Ejimofor", score: 0.72 }],
+        candidates: [{ id: "alex rivera", label: "Alex Rivera", score: 0.72 }],
         speech_seconds: 6.5,
         windows_used: 2,
       }));
@@ -241,7 +241,7 @@ describe("identifyMeetingSpeakersCore", () => {
       rows: rowsPhase1,
       isLiveProbe: true,
       alreadyProbedTiers: probedTiers,
-      selfCanonical: "Chi Ejimofor",
+      selfCanonical: "Alex Rivera",
       packSegments: async (segmentsBySpeaker) => ({
         wavBase64: "UklGRg==",
         segmentsBySpeaker,
@@ -254,24 +254,24 @@ describe("identifyMeetingSpeakersCore", () => {
 
     expect(res1.probedSpeakers).toEqual([{ speaker: "Speaker 1", tier: 6 }]);
     expect(res1.autoNamed.length).toBe(1);
-    expect(res1.autoNamed[0].matchedName).toBe("Chi Ejimofor");
+    expect(res1.autoNamed[0].matchedName).toBe("Alex Rivera");
     for (const p of res1.probedSpeakers) probedTiers.set(p.speaker, p.tier);
     for (const a of res1.autoNamed) aliases.rename(a.speaker, a.matchedName);
 
-    // Subsequent turns and active preview for Speaker 1 stay Chi Ejimofor.
-    expect(aliases.resolve("Speaker 1")).toBe("Chi Ejimofor");
+    // Subsequent turns and active preview for Speaker 1 stay Alex Rivera.
+    expect(aliases.resolve("Speaker 1")).toBe("Alex Rivera");
     expect(
       remapPreviewSpeaker(
         { speaker: "Speaker 1", text: "And next we will check pricing." },
         new Map(res1.autoNamed.map((a) => [a.speaker, a.matchedName]))
       )?.speaker
-    ).toBe("Chi Ejimofor");
+    ).toBe("Alex Rivera");
 
     // Phase 2: Scribe splits the same speaker mid-monologue into Speaker 2.
-    // Speaker 1 rows are already named Chi Ejimofor in the transcript.
+    // Speaker 1 rows are already named Alex Rivera in the transcript.
     const rowsPhase2 = [
       {
-        speaker: "Chi Ejimofor",
+        speaker: "Alex Rivera",
         transcript: "Hello everyone let us walk through the updated supplier timeline today.",
         audio_start_time: 0.0,
         audio_end_time: 6.5,
@@ -290,7 +290,7 @@ describe("identifyMeetingSpeakersCore", () => {
       rows: rowsPhase2,
       isLiveProbe: true,
       alreadyProbedTiers: probedTiers,
-      selfCanonical: "Chi Ejimofor",
+      selfCanonical: "Alex Rivera",
       packSegments: async (segmentsBySpeaker) => ({
         wavBase64: "UklGRg==",
         segmentsBySpeaker,
@@ -301,24 +301,27 @@ describe("identifyMeetingSpeakersCore", () => {
       },
     });
 
-    // Critical assertions: Chi Ejimofor was NOT stripped from gallery,
-    // exclusive is false, and prior_labels includes Chi Ejimofor!
+    // Critical assertions: Alex Rivera was NOT stripped from gallery,
+    // exclusive is false, and prior_labels includes Alex Rivera!
     expect(capturedRequests.length).toBe(2);
     const secondPayload = capturedRequests[1];
     const sentGallery = secondPayload.voiceprints as VoiceprintEntry[];
-    expect(sentGallery.map((g) => g.label)).toEqual(["Chi Ejimofor", "Luke Lee"]);
+    expect(sentGallery.map((g) => g.label)).toEqual([
+      "Alex Rivera",
+      "Jordan Patel",
+    ]);
     const matching = secondPayload.matching as Record<string, unknown>;
     expect(matching.exclusive).toBe(false);
-    expect(matching.prior_labels).toEqual(["Chi Ejimofor"]);
+    expect(matching.prior_labels).toEqual(["Alex Rivera"]);
 
     expect(res2.probedSpeakers).toEqual([{ speaker: "Speaker 2", tier: 6 }]);
     expect(res2.autoNamed[0]).toMatchObject({
       speaker: "Speaker 2",
-      matchedName: "Chi Ejimofor",
+      matchedName: "Alex Rivera",
     });
     expect(renamedInDb).toEqual([
-      ["Speaker 1", "Chi Ejimofor"],
-      ["Speaker 2", "Chi Ejimofor"],
+      ["Speaker 1", "Alex Rivera"],
+      ["Speaker 2", "Alex Rivera"],
     ]);
   });
 

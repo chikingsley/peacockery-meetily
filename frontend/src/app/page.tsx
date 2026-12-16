@@ -26,7 +26,7 @@ import { VoiceNotConfiguredDialog } from "./_components/VoiceNotConfiguredDialog
 export default function Home() {
   const desktop = useDesktopRuntime();
 
-  const { enabled: publishToCica, setEnabled: setPublishToCica } =
+  const { enabled: publishToWorkspace, setEnabled: setPublishToWorkspace } =
     usePublicationDefault();
 
   const [showVoiceDialog, setShowVoiceDialog] = useState(false);
@@ -75,8 +75,13 @@ export default function Home() {
                 event.preventDefault();
 
                 // Start is disabled until the saved devices and publishing default load.
-                if (desktop && devicesReady && publishToCica !== null) {
-                  void startRecording(title, "online", null, publishToCica);
+                if (desktop && devicesReady && publishToWorkspace !== null) {
+                  void startRecording(
+                    title,
+                    "online",
+                    null,
+                    publishToWorkspace
+                  );
                 }
               }}
             >
@@ -90,8 +95,8 @@ export default function Home() {
                 />
               </div>
               <PublicationChoice
-                enabled={publishToCica}
-                onChange={setPublishToCica}
+                enabled={publishToWorkspace}
+                onChange={setPublishToWorkspace}
               />
               <div className="flex flex-wrap items-center gap-4">
                 <Button
@@ -100,7 +105,7 @@ export default function Home() {
                     active ||
                     !desktop ||
                     !devicesReady ||
-                    publishToCica === null
+                    publishToWorkspace === null
                   }
                 >
                   <Mic />
@@ -128,15 +133,18 @@ export default function Home() {
             <div className="mt-5">
               <RecordingSetup
                 canStart={
-                  desktop && devicesReady && publishToCica !== null && !active
+                  desktop &&
+                  devicesReady &&
+                  publishToWorkspace !== null &&
+                  !active
                 }
                 onEventChange={(item) => {
-                  if (publishToCica !== null) {
+                  if (publishToWorkspace !== null) {
                     void startRecording(
                       item.title,
                       suggestedMode(item),
                       item,
-                      publishToCica
+                      publishToWorkspace
                     );
                   }
                 }}

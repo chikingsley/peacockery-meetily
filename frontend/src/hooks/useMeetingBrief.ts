@@ -1,9 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { errorMessage, voiceService } from "@/services/voiceService";
+
+const WORKSPACE_CHANGED_EVENT = "meetily-workspace-changed";
 
 export type CallAttemptRow = Awaited<
   ReturnType<typeof voiceService.callAttempts>
@@ -136,7 +138,11 @@ export interface UseMeetingBriefResult {
   attempts: CallAttemptRow[];
   error: string;
   saving: boolean;
+  pendingPush: boolean;
+  conflictNotes: string | null;
+  conflictVersion: number | null;
   save: (nextBody: string) => Promise<boolean>;
+  resolveConflict: (choice: "keep_local" | "use_remote") => Promise<boolean>;
 }
 
 export function useMeetingBrief(
@@ -149,6 +155,9 @@ export function useMeetingBrief(
     key: string;
     notes: string;
     version: number;
+    pendingPush: boolean;
+    conflictNotes: string | null;
+    conflictVersion: number | null;
   } | null>(null);
 
   const [attemptsState, setAttemptsState] = useState<{
@@ -162,10 +171,37 @@ export function useMeetingBrief(
   }>({ key: "", message: "" });
 
   const [saving, setSaving] = useState(false);
+  const [workspaceTick, setWorkspaceTick] = useState(0);
+  const contextGenRef = useRef(0);
 
   useEffect(() => {
-    if (!itemKey) {
+    if (typeof window === "undefined") {
       return;
+    }
+
+    const onWorkspaceChanged = () => {
+      contextGenRef.current += 1;
+      setSaved(null);
+      setErrorState({ key: "", message: "" });
+      setSaving(false);
+      setWorkspaceTick((tick) => tick + 1);
+    };
+
+    window.addEventListener(WORKSPACE_CHANGED_EVENT, onWorkspaceChanged);
+
+    return () => {
+      window.removeEventListener(WORKSPACE_CHANGED_EVENT, onWorkspaceChanged);
+    };
+  }, []);
+
+  useEffect(() => {
+    contextGenRef.current += 1;
+    setSaving(false);
+
+    if (!itemKey) {
+      return () => {
+        contextGenRef.current += 1;
+      };
     }
 
     let active = true;
@@ -190,8 +226,11 @@ export function useMeetingBrief(
       .then((value) => {
         if (active) {
           setSaved({
+            conflictNotes: value.conflict_notes ?? null,
+            conflictVersion: value.conflict_version ?? null,
             key: itemKey,
             notes: value.notes,
+            pendingPush: Boolean(value.pending_push),
             version: value.version,
           });
           setErrorState({ key: itemKey, message: "" });
@@ -205,8 +244,9 @@ export function useMeetingBrief(
 
     return () => {
       active = false;
+      contextGenRef.current += 1;
     };
-  }, [itemKey, showAttempts]);
+  }, [itemKey, showAttempts, workspaceTick]);
 
   const currentSaved = itemKey && saved?.key === itemKey ? saved : null;
   const body = currentSaved ? splitBrief(currentSaved.notes).body : "";
@@ -222,6 +262,7 @@ export function useMeetingBrief(
         return false;
       }
 
+      const gen = contextGenRef.current;
       setSaving(true);
 
       try {
@@ -238,29 +279,99 @@ export function useMeetingBrief(
           currentSaved.version
         );
 
-        setSaved({ key: itemKey, notes: next.notes, version: next.version });
+        if (gen !== contextGenRef.current) {
+          return false;
+        }
+
+        setSaved({
+          conflictNotes: next.conflict_notes ?? null,
+          conflictVersion: next.conflict_version ?? null,
+          key: itemKey,
+          notes: next.notes,
+          pendingPush: Boolean(next.pending_push),
+          version: next.version,
+        });
         setErrorState({ key: itemKey, message: "" });
         toast.success("Prep saved");
 
         return true;
       } catch (error_) {
+        if (gen !== contextGenRef.current) {
+          return false;
+        }
+
         setErrorState({ key: itemKey, message: errorMessage(error_) });
 
         return false;
       } finally {
-        setSaving(false);
+        if (gen === contextGenRef.current) {
+          setSaving(false);
+        }
       }
     },
     [currentSaved, itemKey, saving]
   );
 
+  const resolveConflict = useCallback(
+    async (choice: "keep_local" | "use_remote"): Promise<boolean> => {
+      if (!itemKey || saving) {
+        return false;
+      }
+
+      const gen = contextGenRef.current;
+      setSaving(true);
+
+      try {
+        const next = await voiceService.resolveBriefConflict(itemKey, choice);
+
+        if (gen !== contextGenRef.current) {
+          return false;
+        }
+
+        setSaved({
+          conflictNotes: next.conflict_notes ?? null,
+          conflictVersion: next.conflict_version ?? null,
+          key: itemKey,
+          notes: next.notes,
+          pendingPush: Boolean(next.pending_push),
+          version: next.version,
+        });
+        setErrorState({ key: itemKey, message: "" });
+        toast.success(
+          choice === "use_remote"
+            ? "Loaded server prep version"
+            : "Queued your local prep edits to sync"
+        );
+
+        return true;
+      } catch (error_) {
+        if (gen !== contextGenRef.current) {
+          return false;
+        }
+
+        setErrorState({ key: itemKey, message: errorMessage(error_) });
+
+        return false;
+      } finally {
+        if (gen === contextGenRef.current) {
+          setSaving(false);
+        }
+      }
+    },
+    [itemKey, saving]
+  );
+
   return {
     attempts,
     body,
+    conflictNotes: currentSaved?.conflictNotes ?? null,
+    conflictVersion: currentSaved?.conflictVersion ?? null,
     error,
     hasContent: body.trim().length > 0,
     itemKey,
     loaded: Boolean(currentSaved),
+    pendingPush: currentSaved?.pendingPush ?? false,
+    resolveConflict,
     save,
     saved: currentSaved
       ? { notes: currentSaved.notes, version: currentSaved.version }

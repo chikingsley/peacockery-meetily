@@ -331,12 +331,12 @@ function trimTitleToLength(value: string, maxLength: number): string {
   const cut =
     boundary >= Math.floor(maxLength / 2) ? hard.slice(0, boundary) : hard;
 
-  return cut.replace(/[.,;:\-—\s]+$/, "").trim() || hard.trim();
+  return cut.replace(/[.,;:\-\u2014\s]+$/, "").trim() || hard.trim();
 }
 
 /**
- * Clean, concise starting title when launching a recording from a Trello call task
- * (e.g. `Call Brad Standridge — GEMU`) instead of the full checklist wording.
+ * Clean, concise starting title when launching a recording from a workspace call task
+ * (e.g. `Call Brad Standridge - GEMU`) instead of the full checklist wording.
  */
 export function callRecordingTitle(
   task: Pick<CallTask, "company" | "title">,
@@ -378,7 +378,7 @@ export function callRecordingTitle(
       return trimTitleToLength(`Call ${company}`, 80);
     }
 
-    return trimTitleToLength(`Call ${contactName} — ${company}`, 80);
+    return trimTitleToLength(`Call ${contactName} - ${company}`, 80);
   }
 
   if (contactName) {

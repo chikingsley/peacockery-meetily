@@ -30,6 +30,7 @@ import type {
   KeyStatus,
   LiveLine,
   LiveTranscriptionStatus,
+  MeetingBriefPayload,
   MeetingListItem,
   MeetingMetadata,
   MeetingTitleUpdatedEvent,
@@ -52,6 +53,7 @@ import type {
   RecordingState,
   RecordingStoppedEvent,
   RecordingStoppingEvent,
+  SaveWorkspaceSettingsInput,
   StartImportResult,
   StartRecordingResult,
   StopRecordingResult,
@@ -68,6 +70,10 @@ import type {
   VoiceprintSpeakerItem,
   VoiceprintStatus,
   VoiceprintSyncSummary,
+  WorkspaceConnectionTestResult,
+  WorkspaceContactsSearchResult,
+  WorkspaceSettings,
+  WorkspaceSyncSummary,
 } from "@/types/voice";
 
 /** Bound the start call so a hung native start settles into an error instead of a spinner. */
@@ -116,7 +122,7 @@ export const voiceService = {
     meetingName: string,
     recordingMode: RecordingMode,
     calendarEvent: CalendarEvent | null,
-    publishToCica: boolean,
+    publishToWorkspace: boolean,
     briefKey?: string,
     contact?: CallContact
   ) =>
@@ -125,7 +131,7 @@ export const voiceService = {
         meetingName,
         recordingMode,
         calendarEvent,
-        publishToCica,
+        publishToWorkspace,
         briefKey,
         contact,
         micDeviceName,
@@ -219,6 +225,22 @@ export const voiceService = {
       query: query ?? null,
     }),
 
+  // --- Optional Workspace Sync ------------------------------------------
+  getWorkspaceSettings: () =>
+    invoke<WorkspaceSettings>("get_workspace_settings"),
+  saveWorkspaceSettings: (input: SaveWorkspaceSettingsInput) =>
+    invoke<WorkspaceSettings>("save_workspace_settings", { input }),
+  testWorkspaceConnection: (input?: SaveWorkspaceSettingsInput | null) =>
+    invoke<WorkspaceConnectionTestResult>("test_workspace_connection", {
+      input: input ?? null,
+    }),
+  disconnectWorkspace: () => invoke<WorkspaceSettings>("disconnect_workspace"),
+  syncWorkspaceNow: () => invoke<WorkspaceSyncSummary>("sync_workspace_now"),
+  searchWorkspaceContacts: (query?: string) =>
+    invoke<WorkspaceContactsSearchResult>("search_workspace_contacts", {
+      query: query ?? null,
+    }),
+
   checkAppUpdate: () => invoke<AppUpdateRelease | null>("check_app_update"),
   installAppUpdate: (
     version: string,
@@ -277,13 +299,15 @@ export const voiceService = {
       }[]
     >("call_attempts", { key }),
   meetingBrief: (key: string) =>
-    invoke<{ notes: string; version: number }>("meeting_brief", { key }),
+    invoke<MeetingBriefPayload>("meeting_brief", { key }),
   saveMeetingBrief: (key: string, notes: string, version: number) =>
-    invoke<{ notes: string; version: number }>("save_meeting_brief", {
+    invoke<MeetingBriefPayload>("save_meeting_brief", {
       key,
       notes,
       version,
     }),
+  resolveBriefConflict: (key: string, choice: "keep_local" | "use_remote") =>
+    invoke<MeetingBriefPayload>("resolve_brief_conflict", { choice, key }),
   dialPhone: (number: string) => invoke<void>("dial_phone", { number }),
   meetingReview: (meetingId: string) =>
     invoke<{

@@ -600,3 +600,73 @@ export interface OutlookContactsSearchResult {
   contacts: OutlookContact[];
   truncated: boolean;
 }
+
+// ---------------------------------------------------------------------------
+// Optional Workspace Sync
+// ---------------------------------------------------------------------------
+
+export interface WorkspaceSettings {
+  workspace_url: string | null;
+  workspace_label: string | null;
+  outlook_sign_in_url: string | null;
+  configured: boolean;
+  has_workspace_token: boolean;
+  token_masked: string | null;
+  workspace_scope: string | null;
+}
+
+export interface SaveWorkspaceSettingsInput {
+  workspace_url: string | null;
+  workspace_label: string | null;
+  outlook_sign_in_url: string | null;
+  /** Omit or pass null to keep the stored token; pass "" to clear it. */
+  workspace_token?: string | null;
+}
+
+export interface WorkspaceConnectionTestResult {
+  ok: boolean;
+  workspace_name: string | null;
+  features: string[];
+  server_time: string | null;
+  latency_ms: number;
+  error: string | null;
+}
+
+export interface WorkspaceSyncSummary {
+  ok: boolean;
+  agenda_events: number;
+  agenda_calls: number;
+  briefs_pushed: number;
+  briefs_pulled: number;
+  brief_conflicts: number;
+  call_actions_flushed: number;
+  contacts_count: number;
+  recordings_synced: number;
+  error: string | null;
+}
+
+export interface WorkspaceContact {
+  id: string;
+  display_name: string;
+  email: string | null;
+  company: string | null;
+  phone: string | null;
+  role: string | null;
+  source: string | null;
+  contact_ref: string;
+}
+
+export interface WorkspaceContactsSearchResult {
+  contacts: WorkspaceContact[];
+  total: number;
+  updated_at: string | null;
+  truncated: boolean;
+}
+
+export interface MeetingBriefPayload {
+  notes: string;
+  version: number;
+  pending_push?: boolean;
+  conflict_notes?: string | null;
+  conflict_version?: number | null;
+}

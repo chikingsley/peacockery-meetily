@@ -8,12 +8,15 @@ import type {
   OutlookContact,
   OutlookContactsSearchResult,
   VoiceprintSpeakerItem,
+  WorkspaceContact,
+  WorkspaceContactsSearchResult,
 } from "@/types/voice";
 
 const SPEAKERS_TTL_MS = 60_000;
 const CONTACTS_TTL_MS = 5 * 60_000;
 const CONTACT_SEARCH_DEBOUNCE_MS = 200;
 const CALENDAR_CHANGED_EVENT = "meetily-calendar-changed";
+const WORKSPACE_CHANGED_EVENT = "meetily-workspace-changed";
 
 interface ScopedCacheEntry<T> {
   scopeKey: string;
@@ -23,8 +26,13 @@ interface ScopedCacheEntry<T> {
 
 let speakersCache: ScopedCacheEntry<VoiceprintSpeakerItem[]> | null = null;
 let contactsCache: ScopedCacheEntry<OutlookContactsSearchResult> | null = null;
+
+let workspaceContactsCache: ScopedCacheEntry<WorkspaceContactsSearchResult> | null =
+  null;
+
 let speakersCacheEpoch = 0;
 let contactsCacheEpoch = 0;
+let workspaceContactsCacheEpoch = 0;
 
 function normalizeAccountKey(accountKey: string | null | undefined): string {
   return (accountKey ?? "").trim().toLowerCase();
@@ -40,6 +48,12 @@ function normalizeVoiceAccountKey(
   voiceAccountKey: string | null | undefined
 ): string {
   return (voiceAccountKey ?? "").trim();
+}
+
+function normalizeWorkspaceScope(
+  workspaceScope: string | null | undefined
+): string {
+  return (workspaceScope ?? "").trim();
 }
 
 /**
@@ -77,6 +91,18 @@ function isFreshForScope<T>(
   );
 }
 
+function workspaceContactToDirectoryContact(
+  contact: WorkspaceContact
+): OutlookContact {
+  return {
+    company: contact.company,
+    contact_ref: contact.contact_ref || `workspace:${contact.id}`,
+    display_name: contact.display_name,
+    email: contact.email,
+    phone: contact.phone,
+  };
+}
+
 function mergeContacts(
   base: OutlookContact[],
   extra: OutlookContact[]
@@ -87,36 +113,55 @@ function mergeContacts(
 
   const merged = [...base];
   const seenRefs = new Set<string>();
-  const seenEmails = new Set<string>();
+  const seenEmailsAll = new Set<string>();
+  const seenEmailsWithoutRef = new Set<string>();
 
   for (const contact of base) {
-    // Contact IDs / contact_ref are case-sensitive; email addresses are case-insensitive.
-    const ref = contact.contact_ref?.trim();
-    const email = contact.email?.trim().toLowerCase();
+    // Contact IDs / contact_ref are exact case-sensitive identifiers;
+    // email addresses are case-insensitive and only deduplicate when at least one record has no ref.
+    const ref = contact.contact_ref?.trim() ?? "";
+    const email = contact.email?.trim().toLowerCase() ?? "";
 
     if (ref) {
       seenRefs.add(ref);
     }
 
     if (email) {
-      seenEmails.add(email);
+      seenEmailsAll.add(email);
+
+      if (!ref) {
+        seenEmailsWithoutRef.add(email);
+      }
     }
   }
 
   for (const contact of extra) {
-    const ref = contact.contact_ref?.trim();
-    const email = contact.email?.trim().toLowerCase();
-
-    if ((ref && seenRefs.has(ref)) || (email && seenEmails.has(email))) {
-      continue;
-    }
+    const ref = contact.contact_ref?.trim() ?? "";
+    const email = contact.email?.trim().toLowerCase() ?? "";
 
     if (ref) {
-      seenRefs.add(ref);
-    }
+      if (seenRefs.has(ref)) {
+        continue;
+      }
 
-    if (email) {
-      seenEmails.add(email);
+      if (email && seenEmailsWithoutRef.has(email)) {
+        continue;
+      }
+
+      seenRefs.add(ref);
+
+      if (email) {
+        seenEmailsAll.add(email);
+      }
+    } else {
+      if (email && seenEmailsAll.has(email)) {
+        continue;
+      }
+
+      if (email) {
+        seenEmailsAll.add(email);
+        seenEmailsWithoutRef.add(email);
+      }
     }
 
     merged.push(contact);
@@ -137,16 +182,24 @@ export function clearOutlookContactsCache(): void {
   contactsCache = null;
 }
 
-/** Drop both speaker and directory contact caches (useful in tests or disconnect). */
+/** Drop cached Workspace contacts immediately on workspace disconnect or switch. */
+export function clearWorkspaceContactsCache(): void {
+  workspaceContactsCacheEpoch += 1;
+  workspaceContactsCache = null;
+}
+
+/** Drop speaker, Outlook contact, and Workspace contact caches (useful in tests or disconnect). */
 export function clearSpeakerDirectoryCache(): void {
   invalidateVoiceprintSpeakersCache();
   clearOutlookContactsCache();
+  clearWorkspaceContactsCache();
 }
 
 export interface SpeakerDirectoryOptions {
   accountKey?: string | null;
   namespaceKey?: string | null;
   voiceAccountKey?: string | null;
+  workspaceScope?: string | null;
   query?: string | null;
 }
 
@@ -160,10 +213,9 @@ export interface SpeakerDirectoryState {
 }
 
 /**
- * Lazily loads enrolled voiceprint speakers and Outlook contacts when a speaker
- * rename dialog opens, scoping caches by active Outlook account, Voice API account,
- * and voiceprint namespace. When Outlook contacts are truncated past the cached page
- * ceiling, supports debounced server-side `$search` queries merged cleanly into results.
+ * Lazily loads enrolled voiceprint speakers, Outlook contacts, and optional Workspace Sync
+ * contacts when a speaker rename dialog opens, scoping caches by active Outlook account,
+ * Voice API account + namespace, and Workspace Sync fingerprint.
  */
 export function useSpeakerDirectory(
   enabled: boolean,
@@ -172,9 +224,11 @@ export function useSpeakerDirectory(
   const accountKey = normalizeAccountKey(options?.accountKey);
   const namespaceKey = normalizeNamespaceKey(options?.namespaceKey);
   const voiceAccountKey = normalizeVoiceAccountKey(options?.voiceAccountKey);
+  const workspaceScope = normalizeWorkspaceScope(options?.workspaceScope);
   const speakersScopeKey = `${voiceAccountKey}::${namespaceKey}`;
 
   const [calendarResetTick, setCalendarResetTick] = useState(0);
+  const [workspaceResetTick, setWorkspaceResetTick] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
 
   const [voiceprintSpeakers, setVoiceprintSpeakers] = useState<
@@ -187,9 +241,24 @@ export function useSpeakerDirectory(
     contactsCache?.scopeKey === accountKey ? contactsCache.data.contacts : []
   );
 
-  const [contactsTruncated, setContactsTruncated] = useState<boolean>(() =>
+  const [outlookTruncated, setOutlookTruncated] = useState<boolean>(() =>
     contactsCache?.scopeKey === accountKey
       ? contactsCache.data.truncated
+      : false
+  );
+
+  const [workspaceContacts, setWorkspaceContacts] = useState<OutlookContact[]>(
+    () =>
+      workspaceScope && workspaceContactsCache?.scopeKey === workspaceScope
+        ? workspaceContactsCache.data.contacts.map(
+            workspaceContactToDirectoryContact
+          )
+        : []
+  );
+
+  const [workspaceTruncated, setWorkspaceTruncated] = useState<boolean>(() =>
+    workspaceScope && workspaceContactsCache?.scopeKey === workspaceScope
+      ? workspaceContactsCache.data.truncated
       : false
   );
 
@@ -202,6 +271,7 @@ export function useSpeakerDirectory(
 
   const prevAccountKeyRef = useRef(accountKey);
   const prevSpeakersScopeKeyRef = useRef(speakersScopeKey);
+  const prevWorkspaceScopeRef = useRef(workspaceScope);
   const searchGenerationRef = useRef(0);
 
   const searchContacts = useCallback((query: string) => {
@@ -211,20 +281,33 @@ export function useSpeakerDirectory(
   const activeQuery =
     options?.query === undefined ? searchQuery : (options.query ?? "").trim();
 
-  // Immediately clear cached contacts and invalidate in-flight fetches when Outlook disconnects or switches accounts.
+  // Immediately clear cached Outlook contacts when Outlook disconnects or switches accounts.
   useEffect(() => {
     if (prevAccountKeyRef.current !== accountKey) {
       prevAccountKeyRef.current = accountKey;
       clearOutlookContactsCache();
       searchGenerationRef.current += 1;
       setBaseContacts([]);
-      setContactsTruncated(false);
+      setOutlookTruncated(false);
       setRemoteSearchContacts([]);
       setSearchingContacts(false);
     }
   }, [accountKey]);
 
-  // Immediately clear cached speakers and invalidate in-flight fetches when Voice account OR namespace changes.
+  // Immediately clear cached Workspace contacts when Workspace disconnects or switches scope.
+  useEffect(() => {
+    if (prevWorkspaceScopeRef.current !== workspaceScope) {
+      prevWorkspaceScopeRef.current = workspaceScope;
+      clearWorkspaceContactsCache();
+      searchGenerationRef.current += 1;
+      setWorkspaceContacts([]);
+      setWorkspaceTruncated(false);
+      setRemoteSearchContacts([]);
+      setSearchingContacts(false);
+    }
+  }, [workspaceScope]);
+
+  // Immediately clear cached speakers when Voice account OR namespace changes.
   useEffect(() => {
     if (prevSpeakersScopeKeyRef.current !== speakersScopeKey) {
       prevSpeakersScopeKeyRef.current = speakersScopeKey;
@@ -242,16 +325,28 @@ export function useSpeakerDirectory(
       clearOutlookContactsCache();
       searchGenerationRef.current += 1;
       setBaseContacts([]);
-      setContactsTruncated(false);
+      setOutlookTruncated(false);
       setRemoteSearchContacts([]);
       setSearchingContacts(false);
       setCalendarResetTick((tick) => tick + 1);
     };
 
+    const onWorkspaceChanged = () => {
+      clearWorkspaceContactsCache();
+      searchGenerationRef.current += 1;
+      setWorkspaceContacts([]);
+      setWorkspaceTruncated(false);
+      setRemoteSearchContacts([]);
+      setSearchingContacts(false);
+      setWorkspaceResetTick((tick) => tick + 1);
+    };
+
     window.addEventListener(CALENDAR_CHANGED_EVENT, onCalendarChanged);
+    window.addEventListener(WORKSPACE_CHANGED_EVENT, onWorkspaceChanged);
 
     return () => {
       window.removeEventListener(CALENDAR_CHANGED_EVENT, onCalendarChanged);
+      window.removeEventListener(WORKSPACE_CHANGED_EVENT, onWorkspaceChanged);
     };
   }, []);
 
@@ -272,7 +367,11 @@ export function useSpeakerDirectory(
       CONTACTS_TTL_MS
     );
 
-    if (!needSpeakers && !needContacts) {
+    const needWorkspaceContacts =
+      workspaceScope.length > 0 &&
+      !isFreshForScope(workspaceContactsCache, workspaceScope, CONTACTS_TTL_MS);
+
+    if (!needSpeakers && !needContacts && !needWorkspaceContacts) {
       setVoiceprintSpeakers(
         speakersCache?.scopeKey === speakersScopeKey ? speakersCache.data : []
       );
@@ -281,9 +380,21 @@ export function useSpeakerDirectory(
           ? contactsCache.data.contacts
           : []
       );
-      setContactsTruncated(
+      setOutlookTruncated(
         contactsCache?.scopeKey === accountKey
           ? contactsCache.data.truncated
+          : false
+      );
+      setWorkspaceContacts(
+        workspaceScope && workspaceContactsCache?.scopeKey === workspaceScope
+          ? workspaceContactsCache.data.contacts.map(
+              workspaceContactToDirectoryContact
+            )
+          : []
+      );
+      setWorkspaceTruncated(
+        workspaceScope && workspaceContactsCache?.scopeKey === workspaceScope
+          ? workspaceContactsCache.data.truncated
           : false
       );
 
@@ -293,25 +404,41 @@ export function useSpeakerDirectory(
     let cancelled = false;
     const reqSpeakersEpoch = speakersCacheEpoch;
     const reqContactsEpoch = contactsCacheEpoch;
+    const reqWorkspaceEpoch = workspaceContactsCacheEpoch;
     setLoading(true);
 
     const load = async () => {
-      const [speakersRes, contactsRes] = await Promise.allSettled([
-        needSpeakers
-          ? voiceService.listVoiceprintSpeakers()
-          : Promise.resolve(
-              speakersCache?.scopeKey === speakersScopeKey
-                ? speakersCache.data
-                : []
-            ),
-        needContacts
-          ? voiceService.searchOutlookContacts()
-          : Promise.resolve(
-              contactsCache?.scopeKey === accountKey
-                ? contactsCache.data
-                : { contacts: [], truncated: false }
-            ),
-      ]);
+      const [speakersRes, contactsRes, workspaceRes] = await Promise.allSettled(
+        [
+          needSpeakers
+            ? voiceService.listVoiceprintSpeakers()
+            : Promise.resolve(
+                speakersCache?.scopeKey === speakersScopeKey
+                  ? speakersCache.data
+                  : []
+              ),
+          needContacts
+            ? voiceService.searchOutlookContacts()
+            : Promise.resolve(
+                contactsCache?.scopeKey === accountKey
+                  ? contactsCache.data
+                  : { contacts: [], truncated: false }
+              ),
+          needWorkspaceContacts
+            ? voiceService.searchWorkspaceContacts()
+            : Promise.resolve(
+                workspaceScope &&
+                  workspaceContactsCache?.scopeKey === workspaceScope
+                  ? workspaceContactsCache.data
+                  : {
+                      contacts: [],
+                      total: 0,
+                      truncated: false,
+                      updated_at: null,
+                    }
+              ),
+        ]
+      );
 
       if (cancelled) {
         return;
@@ -345,7 +472,31 @@ export function useSpeakerDirectory(
         }
 
         setBaseContacts(contactsRes.value.contacts);
-        setContactsTruncated(contactsRes.value.truncated);
+        setOutlookTruncated(contactsRes.value.truncated);
+      }
+
+      if (
+        workspaceRes.status === "fulfilled" &&
+        reqWorkspaceEpoch === workspaceContactsCacheEpoch
+      ) {
+        if (needWorkspaceContacts && workspaceScope) {
+          workspaceContactsCache = {
+            data: workspaceRes.value,
+            fetchedAt: Date.now(),
+            scopeKey: workspaceScope,
+          };
+        }
+
+        setWorkspaceContacts(
+          workspaceScope
+            ? workspaceRes.value.contacts.map(
+                workspaceContactToDirectoryContact
+              )
+            : []
+        );
+        setWorkspaceTruncated(
+          workspaceScope ? workspaceRes.value.truncated : false
+        );
       }
 
       setLoading(false);
@@ -356,9 +507,18 @@ export function useSpeakerDirectory(
     return () => {
       cancelled = true;
     };
-  }, [enabled, accountKey, speakersScopeKey, calendarResetTick]);
+  }, [
+    enabled,
+    accountKey,
+    speakersScopeKey,
+    workspaceScope,
+    calendarResetTick,
+    workspaceResetTick,
+  ]);
 
-  // Debounced server-side `$search` fallback when the cached Outlook directory was truncated.
+  const contactsTruncated = outlookTruncated || workspaceTruncated;
+
+  // Debounced server-side search fallback when either directory cache was truncated.
   useEffect(() => {
     if (!enabled || !contactsTruncated) {
       searchGenerationRef.current += 1;
@@ -386,46 +546,72 @@ export function useSpeakerDirectory(
     const reqGen = searchGenerationRef.current + 1;
     searchGenerationRef.current = reqGen;
     const reqContactsEpoch = contactsCacheEpoch;
+    const reqWorkspaceEpoch = workspaceContactsCacheEpoch;
     setSearchingContacts(true);
 
     const timer = setTimeout(() => {
-      void voiceService
-        .searchOutlookContacts(trimmed)
-        .then((result) => {
-          if (
-            cancelled ||
-            reqGen !== searchGenerationRef.current ||
-            reqContactsEpoch !== contactsCacheEpoch
-          ) {
-            return;
-          }
+      const promises: Promise<OutlookContact[]>[] = [];
 
-          setRemoteSearchContacts(result.contacts);
-          setSearchingContacts(false);
-        })
-        .catch(() => {
-          if (
-            cancelled ||
-            reqGen !== searchGenerationRef.current ||
-            reqContactsEpoch !== contactsCacheEpoch
-          ) {
-            return;
-          }
+      if (outlookTruncated) {
+        promises.push(
+          voiceService
+            .searchOutlookContacts(trimmed)
+            .then((res) => res.contacts)
+            .catch(() => [])
+        );
+      }
 
-          setSearchingContacts(false);
-        });
+      if (workspaceTruncated && workspaceScope) {
+        promises.push(
+          voiceService
+            .searchWorkspaceContacts(trimmed)
+            .then((res) => res.contacts.map(workspaceContactToDirectoryContact))
+            .catch(() => [])
+        );
+      }
+
+      void Promise.all(promises).then((batches) => {
+        if (
+          cancelled ||
+          reqGen !== searchGenerationRef.current ||
+          reqContactsEpoch !== contactsCacheEpoch ||
+          reqWorkspaceEpoch !== workspaceContactsCacheEpoch
+        ) {
+          return;
+        }
+
+        let combined: OutlookContact[] = [];
+
+        for (const batch of batches) {
+          combined = mergeContacts(combined, batch);
+        }
+
+        setRemoteSearchContacts(combined);
+        setSearchingContacts(false);
+      });
     }, CONTACT_SEARCH_DEBOUNCE_MS);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [enabled, contactsTruncated, activeQuery, accountKey, calendarResetTick]);
+  }, [
+    enabled,
+    contactsTruncated,
+    outlookTruncated,
+    workspaceTruncated,
+    workspaceScope,
+    activeQuery,
+    accountKey,
+    calendarResetTick,
+    workspaceResetTick,
+  ]);
 
-  const directoryContacts = useMemo(
-    () => mergeContacts(baseContacts, remoteSearchContacts),
-    [baseContacts, remoteSearchContacts]
-  );
+  const directoryContacts = useMemo(() => {
+    const withWorkspace = mergeContacts(baseContacts, workspaceContacts);
+
+    return mergeContacts(withWorkspace, remoteSearchContacts);
+  }, [baseContacts, workspaceContacts, remoteSearchContacts]);
 
   return {
     contactsTruncated,

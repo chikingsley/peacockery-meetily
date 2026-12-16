@@ -599,25 +599,25 @@ mod tests {
     fn provider_options_per_family() {
         let mut o = TranscribeOptions::new("elevenlabs-scribe_v3");
         o.keyterms = vec![
-            "Cica-Huntek".into(),
-            "Netask".into(),
-            "Netask".into(),
+            "Acme-Corp".into(),
+            "Kubernetes".into(),
+            "Kubernetes".into(),
             " ".into(),
         ];
         assert_eq!(
             o.request_body("uploads/u/source"),
             json!({"asr_model":"elevenlabs-scribe_v3","input_key":"uploads/u/source","diarize":true,"language":"en",
-                   "provider_options":{"elevenlabs":{"keyterms":["Cica-Huntek","Netask"]}}})
+                   "provider_options":{"elevenlabs":{"keyterms":["Acme-Corp","Kubernetes"]}}})
         );
         o.asr_model = "mistral-voxtral-small-transcribe-3".into();
         assert_eq!(
             o.request_body("k")["provider_options"],
-            json!({"mistral":{"contextBias":["Cica-Huntek","Netask"]}})
+            json!({"mistral":{"contextBias":["Acme-Corp","Kubernetes"]}})
         );
         o.asr_model = "deepgram-nova-3".into();
         assert_eq!(
             o.request_body("k")["provider_options"],
-            json!({"deepgram":{"keyterm":["Cica-Huntek","Netask"]}})
+            json!({"deepgram":{"keyterm":["Acme-Corp","Kubernetes"]}})
         );
         o.asr_model = "cohere-transcribe".into();
         o.language = Some("auto".into());

@@ -227,6 +227,7 @@ export async function identifyMeetingSpeakers(params: {
   isLiveProbe: boolean;
   alreadyProbedTiers?: Map<string, number>;
   selfCanonical?: string | null;
+  extraPriorLabels?: readonly string[];
   namespace?: string;
   shouldPersist?: () => boolean;
 }): Promise<IdentifySpeakersResult> {
@@ -238,6 +239,7 @@ export async function identifyMeetingSpeakers(params: {
     isLiveProbe,
     alreadyProbedTiers,
     selfCanonical,
+    extraPriorLabels,
     shouldPersist,
   } = params;
 
@@ -277,6 +279,7 @@ export async function identifyMeetingSpeakers(params: {
     isLiveProbe,
     alreadyProbedTiers,
     selfCanonical,
+    extraPriorLabels,
     packSegments: (segmentsBySpeaker) =>
       packSpeakerSegmentsWavBase64(audioPath, segmentsBySpeaker),
     onAutoNamed: async (speaker, matched) => {

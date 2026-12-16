@@ -75,7 +75,7 @@ const snapshot = {
       due: "2026-11-30T17:00:00Z",
       highPriority: false,
       company: "Alpha Valves | Intro",
-      source: "https://trello.com/c/alpha",
+      source: "https://tracker.example.test/c/alpha",
     },
     {
       id: "call-b",
@@ -85,7 +85,7 @@ const snapshot = {
       due: "2026-11-30T18:00:00Z",
       highPriority: false,
       company: "Beta Pumps | Intro",
-      source: "https://trello.com/c/beta",
+      source: "https://tracker.example.test/c/beta",
     },
     {
       id: "call-c",
@@ -96,7 +96,7 @@ const snapshot = {
       due: "2026-11-29T18:00:00Z",
       highPriority: false,
       company: "Gamma Seals | Intro",
-      source: "https://trello.com/c/gamma",
+      source: "https://tracker.example.test/c/gamma",
     },
   ],
 };
@@ -315,7 +315,7 @@ describe("Calls page selection and separation", () => {
     await act(async () => {
       dialButton!.props.onClick();
     });
-    expect(startCalls[0]?.[0]).toBe("Call Alice Alpha — Alpha Valves");
+    expect(startCalls[0]?.[0]).toBe("Call Alice Alpha - Alpha Valves");
     expect(startCalls[0]?.[3]).toBe(false);
 
     await act(async () => {
@@ -365,7 +365,7 @@ describe("Calls page selection and separation", () => {
     mockAttempts = [
       {
         meeting_id: "meeting-active-1",
-        title: "Call Alice Alpha — Alpha Valves",
+        title: "Call Alice Alpha - Alpha Valves",
         created_at: "2026-11-30T16:05:00Z",
         number: "+14805550101",
         name: "Alice Alpha",
@@ -401,7 +401,7 @@ describe("Calls page selection and separation", () => {
 
     expect(stopCalls).toEqual([[{ navigate: false }]]);
     expect(startCalls).toHaveLength(1);
-    expect(startCalls[0]?.[0]).toBe("Call Alice Alpha — Alpha Valves");
+    expect(startCalls[0]?.[0]).toBe("Call Alice Alpha - Alpha Valves");
     expect(startCalls[0]?.[6]).toEqual({ afterStop: true });
     expect(navigatedTo).toEqual(["/"]);
     expect(dialedNumbers).toEqual(["+14805550101"]);

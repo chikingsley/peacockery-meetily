@@ -22,7 +22,7 @@ let backendPrefs: RecordingPreferences = {
   mic_isolation: "auto",
   preferred_mic_device: "Room Mic (input)",
   preferred_system_device: null,
-  save_folder: "/recordings/cica",
+  save_folder: "/recordings/team",
 };
 
 let releaseIsolationSave: (() => void) | null = null;
@@ -111,7 +111,7 @@ describe("ConfigContext saveMicIsolationPref (M2 regression)", () => {
       mic_isolation: "auto",
       preferred_mic_device: "Room Mic (input)",
       preferred_system_device: null,
-      save_folder: "/recordings/cica",
+      save_folder: "/recordings/team",
     };
     releaseIsolationSave = null;
     isolationSaveStarted = null;
@@ -168,7 +168,7 @@ describe("ConfigContext saveMicIsolationPref (M2 regression)", () => {
       mic_isolation: "on",
       preferred_mic_device: "USB (input)",
       preferred_system_device: "app:chrome (output)",
-      save_folder: "/recordings/cica",
+      save_folder: "/recordings/team",
     });
     expect(configApi?.micIsolationPref).toBe("on");
   });

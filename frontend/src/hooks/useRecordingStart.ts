@@ -39,7 +39,7 @@ export function useRecordingStart(onVoiceNotConfigured: () => void) {
       meetingTitle: string,
       recordingMode: RecordingMode,
       calendarEvent: CalendarEvent | null,
-      publishToCica: boolean,
+      publishToWorkspace: boolean,
       briefKey?: string,
       contact?: CallContact,
       options: StartRecordingOptions = {}
@@ -77,7 +77,7 @@ export function useRecordingStart(onVoiceNotConfigured: () => void) {
           title,
           recordingMode,
           calendarEvent,
-          publishToCica,
+          publishToWorkspace,
           briefKey,
           contact
         );
