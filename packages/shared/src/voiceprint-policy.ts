@@ -6,8 +6,14 @@
 
 export const VOICEPRINT_MODEL = "wespeaker-samresnet100-vb2";
 export const VOICEPRINT_EMBEDDING_DIM = 256;
+export const DEFAULT_VOICEPRINT_NAMESPACE = "default";
+export const VOICEPRINT_NAMESPACE_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
 
-// Benchmark-calibrated open-set decision policy on real CICA calls (0% FAR).
+export function isValidVoiceprintNamespace(value: string): boolean {
+  return VOICEPRINT_NAMESPACE_PATTERN.test(value.trim());
+}
+
+// Benchmark-calibrated open-set decision policy on real calls (0% FAR).
 export const AUTO_THRESHOLD = 0.56;
 export const SUGGEST_THRESHOLD = 0.46;
 export const AUTO_MIN_MARGIN = 0.06;
@@ -59,12 +65,25 @@ export interface SyncedVoiceprintsFile {
 
 export interface StoredVoiceprintRow {
   speaker_name: string;
+  model?: string;
   source_id: string;
   source_kind: string;
   speaker_label?: string;
   embedding: number[];
   speech_seconds: number;
   is_seeded: boolean;
+  cloud_sample_id?: string | null;
+  speaker_id?: string | null;
+  namespace?: string;
+  owner_scope?: string;
+  pending_upload?: boolean;
+  sync_origin?: string;
+  cloud_revision?: number;
+}
+
+export interface CanonicalPersonOptions {
+  selfCanonical?: string | null;
+  selfAliases?: readonly string[];
 }
 
 export interface LocalMatchingOptions {
@@ -95,7 +114,7 @@ export interface LocalVoiceprintMatch {
   candidates: LocalCandidateScore[];
 }
 
-const COMPANY_SUFFIX_RE = /\s*[（(]\s*cicahunt\w*\s*[）)]\s*$/iu;
+const COLLAPSE_WHITESPACE_RE = /\s+/gu;
 const BRACKET_TAG_RE = /\[[^\]]*\]/gu;
 const SPEECH_TOKEN_RE =
   /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]|[^\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\W_]+(?:['’][^\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\W_]+)*/gu;
@@ -140,57 +159,58 @@ export function isGenericSpeakerLabel(label: string): boolean {
   });
 }
 
-const CHI_ALIASES = new Set([
-  "chi",
-  "chi ejimofor",
-  "chibuzor",
-  "chibuzor ejimofor",
-  "simon",
-  "simon peacocks",
-]);
-
 export function canonicalPersonName(
   raw: string,
-  selfCanonical?: string | null
+  selfCanonicalOrOptions?: string | null | CanonicalPersonOptions
 ): string | null {
-  const stripped = raw.trim().replace(COMPANY_SUFFIX_RE, "").trim();
-  if (!stripped || isGenericSpeakerLabel(stripped)) {
+  const cleaned = raw.trim().replace(COLLAPSE_WHITESPACE_RE, " ");
+  if (!cleaned || isGenericSpeakerLabel(cleaned)) {
     return null;
   }
-  const lowered = stripped.toLowerCase();
+  const lowered = cleaned.toLowerCase();
   if (
     lowered.includes("voicemail") ||
     lowered.includes("windows narrator") ||
-    lowered.includes("levitronix video") ||
     lowered.includes("automated operator")
   ) {
     return null;
   }
 
-  if (CHI_ALIASES.has(lowered)) {
-    return "Chi Ejimofor";
-  }
+  const selfCanonical =
+    typeof selfCanonicalOrOptions === "string" ||
+    selfCanonicalOrOptions === null ||
+    selfCanonicalOrOptions === undefined
+      ? selfCanonicalOrOptions
+      : selfCanonicalOrOptions.selfCanonical;
+  const selfAliases =
+    selfCanonicalOrOptions &&
+    typeof selfCanonicalOrOptions === "object" &&
+    Array.isArray(selfCanonicalOrOptions.selfAliases)
+      ? selfCanonicalOrOptions.selfAliases
+      : undefined;
 
   if (selfCanonical && selfCanonical.trim()) {
-    const selfName = selfCanonical.trim().replace(COMPANY_SUFFIX_RE, "").trim();
+    const selfName = selfCanonical.trim().replace(COLLAPSE_WHITESPACE_RE, " ");
     const selfLow = selfName.toLowerCase();
     if (selfName && !isGenericSpeakerLabel(selfName)) {
-      const resolvedSelf = CHI_ALIASES.has(selfLow)
-        ? "Chi Ejimofor"
-        : selfName;
-      const resolvedSelfLow = resolvedSelf.toLowerCase();
-      const selfFirst = resolvedSelfLow.split(/\s+/u)[0] ?? "";
+      const selfFirst = selfLow.split(/\s+/u)[0] ?? "";
+      const aliasMatched =
+        selfAliases?.some(
+          (alias) =>
+            alias.trim().replace(COLLAPSE_WHITESPACE_RE, " ").toLowerCase() ===
+            lowered
+        ) ?? false;
       if (
         lowered === selfLow ||
-        lowered === resolvedSelfLow ||
-        (selfFirst.length > 0 && lowered === selfFirst)
+        (selfFirst.length > 0 && lowered === selfFirst) ||
+        aliasMatched
       ) {
-        return resolvedSelf;
+        return selfName;
       }
     }
   }
 
-  return stripped;
+  return cleaned;
 }
 
 /** Validate and normalize a SyncedVoiceprintsFile payload from JSON. */
@@ -539,7 +559,7 @@ export function averageEmbeddings(
  */
 export function buildSpeakerGallery(
   rows: readonly StoredVoiceprintRow[],
-  selfCanonical?: string | null
+  selfCanonicalOrOptions?: string | null | CanonicalPersonOptions
 ): VoiceprintEntry[] {
   const byPerson = new Map<
     string,
@@ -547,7 +567,10 @@ export function buildSpeakerGallery(
   >();
 
   for (const row of rows) {
-    const canonical = canonicalPersonName(row.speaker_name, selfCanonical);
+    const canonical = canonicalPersonName(
+      row.speaker_name,
+      selfCanonicalOrOptions
+    );
     if (!canonical || row.embedding.length === 0) {
       continue;
     }

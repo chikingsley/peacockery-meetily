@@ -8,6 +8,10 @@ import { useCalendar } from "@/contexts/CalendarContext";
 import { useConfig } from "@/contexts/ConfigContext";
 import type { FinalTranscriptView } from "@/hooks/meeting-details/useFinalTranscript";
 import { useMeetingReview } from "@/hooks/useMeetingReview";
+import {
+  buildVoiceAccountKey,
+  useSpeakerDirectory,
+} from "@/hooks/useSpeakerDirectory";
 import { formatCallOutcome } from "@/lib/recording-context";
 import {
   buildSpeakerSuggestions,
@@ -67,12 +71,24 @@ export function TranscriptPanel({
   totalCount,
   onLoadMore,
 }: TranscriptPanelProps) {
-  const { voiceSettings, voiceModels } = useConfig();
-  const { snapshot } = useCalendar();
+  const { voiceSettings, voiceModels, keyStatus } = useConfig();
+  const { account, snapshot } = useCalendar();
   const { review } = useMeetingReview(meeting.id);
   const audioRef = useRef<HTMLAudioElement>(null);
   const [playhead, setPlayhead] = useState<number | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
+
+  const {
+    directoryContacts,
+    loading: loadingDirectory,
+    searchContacts,
+    searchingContacts,
+    voiceprintSpeakers,
+  } = useSpeakerDirectory(renaming !== null, {
+    accountKey: account,
+    namespaceKey: voiceSettings?.voiceprint_namespace ?? null,
+    voiceAccountKey: buildVoiceAccountKey(voiceSettings?.base_url, keyStatus),
+  });
 
   const finalModelLabel = modelLabel(
     voiceModels?.final,
@@ -110,10 +126,12 @@ export function TranscriptPanel({
       calendarEvents,
       contactName: review.contact_name,
       currentSpeaker: renaming,
+      directoryContacts,
       existingSpeakers: speakersOf(transcripts),
       meLabel: voiceSettings?.me_label,
       selfEmail: snapshot?.account,
       themLabel: voiceSettings?.them_label,
+      voiceprintSpeakers,
       voiceprintSuggestions: review.voiceprint_suggestions,
     });
   }, [
@@ -127,7 +145,9 @@ export function TranscriptPanel({
     snapshot?.account,
     snapshot?.events,
     renaming,
+    directoryContacts,
     transcripts,
+    voiceprintSpeakers,
     voiceSettings?.me_label,
     voiceSettings?.them_label,
   ]);
@@ -247,6 +267,8 @@ export function TranscriptPanel({
       <SpeakerRenameDialog
         speaker={renaming}
         suggestions={speakerSuggestions}
+        loadingDirectory={loadingDirectory || searchingContacts}
+        onQueryChange={searchContacts}
         onClose={() => setRenaming(null)}
         onRename={rename}
       />

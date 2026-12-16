@@ -242,7 +242,13 @@ pub async fn rename_speaker(
             .await
             .map_err(|e| db_error("Failed to rename speaker", e))?;
     if changed > 0 {
-        crate::voiceprints::spawn_on_speaker_renamed(app, meeting_id, to.to_string());
+        let tickets = crate::voiceprints::begin_speaker_rename_tickets(
+            state.db_manager.pool(),
+            &meeting_id,
+            to,
+        )
+        .await;
+        crate::voiceprints::spawn_on_speaker_renamed(app, meeting_id, to.to_string(), tickets);
     }
     Ok(changed)
 }

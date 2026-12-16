@@ -13,6 +13,7 @@
       "infoPlist": {
         "UIBackgroundModes": ["audio"],
         "NSMicrophoneUsageDescription": "Peacockery Meetily records meeting audio for real-time transcription, EN/Traditional Chinese translation, and speaker recognition.",
+        "NSContactsUsageDescription": "Peacockery Meetily reads your contacts when you assign a speaker name so voiceprints stay linked to the right person.",
         "ITSAppUsesNonExemptEncryption": false
       }
     },
@@ -20,10 +21,14 @@
       "package": "studio.peacockery.meetily.mobile",
       "permissions": [
         "RECORD_AUDIO",
+        "READ_CONTACTS",
         "FOREGROUND_SERVICE",
         "FOREGROUND_SERVICE_MICROPHONE",
         "POST_NOTIFICATIONS",
         "WAKE_LOCK"
+      ],
+      "blockedPermissions": [
+        "android.permission.WRITE_CONTACTS"
       ],
       "adaptiveIcon": {
         "backgroundColor": "#0F172A",
@@ -46,6 +51,12 @@
         }
       ],
       "expo-secure-store",
+      [
+        "expo-contacts",
+        {
+          "contactsPermission": "Peacockery Meetily reads your contacts when you assign a speaker name so voiceprints stay linked to the right person."
+        }
+      ],
       "./plugins/withPcmRecorder"
     ],
     "experiments": {

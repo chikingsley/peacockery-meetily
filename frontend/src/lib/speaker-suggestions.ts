@@ -1,9 +1,25 @@
-import type { CalendarEvent, CalendarPerson } from "@/types/voice";
+import type {
+  CalendarEvent,
+  CalendarPerson,
+  OutlookContact,
+  VoiceprintSpeakerItem,
+} from "@/types/voice";
+
+export interface SpeakerContactMetadata {
+  display_name: string;
+  email: string | null;
+  company: string | null;
+  phone: string | null;
+  contact_ref: string | null;
+}
 
 export interface SpeakerSuggestion {
   name: string;
   isMe?: boolean;
   badge?: string;
+  subtitle?: string;
+  searchText?: string;
+  contact?: SpeakerContactMetadata;
 }
 
 export interface VoiceprintHint {
@@ -14,10 +30,14 @@ export interface VoiceprintHint {
 }
 
 export interface SpeakerSuggestionGroups {
-  /** User's own name + meeting respondents / call contact. */
+  /** User's own name + meeting respondents / call contact + voiceprint hints. */
   people: SpeakerSuggestion[];
   /** Other speaker labels already present in the transcript (for merging). */
   transcript: SpeakerSuggestion[];
+  /** Enrolled cloud/local voiceprint speakers across the full gallery. */
+  voiceprints: SpeakerSuggestion[];
+  /** Directory/Outlook contacts available for 1-click linking. */
+  contacts: SpeakerSuggestion[];
 }
 
 export interface SpeakerSuggestionInput {
@@ -30,6 +50,8 @@ export interface SpeakerSuggestionInput {
   contactName?: string | null;
   existingSpeakers?: string[];
   voiceprintSuggestions?: VoiceprintHint[];
+  voiceprintSpeakers?: VoiceprintSpeakerItem[];
+  directoryContacts?: OutlookContact[];
 }
 
 const CREDENTIAL_OR_CORP_SUFFIX =
@@ -242,7 +264,8 @@ function isCalendarSelfDuplicate(
 
 function addParticipantSuggestions(
   input: SpeakerSuggestionInput,
-  tryAdd: (raw: string | null | undefined) => string | null
+  tryAdd: (raw: string | null | undefined) => string | null,
+  seenEmails: Set<string>
 ): SpeakerSuggestion[] {
   const people: SpeakerSuggestion[] = [];
 
@@ -334,6 +357,12 @@ function addParticipantSuggestions(
     const added = tryAdd(cleaned);
 
     if (added) {
+      const email = person.email.trim().toLowerCase();
+
+      if (email) {
+        seenEmails.add(email);
+      }
+
       people.push({ name: added });
     }
   }
@@ -371,12 +400,223 @@ function addTranscriptSuggestions(
   return transcript;
 }
 
-/** Build deduplicated quick-pick speaker rename suggestions grouped by people vs transcript labels. */
+function formatContactSubtitle(
+  company: string | null | undefined,
+  email: string | null | undefined
+): string | undefined {
+  const parts = [company?.trim(), email?.trim()].filter(
+    (part): part is string => Boolean(part)
+  );
+
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+function addVoiceprintSpeakerSuggestions(
+  input: SpeakerSuggestionInput,
+  tryAdd: (raw: string | null | undefined) => string | null,
+  seenEmails: Set<string>
+): SpeakerSuggestion[] {
+  const voiceprints: SpeakerSuggestion[] = [];
+  const normalizedSelfEmail = input.selfEmail?.trim().toLowerCase() ?? "";
+
+  const meIsCustom =
+    Boolean(input.meLabel?.trim()) &&
+    input.meLabel?.trim().toLowerCase() !== "me";
+
+  for (const speaker of input.voiceprintSpeakers ?? []) {
+    if (isGenericSpeakerLabel(speaker.display_name, input.themLabel)) {
+      continue;
+    }
+
+    const emailKey = speaker.email?.trim().toLowerCase() ?? "";
+
+    if (meIsCustom && normalizedSelfEmail && emailKey === normalizedSelfEmail) {
+      continue;
+    }
+
+    const added = tryAdd(speaker.display_name);
+
+    if (!added) {
+      if (emailKey) {
+        seenEmails.add(emailKey);
+      }
+
+      continue;
+    }
+
+    if (emailKey) {
+      seenEmails.add(emailKey);
+    }
+
+    const subtitle = formatContactSubtitle(speaker.company, speaker.email);
+
+    const searchParts = [
+      added,
+      ...speaker.aliases,
+      speaker.company,
+      speaker.email,
+      speaker.phone,
+    ].filter((part): part is string => Boolean(part?.trim()));
+
+    const suggestion: SpeakerSuggestion = { name: added };
+
+    if (speaker.sample_count > 0) {
+      suggestion.badge = `${speaker.sample_count} ${speaker.sample_count === 1 ? "sample" : "samples"}`;
+    }
+
+    if (subtitle) {
+      suggestion.subtitle = subtitle;
+    }
+
+    if (searchParts.length > 1) {
+      suggestion.searchText = searchParts.join(" ");
+    }
+
+    voiceprints.push(suggestion);
+  }
+
+  return voiceprints;
+}
+
+function addDirectoryContactSuggestions(
+  input: SpeakerSuggestionInput,
+  currentKey: string,
+  seen: Set<string>,
+  seenEmails: Set<string>
+): SpeakerSuggestion[] {
+  const contacts: SpeakerSuggestion[] = [];
+  const seenContactRefs = new Set<string>();
+  const normalizedSelfEmail = input.selfEmail?.trim().toLowerCase() ?? "";
+
+  const meIsCustom =
+    Boolean(input.meLabel?.trim()) &&
+    input.meLabel?.trim().toLowerCase() !== "me";
+
+  for (const contact of input.directoryContacts ?? []) {
+    const cleaned = cleanParticipantName(contact.display_name);
+
+    if (!cleaned) {
+      continue;
+    }
+
+    const nameKey = cleaned.toLowerCase();
+
+    if (nameKey === currentKey) {
+      continue;
+    }
+
+    // Email matching is case-insensitive; contact_ref IDs (e.g. Base64 Graph/Outlook IDs) are case-sensitive.
+    const emailKey = contact.email?.trim().toLowerCase() ?? "";
+    const contactRefKey = contact.contact_ref?.trim() ?? "";
+
+    if (meIsCustom && normalizedSelfEmail && emailKey === normalizedSelfEmail) {
+      continue;
+    }
+
+    if (emailKey && seenEmails.has(emailKey)) {
+      continue;
+    }
+
+    if (contactRefKey && seenContactRefs.has(contactRefKey)) {
+      continue;
+    }
+
+    // Never collapse distinct same-name people who have their own email or contact_ref.
+    // Only deduplicate by display name when no stable contact identifier is present.
+    if (!emailKey && !contactRefKey && seen.has(nameKey)) {
+      continue;
+    }
+
+    seen.add(nameKey);
+
+    if (emailKey) {
+      seenEmails.add(emailKey);
+    }
+
+    if (contactRefKey) {
+      seenContactRefs.add(contactRefKey);
+    }
+
+    const subtitle = formatContactSubtitle(contact.company, contact.email);
+
+    const searchParts = [
+      cleaned,
+      contact.display_name,
+      contact.company,
+      contact.email,
+      contact.phone,
+    ].filter((part): part is string => Boolean(part?.trim()));
+
+    const suggestion: SpeakerSuggestion = {
+      contact: {
+        company: contact.company,
+        contact_ref: contact.contact_ref,
+        display_name: cleaned,
+        email: contact.email,
+        phone: contact.phone,
+      },
+      name: cleaned,
+    };
+
+    if (subtitle) {
+      suggestion.subtitle = subtitle;
+    }
+
+    if (searchParts.length > 1) {
+      suggestion.searchText = searchParts.join(" ");
+    }
+
+    contacts.push(suggestion);
+  }
+
+  return contacts;
+}
+
+/** Filter all suggestion groups across name, aliases, company, and email without truncating matches. */
+export function filterSpeakerSuggestions(
+  groups: SpeakerSuggestionGroups,
+  rawQuery: string,
+  currentSpeaker?: string | null
+): SpeakerSuggestionGroups {
+  const trimmed = rawQuery.trim();
+  const currentNorm = currentSpeaker?.trim().toLowerCase() ?? "";
+
+  if (!trimmed || (currentNorm && trimmed.toLowerCase() === currentNorm)) {
+    return groups;
+  }
+
+  const tokens = trimmed
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((token) => token.length > 0);
+
+  if (tokens.length === 0) {
+    return groups;
+  }
+
+  const matches = (item: SpeakerSuggestion): boolean => {
+    const haystack = [item.name, item.subtitle ?? "", item.searchText ?? ""]
+      .join(" ")
+      .toLowerCase();
+
+    return tokens.every((token) => haystack.includes(token));
+  };
+
+  return {
+    contacts: groups.contacts.filter(matches),
+    people: groups.people.filter(matches),
+    transcript: groups.transcript.filter(matches),
+    voiceprints: groups.voiceprints.filter(matches),
+  };
+}
+
+/** Build deduplicated quick-pick speaker rename suggestions across all ranked sources. */
 export function buildSpeakerSuggestions(
   input: SpeakerSuggestionInput
 ): SpeakerSuggestionGroups {
   const currentKey = (input.currentSpeaker?.trim() ?? "").toLowerCase();
   const seen = new Set<string>();
+  const seenEmails = new Set<string>();
 
   const tryAdd = (raw: string | null | undefined): string | null => {
     const trimmed = raw?.trim();
@@ -396,8 +636,21 @@ export function buildSpeakerSuggestions(
     return trimmed;
   };
 
-  const people = addParticipantSuggestions(input, tryAdd);
+  const people = addParticipantSuggestions(input, tryAdd, seenEmails);
   const transcript = addTranscriptSuggestions(input, tryAdd);
 
-  return { people, transcript };
+  const voiceprints = addVoiceprintSpeakerSuggestions(
+    input,
+    tryAdd,
+    seenEmails
+  );
+
+  const contacts = addDirectoryContactSuggestions(
+    input,
+    currentKey,
+    seen,
+    seenEmails
+  );
+
+  return { contacts, people, transcript, voiceprints };
 }

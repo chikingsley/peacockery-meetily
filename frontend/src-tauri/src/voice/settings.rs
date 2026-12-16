@@ -41,6 +41,8 @@ pub struct VoiceSettings {
     pub summary_model: String,
     pub summary_fallback_models: Vec<String>,
     pub auto_summary: bool,
+    #[serde(default)]
+    pub voiceprint_namespace: Option<String>,
 }
 
 fn fallback_enabled() -> bool {
@@ -68,6 +70,7 @@ impl Default for VoiceSettings {
                 "google-gemini-3.1-flash-lite".to_string(),
             ],
             auto_summary: false,
+            voiceprint_namespace: None,
         }
     }
 }
@@ -90,6 +93,17 @@ pub fn is_summary_model(id: &str) -> bool {
 
 fn is_language(value: &str) -> bool {
     value == "auto" || (value.len() == 2 && value.chars().all(|c| c.is_ascii_lowercase()))
+}
+
+pub fn is_valid_voiceprint_namespace(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 impl VoiceSettings {
@@ -155,6 +169,19 @@ impl VoiceSettings {
         }
         if self.me_label == self.them_label {
             return Err("The \"me\" and \"them\" labels must differ".to_string());
+        }
+        self.voiceprint_namespace = self
+            .voiceprint_namespace
+            .take()
+            .map(|ns| ns.trim().to_string())
+            .filter(|ns| !ns.is_empty());
+        if let Some(ns) = self.voiceprint_namespace.as_deref() {
+            if !is_valid_voiceprint_namespace(ns) {
+                return Err(format!(
+                    "voiceprint_namespace must start with a letter or digit and contain 1-64 characters from [a-zA-Z0-9._-], got {:?}",
+                    ns
+                ));
+            }
         }
         Ok(self)
     }
@@ -275,7 +302,8 @@ mod tests {
             json!(["deepseek-deepseek-v4-flash", "google-gemini-3.1-flash-lite"])
         );
         assert_eq!(value["nova_fallback"], true);
-        assert_eq!(value.as_object().unwrap().len(), 15);
+        assert_eq!(value["voiceprint_namespace"], Value::Null);
+        assert_eq!(value.as_object().unwrap().len(), 16);
     }
 
     #[test]
@@ -404,5 +432,24 @@ mod tests {
         assert!(reject(|s| s.language = "english".into()));
         assert!(reject(|s| s.me_label = " ".into()));
         assert!(reject(|s| s.them_label = "Me".into()));
+        assert!(reject(|s| s.voiceprint_namespace = Some("-invalid".into())));
+        assert!(reject(|s| s.voiceprint_namespace = Some("has space".into())));
+        assert!(reject(|s| s.voiceprint_namespace = Some("a".repeat(65))));
+
+        let ns_ok = VoiceSettings {
+            voiceprint_namespace: Some("  team_alpha.1  ".into()),
+            ..VoiceSettings::default()
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!(ns_ok.voiceprint_namespace.as_deref(), Some("team_alpha.1"));
+
+        let ns_blank = VoiceSettings {
+            voiceprint_namespace: Some("   ".into()),
+            ..VoiceSettings::default()
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!(ns_blank.voiceprint_namespace, None);
     }
 }

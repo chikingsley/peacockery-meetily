@@ -1,11 +1,16 @@
+import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 
 import {
   buildRealtimeUrl,
+  computeVoiceOwnerScope,
   CURATED_LIVE_MODELS,
   maskApiKey,
+  MAX_GALLERY_BATCH_SAMPLES,
   redeemActivationCode,
+  sha256Hex,
   VoiceApiClient,
+  VoiceApiError,
   type WebSocketLike,
 } from "./voice-api";
 
@@ -404,5 +409,382 @@ describe("voice-api", () => {
       ["DELETE", "https://voice-lab.peacockery.studio/v1/realtime/sessions/rt_204"],
       ["DELETE", "https://voice-lab.peacockery.studio/v1/realtime/sessions/rt_err"],
     ]);
+  });
+
+  test("calls cloud voiceprint gallery CRUD, delta sync, merge, and gallery_namespace identify/match endpoints", async () => {
+    const calls: { url: string; method?: string; body?: unknown }[] = [];
+    const speakerAlice = {
+      id: "spk_alice",
+      namespace: "team-a",
+      display_name: "Alice Chen",
+      aliases: ["Ali"],
+      email: "alice@example.com",
+      company: "Acme Corp",
+      phone: "+1-555-0101",
+      contact_ref: "contact_1",
+      notes: null,
+      revision: 3,
+      sample_count: 1,
+      speech_seconds: 18.5,
+      created_at: "2026-12-16T00:00:00.000Z",
+      updated_at: "2026-12-16T01:00:00.000Z",
+      deleted_at: null,
+    };
+
+    const mockFetch: typeof fetch = (async (input, init) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url, method: init?.method, body });
+
+      if (url.includes("/v1/voiceprints/gallery")) {
+        return new Response(
+          JSON.stringify({
+            namespace: "team-a",
+            server_time: "2026-12-16T02:00:00.000Z",
+            cursor_revision: 5,
+            has_more: true,
+            next_revision: 5,
+            speaker_count: 1,
+            sample_count: 1,
+            speakers: [speakerAlice],
+            samples: [
+              {
+                id: "vps_1",
+                speaker_id: "spk_alice",
+                speaker_name: "Alice Chen",
+                namespace: "team-a",
+                model: "wespeaker-samresnet100-vb2",
+                source_id: "mtg_1",
+                source_kind: "mobile_meeting",
+                speaker_label: "Speaker 1",
+                speech_seconds: 18.5,
+                revision: 5,
+                embedding: [1, 0, 0, 0],
+                created_at: "2026-12-16T00:00:00.000Z",
+                updated_at: "2026-12-16T01:00:00.000Z",
+                deleted_at: null,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/v1/voiceprints/speakers") && init?.method === "POST") {
+        return new Response(JSON.stringify(speakerAlice), { status: 201 });
+      }
+      if (
+        url.endsWith("/v1/voiceprints/speakers/spk_conflict") &&
+        init?.method === "PATCH"
+      ) {
+        return new Response(
+          JSON.stringify({
+            error: "a live speaker with name 'Alice Chen' already exists",
+          }),
+          { status: 409 }
+        );
+      }
+      if (
+        url.endsWith("/v1/voiceprints/speakers/spk_alice") &&
+        init?.method === "PATCH"
+      ) {
+        return new Response(
+          JSON.stringify({ ...speakerAlice, display_name: "Alice C." }),
+          { status: 200 }
+        );
+      }
+      if (
+        url.endsWith("/v1/voiceprints/speakers/spk_alice/merge") &&
+        init?.method === "POST"
+      ) {
+        return new Response(
+          JSON.stringify({
+            merged_source_speaker_id: "spk_dup",
+            moved_sample_count: 2,
+            superseded_sample_count: 0,
+            speaker: { ...speakerAlice, sample_count: 3 },
+          }),
+          { status: 200 }
+        );
+      }
+      if (
+        url.endsWith("/v1/voiceprints/speakers/spk_dup") &&
+        init?.method === "DELETE"
+      ) {
+        return new Response(
+          JSON.stringify({ deleted: true, speaker_id: "spk_dup" }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/v1/voiceprints/samples") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            namespace: "team-a",
+            created_speaker_count: 0,
+            upserted_count: 1,
+            speakers: [speakerAlice],
+            samples: [
+              {
+                id: "vps_2",
+                speaker_id: "spk_alice",
+                speaker_name: "Alice Chen",
+                namespace: "team-a",
+                model: "wespeaker-samresnet100-vb2",
+                source_id: "mtg_2",
+                source_kind: "mobile_meeting",
+                speaker_label: "Speaker 1",
+                speech_seconds: 12.0,
+                revision: 6,
+                embedding: [1, 0, 0, 0],
+                created_at: "2026-12-16T02:00:00.000Z",
+                updated_at: "2026-12-16T02:00:00.000Z",
+                deleted_at: null,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (
+        url.endsWith("/v1/voiceprints/samples/vps_2") &&
+        init?.method === "DELETE"
+      ) {
+        return new Response(
+          JSON.stringify({ deleted: true, sample_id: "vps_2" }),
+          { status: 200 }
+        );
+      }
+      if (
+        url.endsWith("/v1/voiceprints/identify") ||
+        url.endsWith("/v1/voiceprints/match")
+      ) {
+        return new Response(
+          JSON.stringify({
+            model: "wespeaker-samresnet100-vb2",
+            embedding_dim: 256,
+            processing_s: 0.15,
+            speakers: [
+              {
+                speaker: "Speaker 1",
+                matched_label: "Alice Chen",
+                matched_id: "spk_alice",
+                score: 0.81,
+                margin: 0.25,
+                tier: "auto",
+                candidates: [{ id: "spk_alice", label: "Alice Chen", score: 0.81 }],
+                speech_seconds: 12.0,
+                windows_used: 4,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+    }) as typeof fetch;
+
+    const client = new VoiceApiClient({
+      baseUrl: "https://voice-lab.peacockery.studio",
+      apiKey: "pv_lab_secret_test_key",
+      fetchImpl: mockFetch,
+    });
+
+    const gallery = await client.getVoiceprintGallery({
+      namespace: "team-a",
+      model: "wespeaker-samresnet100-vb2",
+      since: "2026-12-16T00:00:00.000Z",
+      sinceRevision: 0,
+      limit: 50,
+      includeEmbeddings: true,
+      includeDeleted: true,
+    });
+    expect(gallery.namespace).toBe("team-a");
+    expect(gallery.cursor_revision).toBe(5);
+    expect(gallery.has_more).toBe(true);
+    expect(gallery.next_revision).toBe(5);
+    expect(gallery.speakers[0]?.display_name).toBe("Alice Chen");
+    expect(gallery.speakers[0]?.revision).toBe(3);
+    expect(gallery.samples[0]?.revision).toBe(5);
+    expect(calls[0]?.url).toBe(
+      "https://voice-lab.peacockery.studio/v1/voiceprints/gallery?namespace=team-a&model=wespeaker-samresnet100-vb2&since=2026-12-16T00%3A00%3A00.000Z&since_revision=0&limit=50&include_embeddings=true&include_deleted=true"
+    );
+
+    const created = await client.upsertVoiceprintSpeaker({
+      namespace: "team-a",
+      display_name: "Alice Chen",
+      email: "alice@example.com",
+      company: "Acme Corp",
+    });
+    expect(created.id).toBe("spk_alice");
+
+    const patched = await client.updateVoiceprintSpeaker("spk_alice", {
+      display_name: "Alice C.",
+      expected_revision: 3,
+    });
+    expect(patched.display_name).toBe("Alice C.");
+    expect(
+      calls.find(
+        (c) =>
+          c.url.endsWith("/v1/voiceprints/speakers/spk_alice") &&
+          c.method === "PATCH"
+      )?.body
+    ).toEqual({
+      display_name: "Alice C.",
+      expected_revision: 3,
+    });
+
+    try {
+      await client.updateVoiceprintSpeaker("spk_conflict", {
+        display_name: "Alice Chen",
+      });
+      throw new Error("Expected 409 error");
+    } catch (err) {
+      expect(err).toBeInstanceOf(VoiceApiError);
+      expect((err as VoiceApiError).status).toBe(409);
+    }
+
+    const merged = await client.mergeVoiceprintSpeaker("spk_alice", "spk_dup");
+    expect(merged.moved_sample_count).toBe(2);
+    expect(calls.find((c) => c.url.endsWith("/merge"))?.body).toEqual({
+      source_speaker_id: "spk_dup",
+    });
+
+    const delSpeaker = await client.deleteVoiceprintSpeaker("spk_dup");
+    expect(delSpeaker).toEqual({ deleted: true, speaker_id: "spk_dup" });
+
+    const upsertedSamples = await client.upsertVoiceprintSamples({
+      namespace: "team-a",
+      include_embeddings: true,
+      samples: [
+        {
+          source_id: "mtg_2",
+          source_kind: "mobile_meeting",
+          speaker_label: "Speaker 1",
+          speaker_name: "Alice Chen",
+          audio_base64: "AAAA",
+        },
+      ],
+    });
+    expect(upsertedSamples.upserted_count).toBe(1);
+    expect(upsertedSamples.samples[0]?.id).toBe("vps_2");
+
+    const delSample = await client.deleteVoiceprintSample("vps_2");
+    expect(delSample).toEqual({ deleted: true, sample_id: "vps_2" });
+
+    // Identify & match using gallery_namespace without inline voiceprints
+    const idResp = await client.identifyVoiceprints({
+      audio_base64: "AAAA",
+      gallery_namespace: "team-a",
+      gallery_model: "wespeaker-samresnet100-vb2",
+    });
+    expect(idResp.speakers[0]?.matched_label).toBe("Alice Chen");
+    const identifyCall = calls.find((c) => c.url.endsWith("/v1/voiceprints/identify"));
+    expect(identifyCall?.body).toEqual({
+      audio_base64: "AAAA",
+      gallery_namespace: "team-a",
+      gallery_model: "wespeaker-samresnet100-vb2",
+    });
+
+    const matchResp = await client.matchVoiceprints({
+      gallery_namespace: "team-a",
+      speakers: [{ speaker: "Speaker 1", embedding: [1, 0, 0, 0] }],
+    });
+    expect(matchResp.speakers[0]?.matched_id).toBe("spk_alice");
+    const matchCall = calls.find((c) => c.url.endsWith("/v1/voiceprints/match"));
+    expect(matchCall?.body).toEqual({
+      gallery_namespace: "team-a",
+      speakers: [{ speaker: "Speaker 1", embedding: [1, 0, 0, 0] }],
+    });
+  });
+
+  test("computes RFC/FIPS SHA-256 ownerScope fingerprint bound to baseUrl + apiKey without exposing key", () => {
+    expect(MAX_GALLERY_BATCH_SAMPLES).toBe(100);
+
+    for (const sample of [
+      "",
+      "abc",
+      "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+      "hello 世界 🎙️",
+    ]) {
+      const expected = createHash("sha256").update(sample, "utf8").digest("hex");
+      expect(sha256Hex(sample)).toBe(expected);
+    }
+
+    const scopeA1 = computeVoiceOwnerScope(
+      "https://voice-lab.peacockery.studio/",
+      "pv_lab_secret_key_alpha"
+    );
+    const scopeA2 = computeVoiceOwnerScope(
+      "https://voice-lab.peacockery.studio",
+      "  pv_lab_secret_key_alpha  "
+    );
+    const scopeB = computeVoiceOwnerScope(
+      "https://voice-lab.peacockery.studio",
+      "pv_lab_secret_key_beta"
+    );
+    const scopeProd = computeVoiceOwnerScope(
+      "https://voice.peacockery.studio",
+      "pv_lab_secret_key_alpha"
+    );
+
+    expect(scopeA1).toBe(scopeA2);
+    expect(scopeA1).not.toBe(scopeB);
+    expect(scopeA1).not.toBe(scopeProd);
+    expect(scopeA1).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(scopeA1).not.toContain("pv_lab_secret_key_alpha");
+
+    const client = new VoiceApiClient({
+      baseUrl: "https://voice-lab.peacockery.studio/",
+      apiKey: "pv_lab_secret_key_alpha",
+    });
+    expect(client.ownerScope).toBe(scopeA1);
+  });
+
+  test("serializes page_token and validates bounds on getVoiceprintGallery", async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch: typeof fetch = (async (input) => {
+      requestedUrls.push(String(input));
+      return new Response(
+        JSON.stringify({
+          namespace: "team-a",
+          server_time: "2026-12-16T05:00:00.000Z",
+          snapshot_revision: 12,
+          cursor_revision: 0,
+          has_more: true,
+          next_page_token: "payload.sig",
+          next_revision: null,
+          speaker_count: 0,
+          sample_count: 0,
+          speakers: [],
+          samples: [],
+        }),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    const client = new VoiceApiClient({
+      baseUrl: "https://voice-lab.peacockery.studio",
+      apiKey: "pv_lab_test_key",
+      fetchImpl: mockFetch,
+    });
+
+    const resp = await client.getVoiceprintGallery({
+      namespace: "team-a",
+      sinceRevision: 4,
+      pageToken: "tok_abc.sig123",
+      limit: 50,
+      includeEmbeddings: true,
+      includeDeleted: true,
+    });
+    expect(resp.snapshot_revision).toBe(12);
+    expect(resp.next_page_token).toBe("payload.sig");
+    expect(requestedUrls[0]).toContain("since_revision=4");
+    expect(requestedUrls[0]).toContain("page_token=tok_abc.sig123");
+
+    expect(() =>
+      client.getVoiceprintGallery({ pageToken: "   " })
+    ).toThrow(VoiceApiError);
+    expect(() =>
+      client.getVoiceprintGallery({ pageToken: "x".repeat(2049) })
+    ).toThrow(VoiceApiError);
   });
 });

@@ -6,8 +6,10 @@ import {
   buildSpeakerGallery,
   canonicalPersonName,
   cosineSimilarity,
+  DEFAULT_VOICEPRINT_NAMESPACE,
   isGenericSpeakerLabel,
   isUsableSpeechTurn,
+  isValidVoiceprintNamespace,
   l2Normalize,
   LIVE_MID_PROBE_SPEECH_S,
   LIVE_REPROBE_SPEECH_S,
@@ -42,32 +44,37 @@ describe("voiceprint-policy", () => {
     expect(liveProbeTier(45.0, 30)).toBe(0);
   });
 
-  test("filters non-speech turns and canonicalizes person names", () => {
+  test("filters non-speech turns and canonicalizes person names generically with configurable self-aliases", () => {
     expect(isUsableSpeechTurn("[laughter]", 4.0)).toBe(false);
     expect(isUsableSpeechTurn("hello", 10.0)).toBe(false);
     expect(isUsableSpeechTurn("We need the quote by Friday.", 4.0)).toBe(true);
     expect(isGenericSpeakerLabel("Speaker 1")).toBe(true);
-    expect(isGenericSpeakerLabel("Chi Ejimofor")).toBe(false);
-    expect(canonicalPersonName("Luke Lee (CicaHuntek)")).toBe("Luke Lee");
-    expect(canonicalPersonName("Chi", "Chi Ejimofor")).toBe("Chi Ejimofor");
-    expect(canonicalPersonName("Chi Ejimofor", "Chi")).toBe("Chi Ejimofor");
-    expect(canonicalPersonName("Chibuzor Ejimofor", "Chi")).toBe(
-      "Chi Ejimofor"
-    );
+    expect(isGenericSpeakerLabel("Alex Rivera")).toBe(false);
+    expect(canonicalPersonName("Alex Rivera")).toBe("Alex Rivera");
+    expect(canonicalPersonName("  Alex   Rivera  ")).toBe("Alex Rivera");
+    expect(canonicalPersonName("Alex", "Alex Rivera")).toBe("Alex Rivera");
     expect(
-      canonicalPersonName("Chibuzor Ejimofor (Cicahuntek)", "Chi")
-    ).toBe("Chi Ejimofor");
-    expect(canonicalPersonName("Chi Ejimofor", "Me")).toBe("Chi Ejimofor");
-    expect(canonicalPersonName("Chi Ejimofor", null)).toBe("Chi Ejimofor");
-    expect(canonicalPersonName("Chibuzor Ejimofor", null)).toBe("Chi Ejimofor");
-    expect(canonicalPersonName("Chi", "Me")).toBe("Chi Ejimofor");
-    expect(canonicalPersonName("Chi", null)).toBe("Chi Ejimofor");
-    expect(canonicalPersonName("Chibuzor", null)).toBe("Chi Ejimofor");
-    expect(canonicalPersonName("Simon", "Me")).toBe("Chi Ejimofor");
-    expect(canonicalPersonName("Simon Peacocks", null)).toBe("Chi Ejimofor");
-    expect(canonicalPersonName("Archie Chen", "Chi")).toBe("Archie Chen");
-    expect(canonicalPersonName("Chi", "Archie Chen")).toBe("Chi Ejimofor");
+      canonicalPersonName("A. Rivera", {
+        selfCanonical: "Alex Rivera",
+        selfAliases: ["Al", "A. Rivera"],
+      })
+    ).toBe("Alex Rivera");
+    expect(
+      canonicalPersonName("al", {
+        selfCanonical: "Alex Rivera",
+        selfAliases: ["Al", "A. Rivera"],
+      })
+    ).toBe("Alex Rivera");
+    expect(canonicalPersonName("Jordan Kim", "Alex Rivera")).toBe("Jordan Kim");
+    expect(canonicalPersonName("Alex Rivera", "Me")).toBe("Alex Rivera");
+    expect(canonicalPersonName("Speaker 2", "Alex Rivera")).toBeNull();
     expect(canonicalPersonName("Voicemail")).toBeNull();
+    expect(canonicalPersonName("Automated Operator")).toBeNull();
+    expect(DEFAULT_VOICEPRINT_NAMESPACE).toBe("default");
+    expect(isValidVoiceprintNamespace("default")).toBe(true);
+    expect(isValidVoiceprintNamespace("team-alpha_1.prod")).toBe(true);
+    expect(isValidVoiceprintNamespace("-bad")).toBe(false);
+    expect(isValidVoiceprintNamespace("bad space")).toBe(false);
   });
 
   test("removes speaker overlaps and strides long segments cleanly", () => {

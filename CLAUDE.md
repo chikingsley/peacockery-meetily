@@ -43,6 +43,8 @@ scripts/install-cica.sh
 - Model ids come from the curated lists in `crates/peacockery-voice/src/catalog.rs` (desktop) and `packages/shared/src/voice-api.ts` (mobile/shared). Live diarization is enabled on Scribe v3, Deepgram Nova-3, Voxtral Mini Realtime 3, Cohere Transcribe 2 Nano (`cohere-transcribe-nano`), and Cohere Transcribe 2.0 (`cohere-transcribe`).
 - Realtime audio is sent continuously, silence included; never gate it with a VAD.
 - Recorded audio from real calls stays out of the repository.
+- Zero new loose `.mjs` glue scripts: write tooling and helpers in strict TypeScript, Rust, Python (`uv` + `ty`), or Go.
+- Keep `peacockery-meetily` generic and releasable: never add new tenant/company-specific hardcoding (`cica`, `cicahuntek`, `ssh cica`, `trello`, or personal aliases) to product code (`crates/`, `frontend/`, `packages/shared/`, `apps/mobile/`).
 - The app's log on CICA: `ssh cica`, then
   `%LOCALAPPDATA%\studio.peacockery.meetily\logs\peacockery-meetily.log`.
 - An ssh session on CICA is not the desktop session: Credential Manager and audio devices only

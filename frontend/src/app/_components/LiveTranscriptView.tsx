@@ -7,6 +7,10 @@ import { SpeakerChip } from "@/components/SpeakerChip";
 import { useCalendar } from "@/contexts/CalendarContext";
 import { useConfig } from "@/contexts/ConfigContext";
 import {
+  buildVoiceAccountKey,
+  useSpeakerDirectory,
+} from "@/hooks/useSpeakerDirectory";
+import {
   buildSpeakerSuggestions,
   calendarEventsForMeeting,
 } from "@/lib/speaker-suggestions";
@@ -74,10 +78,23 @@ export const LiveTranscriptView = memo(
     isStopping,
     liveEnabled,
   }: LiveTranscriptViewProps) => {
-    const { now, snapshot } = useCalendar();
-    const { voiceSettings } = useConfig();
+    const { account, now, snapshot } = useCalendar();
+    const { voiceSettings, keyStatus } = useConfig();
 
     const [renaming, setRenaming] = useState<string | null>(null);
+
+    const {
+      directoryContacts,
+      loading: loadingDirectory,
+      searchContacts,
+      searchingContacts,
+      voiceprintSpeakers,
+    } = useSpeakerDirectory(renaming !== null, {
+      accountKey: account,
+      namespaceKey: voiceSettings?.voiceprint_namespace ?? null,
+      voiceAccountKey: buildVoiceAccountKey(voiceSettings?.base_url, keyStatus),
+    });
+
     const empty = lines.length === 0 && interims.length === 0;
 
     const calendarEvents = useMemo(
@@ -114,19 +131,23 @@ export const LiveTranscriptView = memo(
           calendarEvents,
           contactName: review.contact_name,
           currentSpeaker: renaming,
+          directoryContacts,
           existingSpeakers,
           meLabel: voiceSettings?.me_label,
           selfEmail: snapshot?.account,
           themLabel: voiceSettings?.them_label,
+          voiceprintSpeakers,
           voiceprintSuggestions: review.voiceprint_suggestions,
         }),
       [
         calendarEvents,
+        directoryContacts,
         review.contact_name,
         review.voiceprint_suggestions,
         renaming,
         existingSpeakers,
         snapshot?.account,
+        voiceprintSpeakers,
         voiceSettings?.me_label,
         voiceSettings?.them_label,
       ]
@@ -137,6 +158,8 @@ export const LiveTranscriptView = memo(
         <SpeakerRenameDialog
           speaker={renaming}
           suggestions={speakerSuggestions}
+          loadingDirectory={loadingDirectory || searchingContacts}
+          onQueryChange={searchContacts}
           onClose={() => setRenaming(null)}
           onRename={async (from, to) => {
             if (!meetingId) {

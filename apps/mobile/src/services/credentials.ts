@@ -2,7 +2,9 @@ import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 import {
   DEFAULT_VOICE_BASE_URL,
+  DEFAULT_VOICEPRINT_NAMESPACE,
   isCaptionTranslationMode,
+  isValidVoiceprintNamespace,
   maskApiKey,
   redeemActivationCode,
   VoiceApiClient,
@@ -25,6 +27,7 @@ export interface MobileSettings {
   captionTranslationMode: CaptionTranslationMode;
   translateLiveInterim: boolean;
   meLabel: string;
+  voiceprintNamespace: string;
 }
 
 export const DEFAULT_MOBILE_SETTINGS: MobileSettings = {
@@ -37,6 +40,7 @@ export const DEFAULT_MOBILE_SETTINGS: MobileSettings = {
   captionTranslationMode: "both",
   translateLiveInterim: true,
   meLabel: "Me",
+  voiceprintNamespace: DEFAULT_VOICEPRINT_NAMESPACE,
 };
 
 function generateUuidV4(): string {
@@ -141,6 +145,7 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
     captionMode,
     translateLiveInterim,
     meLabel,
+    storedNamespace,
   ] = await Promise.all([
     getSetting("base_url"),
     getSetting("recipient"),
@@ -151,11 +156,25 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
     getSetting("caption_translation_mode"),
     getSetting("translate_live_interim"),
     getSetting("me_label"),
+    getSetting("voiceprint_namespace"),
   ]);
 
   const seedRecipient = seed.recipient?.trim() || null;
   if (!meLabel && seedRecipient) {
     await setSetting("me_label", seedRecipient);
+  }
+
+  const rawSeedNamespace = seed.voiceprints?.namespace?.trim() || null;
+  const seedNamespace =
+    rawSeedNamespace && isValidVoiceprintNamespace(rawSeedNamespace)
+      ? rawSeedNamespace
+      : null;
+  const validStoredNamespace =
+    storedNamespace && isValidVoiceprintNamespace(storedNamespace)
+      ? storedNamespace.trim()
+      : null;
+  if (!validStoredNamespace && seedNamespace) {
+    await setSetting("voiceprint_namespace", seedNamespace);
   }
 
   return {
@@ -176,6 +195,10 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
         ? DEFAULT_MOBILE_SETTINGS.translateLiveInterim
         : translateLiveInterim === "true",
     meLabel: meLabel || seedRecipient || DEFAULT_MOBILE_SETTINGS.meLabel,
+    voiceprintNamespace:
+      validStoredNamespace ||
+      seedNamespace ||
+      DEFAULT_MOBILE_SETTINGS.voiceprintNamespace,
   };
 }
 
@@ -213,6 +236,14 @@ export async function saveMobileSettingsPatch(
   }
   if (patch.meLabel !== undefined) {
     writes.push(setSetting("me_label", patch.meLabel));
+  }
+  if (patch.voiceprintNamespace !== undefined) {
+    const trimmed = patch.voiceprintNamespace.trim();
+    const nextNamespace =
+      trimmed && isValidVoiceprintNamespace(trimmed)
+        ? trimmed
+        : DEFAULT_VOICEPRINT_NAMESPACE;
+    writes.push(setSetting("voiceprint_namespace", nextNamespace));
   }
   await Promise.all(writes);
   return loadMobileSettings();

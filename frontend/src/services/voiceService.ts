@@ -15,10 +15,12 @@ import type {
   AudioDevice,
   CalendarEvent,
   CalendarSnapshot,
+  CloudSpeaker,
   RecordingMode,
   AudioFileInfo,
   AudioLevels,
   ConnectionTestResult,
+  DeleteVoiceprintSpeakerResponse,
   DiscardRecordingResult,
   FinalTranscriptStatus,
   FinalTranscriptStatusResult,
@@ -32,12 +34,14 @@ import type {
   MeetingMetadata,
   MeetingTitleUpdatedEvent,
   MeetingTranscriptsPage,
+  MergeVoiceprintSpeakerResponse,
   MicDeviceSwitchedEvent,
   MicIsolationPreference,
   MicIsolationState,
   MicRecoveryExhaustedEvent,
   MicSwapFailedEvent,
   OutlookConnection,
+  OutlookContactsSearchResult,
   ProcessTranscriptResult,
   PublicationStatus,
   RecordingAudioEvent,
@@ -57,8 +61,13 @@ import type {
   TranscriptSearchResult,
   TranscriptSourceQuery,
   TranscriptUpdate,
+  UpdateVoiceprintSpeakerPatch,
+  UpsertVoiceprintSpeakerInput,
   VoiceModels,
   VoiceSettings,
+  VoiceprintSpeakerItem,
+  VoiceprintStatus,
+  VoiceprintSyncSummary,
 } from "@/types/voice";
 
 /** Bound the start call so a hung native start settles into an error instead of a spinner. */
@@ -205,6 +214,10 @@ export const voiceService = {
   disconnectOutlook: () => invoke<void>("outlook_disconnect"),
   selectOutlookCalendar: (calendar: string) =>
     invoke<void>("outlook_select", { calendar }),
+  searchOutlookContacts: (query?: string) =>
+    invoke<OutlookContactsSearchResult>("search_outlook_contacts", {
+      query: query ?? null,
+    }),
 
   checkAppUpdate: () => invoke<AppUpdateRelease | null>("check_app_update"),
   installAppUpdate: (
@@ -290,39 +303,36 @@ export const voiceService = {
     }>("meeting_review", { meetingId }),
   renameSpeaker: (meetingId: string, from: string, to: string) =>
     invoke<number>("rename_speaker", { from, meetingId, to }),
-  voiceprintStatus: () =>
-    invoke<{
-      model: string;
-      total_samples: number;
-      local_speakers: number;
-      synced_speakers: number;
-      synced_samples: number;
-      synced_updated_at: string | null;
-      enrolled_speakers: {
-        name: string;
-        meetings: number;
-        total_speech_seconds: number;
-      }[];
-    }>("voiceprint_status"),
-  backfillVoiceprints: () =>
-    invoke<{
-      model: string;
-      total_samples: number;
-      local_speakers: number;
-      synced_speakers: number;
-      synced_samples: number;
-      synced_updated_at: string | null;
-      enrolled_speakers: {
-        name: string;
-        meetings: number;
-        total_speech_seconds: number;
-      }[];
-    }>("backfill_voiceprints"),
+  voiceprintStatus: () => invoke<VoiceprintStatus>("voiceprint_status"),
+  backfillVoiceprints: () => invoke<VoiceprintStatus>("backfill_voiceprints"),
   identifyMeetingSpeakers: (meetingId: string, source?: "live" | "final") =>
     invoke<{ auto_named: number; suggested: number }>(
       "identify_meeting_speakers",
       { meetingId, source: source ?? null }
     ),
+  syncVoiceprintGallery: (forceFull = false) =>
+    invoke<VoiceprintSyncSummary>("sync_voiceprint_gallery", { forceFull }),
+  listVoiceprintSpeakers: () =>
+    invoke<VoiceprintSpeakerItem[]>("list_voiceprint_speakers"),
+  upsertVoiceprintSpeaker: (input: UpsertVoiceprintSpeakerInput) =>
+    invoke<CloudSpeaker>("upsert_voiceprint_speaker", { input }),
+  updateVoiceprintSpeaker: (
+    speakerId: string,
+    patch: UpdateVoiceprintSpeakerPatch
+  ) =>
+    invoke<CloudSpeaker>("update_voiceprint_speaker", {
+      patch,
+      speakerId,
+    }),
+  mergeVoiceprintSpeaker: (targetSpeakerId: string, sourceSpeakerId: string) =>
+    invoke<MergeVoiceprintSpeakerResponse>("merge_voiceprint_speaker", {
+      sourceSpeakerId,
+      targetSpeakerId,
+    }),
+  deleteVoiceprintSpeaker: (speakerId: string) =>
+    invoke<DeleteVoiceprintSpeakerResponse>("delete_voiceprint_speaker", {
+      speakerId,
+    }),
   startFinalTranscript: (meetingId: string, model?: string | null) =>
     invoke<void>("start_final_transcript", { meetingId, model: model ?? null }),
   getFinalTranscriptStatus: (meetingId: string) =>

@@ -49,6 +49,7 @@ export interface StopLiveRecordingResult {
 export interface DiscardLiveRecordingResult {
   remoteConfirmed: boolean;
   pendingSessionIds: string[];
+  failedCloudSampleIds?: string[];
 }
 
 export interface LiveRecorderCallbacks {
@@ -109,6 +110,10 @@ export interface LiveRecorderDeps {
     meetingId: string,
     texts?: readonly string[]
   ) => void;
+  cleanupDiscardedVoiceprints?: (
+    meetingId: string,
+    client: VoiceApiClient | null
+  ) => Promise<unknown>;
   identifyMeetingSpeakers: (params: {
     client: VoiceApiClient;
     meetingId: string;
@@ -618,7 +623,9 @@ export class LiveRecordingControllerCore {
     }
   }
 
-  async discard(): Promise<DiscardLiveRecordingResult> {
+  async discard(
+    clientOverride?: VoiceApiClient | null
+  ): Promise<DiscardLiveRecordingResult> {
     if (!this.isRunning || !this.meetingId) {
       return { remoteConfirmed: true, pendingSessionIds: [] };
     }
@@ -634,7 +641,7 @@ export class LiveRecordingControllerCore {
     const wsSentAudio =
       this.activeWsSentAudio || Boolean(wsConn && wsConn.bytesSent() > 0);
     const hadPriorUnidentifiedRemoteSession = this.hasUnidentifiedRemoteSession;
-    const client = this.client;
+    const client = clientOverride ?? this.client;
     const pendingDbWrites = this.dbWriteChain;
     const trackedSessionIds = new Set(this.serverSessionIds);
     const activeSessionId = this.activeServerSessionId;
@@ -738,9 +745,44 @@ export class LiveRecordingControllerCore {
       return { remoteConfirmed, pendingSessionIds };
     })();
 
-    // 3. Local SQLite cleanup (drains pending transcript writes before deleting row).
+    // 3. Local SQLite + voiceprint cleanup (drains pending transcript writes,
+    //    deletes any pending enrollment intents and any cloud voiceprint samples
+    //    for this meeting, then deletes the meeting row).
+    const failedCloudSampleIds: string[] = [];
+    let voiceprintCleanupErrored = false;
     const dbCleanupPromise = (async () => {
       await pendingDbWrites;
+      if (this.deps.cleanupDiscardedVoiceprints) {
+        try {
+          const vpCleanup = await this.deps.cleanupDiscardedVoiceprints(
+            meetingId,
+            client
+          );
+          if (
+            vpCleanup &&
+            typeof vpCleanup === "object" &&
+            "failedCloudSampleIds" in vpCleanup &&
+            Array.isArray(
+              (vpCleanup as { failedCloudSampleIds?: unknown })
+                .failedCloudSampleIds
+            )
+          ) {
+            for (const rawId of (
+              vpCleanup as { failedCloudSampleIds: unknown[] }
+            ).failedCloudSampleIds) {
+              if (typeof rawId === "string" && rawId.trim().length > 0) {
+                failedCloudSampleIds.push(rawId.trim());
+              }
+            }
+          }
+        } catch (err) {
+          voiceprintCleanupErrored = true;
+          const detail = err instanceof Error ? err.message : String(err);
+          localErrors.push(
+            `Failed to clean up discarded meeting voiceprints: ${detail}`
+          );
+        }
+      }
       try {
         await this.deps.deleteMeeting(meetingId);
       } catch (err) {
@@ -749,7 +791,7 @@ export class LiveRecordingControllerCore {
       }
     })();
 
-    const [, remoteResult] = await Promise.all([
+    const [, sessionRemoteResult] = await Promise.all([
       releasePromise,
       remoteDiscardPromise,
       dbCleanupPromise,
@@ -759,19 +801,42 @@ export class LiveRecordingControllerCore {
       this.recorderReleasePromise = null;
     }
 
-    let remoteWarning: string | null = null;
-    if (!remoteResult.remoteConfirmed) {
+    const remoteConfirmed =
+      sessionRemoteResult.remoteConfirmed &&
+      failedCloudSampleIds.length === 0 &&
+      !voiceprintCleanupErrored;
+    const remoteResult: DiscardLiveRecordingResult = {
+      remoteConfirmed,
+      pendingSessionIds: sessionRemoteResult.pendingSessionIds,
+      ...(failedCloudSampleIds.length > 0 ? { failedCloudSampleIds } : {}),
+    };
+
+    const warningParts: string[] = [];
+    if (!sessionRemoteResult.remoteConfirmed) {
       if (hadPriorUnidentifiedRemoteSession) {
-        remoteWarning =
-          remoteResult.pendingSessionIds.length > 0
-            ? `Remote cleanup could not be confirmed for an earlier connection (pending: ${remoteResult.pendingSessionIds.join(", ")})`
-            : "Remote cleanup could not be confirmed for an earlier connection";
+        warningParts.push(
+          sessionRemoteResult.pendingSessionIds.length > 0
+            ? `Remote cleanup could not be confirmed for an earlier connection (pending: ${sessionRemoteResult.pendingSessionIds.join(", ")})`
+            : "Remote cleanup could not be confirmed for an earlier connection"
+        );
       } else {
-        remoteWarning =
-          remoteResult.pendingSessionIds.length > 0
-            ? `Remote session cleanup unconfirmed for: ${remoteResult.pendingSessionIds.join(", ")}`
-            : "Remote session discard was not confirmed by server.";
+        warningParts.push(
+          sessionRemoteResult.pendingSessionIds.length > 0
+            ? `Remote session cleanup unconfirmed for: ${sessionRemoteResult.pendingSessionIds.join(", ")}`
+            : "Remote session discard was not confirmed by server."
+        );
       }
+    }
+    if (failedCloudSampleIds.length > 0) {
+      warningParts.push(
+        `Remote voiceprint sample cleanup pending retry for: ${failedCloudSampleIds.join(", ")}`
+      );
+    } else if (voiceprintCleanupErrored) {
+      warningParts.push("Remote voiceprint cleanup could not be confirmed.");
+    }
+    const remoteWarning: string | null =
+      warningParts.length > 0 ? warningParts.join(" ") : null;
+    if (remoteWarning) {
       console.warn(`[MeetilyLive] ${remoteWarning}`);
     }
 
@@ -1303,6 +1368,7 @@ export class LiveRecordingControllerCore {
           meeting_id: this.meetingId,
           source: "live",
           speaker: resolvedSpeaker,
+          raw_speaker: upd.speaker,
           transcript: upd.text,
           timestamp: formatLocalWallClock(),
           audio_start_time: upd.start,

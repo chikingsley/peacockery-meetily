@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useConfig } from "@/contexts/ConfigContext";
+import { invalidateVoiceprintSpeakersCache } from "@/hooks/useSpeakerDirectory";
 import { errorMessage, voiceService } from "@/services/voiceService";
 
 export function ActivationForm({ onActivated }: { onActivated?: () => void }) {
@@ -23,6 +24,7 @@ export function ActivationForm({ onActivated }: { onActivated?: () => void }) {
     try {
       const recipient = await voiceService.activateAccess(code);
 
+      invalidateVoiceprintSpeakersCache();
       await reloadVoiceSettings();
       await refreshKeyStatus();
       await refreshVoiceModels();

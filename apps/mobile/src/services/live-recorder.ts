@@ -22,7 +22,10 @@ import {
   clearLiveTranslationsForMeeting,
   prefetchCommittedLine,
 } from "./translations";
-import { identifyMeetingSpeakers } from "./voiceprints";
+import {
+  cleanupDiscardedMeetingVoiceprints,
+  identifyMeetingSpeakers,
+} from "./voiceprints";
 
 export {
   FRAME_DURATION_SECONDS,
@@ -63,6 +66,7 @@ function defaultExpoDeps(): LiveRecorderDeps {
     insertTranscriptRow,
     prefetchCommittedLine,
     clearLiveTranslationsForMeeting,
+    cleanupDiscardedVoiceprints: cleanupDiscardedMeetingVoiceprints,
     identifyMeetingSpeakers,
   };
 }

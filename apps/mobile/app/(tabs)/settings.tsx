@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -18,9 +18,13 @@ import { Ionicons } from "@expo/vector-icons";
 import {
   CAPTION_TRANSLATION_OPTIONS,
   CURATED_LIVE_MODELS,
+  DEFAULT_VOICEPRINT_NAMESPACE,
   formatDurationLabel,
+  isValidVoiceprintNamespace,
 } from "@peacockery-meetily/shared";
 
+import { VoiceprintSpeakerSheet } from "../../src/components/VoiceprintSpeakerSheet";
+import type { VoiceprintSummary } from "../../src/db/database";
 import {
   activateWithInviteCode,
   storeApiKey,
@@ -43,6 +47,7 @@ export default function SettingsScreen() {
     setTranslationMode,
     refreshCredentials,
     refreshVoiceprints,
+    syncVoiceprints,
   } = useApp();
 
   const [inviteCode, setInviteCode] = useState("");
@@ -52,15 +57,32 @@ export default function SettingsScreen() {
   const [showManualAuth, setShowManualAuth] = useState(false);
   const [manualBaseUrl, setManualBaseUrl] = useState(settings.baseUrl);
   const [manualApiKey, setManualApiKey] = useState("");
+  const [namespaceDraft, setNamespaceDraft] = useState(
+    settings.voiceprintNamespace
+  );
+  const [syncStatusMessage, setSyncStatusMessage] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const [speakerFilter, setSpeakerFilter] = useState("");
   const [importingVp, setImportingVp] = useState(false);
+  const [selectedSpeaker, setSelectedSpeaker] =
+    useState<VoiceprintSummary | null>(null);
+
+  useEffect(() => {
+    setNamespaceDraft(settings.voiceprintNamespace);
+  }, [settings.voiceprintNamespace]);
 
   const filteredSpeakers = useMemo(() => {
     const q = speakerFilter.trim().toLowerCase();
     if (!q) return voiceprints.speakers.slice(0, 30);
-    return voiceprints.speakers
-      .filter((s) => s.speaker_name.toLowerCase().includes(q))
-      .slice(0, 50);
+    return voiceprints.speakers.filter(
+      (s) =>
+        s.speaker_name.toLowerCase().includes(q) ||
+        (s.company?.toLowerCase().includes(q) ?? false) ||
+        (s.email?.toLowerCase().includes(q) ?? false) ||
+        s.aliases.some((alias) => alias.toLowerCase().includes(q))
+    );
   }, [voiceprints.speakers, speakerFilter]);
 
   const handleActivate = async () => {
@@ -140,7 +162,11 @@ export default function SettingsScreen() {
       }
       const file = new File(picked.assets[0].uri);
       const rawText = await file.text();
-      const res = await importVoiceprintsJson(rawText);
+      const res = await importVoiceprintsJson(
+        rawText,
+        undefined,
+        voiceClient?.ownerScope ?? ""
+      );
       await refreshVoiceprints();
       void Haptics.notificationAsync(
         Haptics.NotificationFeedbackType.Success
@@ -162,7 +188,9 @@ export default function SettingsScreen() {
   const handleReseedVoiceprints = async () => {
     setImportingVp(true);
     try {
-      const res = await bootstrapSeededVoiceprints();
+      const res = await bootstrapSeededVoiceprints(
+        voiceClient?.ownerScope ?? ""
+      );
       await refreshVoiceprints();
       Alert.alert(
         "Voiceprints refreshed",
@@ -170,6 +198,60 @@ export default function SettingsScreen() {
       );
     } finally {
       setImportingVp(false);
+    }
+  };
+
+  const handleSaveNamespace = async () => {
+    const trimmed = namespaceDraft.trim() || DEFAULT_VOICEPRINT_NAMESPACE;
+    if (!isValidVoiceprintNamespace(trimmed)) {
+      setSyncStatusMessage({
+        ok: false,
+        text: "Namespace must start with a letter or number and use only letters, numbers, dots, underscores, or hyphens.",
+      });
+      return;
+    }
+    setSyncStatusMessage(null);
+    await updateSettings({ voiceprintNamespace: trimmed });
+    setSyncStatusMessage({
+      ok: true,
+      text: `Active gallery namespace set to "${trimmed}".`,
+    });
+  };
+
+  const handleSyncNow = async () => {
+    if (!voiceClient) {
+      setSyncStatusMessage({
+        ok: false,
+        text: "Not connected. Activate or configure an API key first.",
+      });
+      return;
+    }
+    setSyncStatusMessage(null);
+    const result = await syncVoiceprints();
+    if (!result) {
+      setSyncStatusMessage({
+        ok: false,
+        text: "Sync already in progress or client unavailable.",
+      });
+      return;
+    }
+    if (result.synced) {
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Success
+      ).catch(() => {});
+      const deltaNote =
+        result.deltaSpeakers > 0 || result.deltaSamples > 0 || result.uploadedSamples > 0
+          ? ` (${result.deltaSpeakers} speaker update(s), ${result.deltaSamples} sample update(s)${result.uploadedSamples > 0 ? `, ${result.uploadedSamples} uploaded` : ""})`
+          : " (already up to date)";
+      setSyncStatusMessage({
+        ok: true,
+        text: `Synced ${result.speakerCount} speakers, ${result.sampleCount} samples${deltaNote}.`,
+      });
+    } else {
+      setSyncStatusMessage({
+        ok: false,
+        text: `Sync failed: ${result.error ?? "Unable to reach server"}`,
+      });
     }
   };
 
@@ -587,35 +669,128 @@ export default function SettingsScreen() {
                 {voiceprints.speakerCount} speakers loaded
               </Text>
               <Text style={[styles.choiceNote, { color: theme.textMuted }]}>
-                {voiceprints.totalSamples} samples · {voiceprints.seededCount}{" "}
-                CICA gallery · {voiceprints.localCount} local
+                {voiceprints.totalSamples} samples · {voiceprints.cloudCount}{" "}
+                cloud · {voiceprints.localCount} local
               </Text>
-              {voiceprints.updatedAt && (
-                <Text style={[styles.choiceNote, { color: theme.textMuted }]}>
-                  Updated {new Date(voiceprints.updatedAt).toLocaleString()}
+              <Text style={[styles.choiceNote, { color: theme.textMuted }]}>
+                {voiceprints.lastSyncedAt
+                  ? `Last synced ${new Date(voiceprints.lastSyncedAt).toLocaleString()}`
+                  : voiceprints.updatedAt
+                    ? `Updated ${new Date(voiceprints.updatedAt).toLocaleString()}`
+                    : "Not synced with cloud yet"}
+              </Text>
+
+              <View style={styles.namespaceBlock}>
+                <Text
+                  style={[styles.subLabel, { color: theme.textSecondary }]}
+                >
+                  Voiceprint Gallery Namespace
                 </Text>
-              )}
+                <View style={styles.inviteRow}>
+                  <TextInput
+                    value={namespaceDraft}
+                    onChangeText={setNamespaceDraft}
+                    placeholder={DEFAULT_VOICEPRINT_NAMESPACE}
+                    placeholderTextColor={theme.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    returnKeyType="done"
+                    onSubmitEditing={() => void handleSaveNamespace()}
+                    style={[
+                      styles.input,
+                      {
+                        flex: 1,
+                        backgroundColor: theme.surfaceMuted,
+                        borderColor: theme.border,
+                        color: theme.text,
+                      },
+                    ]}
+                  />
+                  <Pressable
+                    onPress={() => void handleSaveNamespace()}
+                    disabled={
+                      namespaceDraft.trim() === settings.voiceprintNamespace
+                    }
+                    style={({ pressed }) => [
+                      styles.primaryBtn,
+                      {
+                        backgroundColor:
+                          namespaceDraft.trim() !== settings.voiceprintNamespace
+                            ? theme.primary
+                            : theme.surfaceMuted,
+                        opacity: pressed ? 0.85 : 1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.primaryBtnText,
+                        {
+                          color:
+                            namespaceDraft.trim() !==
+                            settings.voiceprintNamespace
+                              ? theme.primaryText
+                              : theme.textMuted,
+                        },
+                      ]}
+                    >
+                      Save
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
 
               <View style={[styles.btnRow, { marginTop: 12 }]}>
+                <Pressable
+                  onPress={() => void handleSyncNow()}
+                  disabled={voiceprints.syncing || !voiceClient}
+                  style={({ pressed }) => [
+                    styles.secondaryBtn,
+                    {
+                      backgroundColor: voiceClient
+                        ? theme.primary
+                        : theme.surfaceMuted,
+                      borderColor: voiceClient ? theme.primary : theme.border,
+                      opacity: pressed || voiceprints.syncing ? 0.8 : 1,
+                    },
+                  ]}
+                >
+                  {voiceprints.syncing ? (
+                    <ActivityIndicator size="small" color={theme.primaryText} />
+                  ) : (
+                    <Text
+                      style={[
+                        styles.secondaryBtnText,
+                        {
+                          color: voiceClient
+                            ? theme.primaryText
+                            : theme.textMuted,
+                        },
+                      ]}
+                    >
+                      Sync Now
+                    </Text>
+                  )}
+                </Pressable>
                 <Pressable
                   onPress={() => void handleImportVoiceprints()}
                   disabled={importingVp}
                   style={({ pressed }) => [
                     styles.secondaryBtn,
                     {
-                      backgroundColor: theme.primary,
-                      borderColor: theme.primary,
-                      opacity: pressed ? 0.85 : 1,
+                      backgroundColor: theme.surfaceMuted,
+                      borderColor: theme.border,
+                      opacity: pressed ? 0.75 : 1,
                     },
                   ]}
                 >
                   <Text
                     style={[
                       styles.secondaryBtnText,
-                      { color: theme.primaryText },
+                      { color: theme.textSecondary },
                     ]}
                   >
-                    Import JSON Pack
+                    Import JSON
                   </Text>
                 </Pressable>
                 <Pressable
@@ -640,13 +815,30 @@ export default function SettingsScreen() {
                   </Text>
                 </Pressable>
               </View>
+
+              {(syncStatusMessage || voiceprints.lastSyncError) && (
+                <Text
+                  style={[
+                    styles.testResult,
+                    {
+                      color:
+                        syncStatusMessage?.ok && !voiceprints.lastSyncError
+                          ? theme.success
+                          : theme.danger,
+                    },
+                  ]}
+                >
+                  {syncStatusMessage?.text ??
+                    `Sync error: ${voiceprints.lastSyncError}`}
+                </Text>
+              )}
             </View>
 
             <View style={styles.blockPadLast}>
               <TextInput
                 value={speakerFilter}
                 onChangeText={setSpeakerFilter}
-                placeholder="Filter known speakers"
+                placeholder="Search speakers by name, company, or email"
                 placeholderTextColor={theme.textMuted}
                 style={[
                   styles.input,
@@ -662,40 +854,86 @@ export default function SettingsScreen() {
               <View>
                 {filteredSpeakers.map((spk, idx) => {
                   const isLast = idx === filteredSpeakers.length - 1;
+                  const subtitle = [spk.company, spk.email]
+                    .filter(Boolean)
+                    .join(" · ");
                   return (
-                    <View
-                      key={spk.speaker_name}
-                      style={[
+                    <Pressable
+                      key={spk.id ?? `vp:${spk.speaker_name}`}
+                      onPress={() => setSelectedSpeaker(spk)}
+                      style={({ pressed }) => [
                         styles.vpRow,
                         !isLast && {
                           borderBottomWidth: StyleSheet.hairlineWidth,
                           borderBottomColor: theme.border,
                         },
+                        pressed && { backgroundColor: theme.surfacePressed },
                       ]}
                     >
-                      <Text style={[styles.vpName, { color: theme.text }]}>
-                        {spk.speaker_name}
-                      </Text>
-                      <Text style={[styles.vpMeta, { color: theme.textMuted }]}>
-                        {spk.sample_count}× ·{" "}
-                        {formatDurationLabel(spk.total_speech_seconds)} ·{" "}
-                        {spk.is_seeded ? "CICA" : "Local"}
-                      </Text>
-                    </View>
+                      <View style={styles.vpRowLeft}>
+                        <Text
+                          style={[styles.vpName, { color: theme.text }]}
+                          numberOfLines={1}
+                        >
+                          {spk.speaker_name}
+                        </Text>
+                        {subtitle.length > 0 && (
+                          <Text
+                            style={[styles.vpSub, { color: theme.textMuted }]}
+                            numberOfLines={1}
+                          >
+                            {subtitle}
+                          </Text>
+                        )}
+                      </View>
+                      <View style={styles.vpRowRight}>
+                        <Text style={[styles.vpMeta, { color: theme.textMuted }]}>
+                          {spk.sample_count}× ·{" "}
+                          {formatDurationLabel(spk.total_speech_seconds)} ·{" "}
+                          {spk.is_cloud ? "Cloud" : "Local"}
+                        </Text>
+                        <Ionicons
+                          name="chevron-forward"
+                          size={15}
+                          color={theme.textMuted}
+                        />
+                      </View>
+                    </Pressable>
                   );
                 })}
-                {voiceprints.speakers.length > filteredSpeakers.length && (
+                {voiceprints.speakers.length === 0 && (
                   <Text style={[styles.vpMore, { color: theme.textMuted }]}>
-                    Showing {filteredSpeakers.length} of{" "}
-                    {voiceprints.speakers.length} speakers. Search above to
-                    filter.
+                    No speakers in namespace "{settings.voiceprintNamespace}"
+                    yet.
                   </Text>
                 )}
+                {!speakerFilter.trim() &&
+                  voiceprints.speakers.length > filteredSpeakers.length && (
+                    <Text style={[styles.vpMore, { color: theme.textMuted }]}>
+                      Showing {filteredSpeakers.length} of{" "}
+                      {voiceprints.speakers.length} speakers. Search above to
+                      filter.
+                    </Text>
+                  )}
               </View>
             </View>
           </View>
         </View>
       </ScrollView>
+
+      <VoiceprintSpeakerSheet
+        visible={selectedSpeaker !== null}
+        speaker={selectedSpeaker}
+        allSpeakers={voiceprints.speakers}
+        voiceClient={voiceClient}
+        onClose={() => setSelectedSpeaker(null)}
+        onChanged={async (msg) => {
+          await refreshVoiceprints();
+          if (msg) {
+            setSyncStatusMessage({ ok: true, text: msg });
+          }
+        }}
+      />
     </SafeAreaView>
   );
 }
@@ -843,15 +1081,32 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     letterSpacing: -0.1,
   },
+  namespaceBlock: {
+    marginTop: 12,
+  },
   vpRow: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
     paddingVertical: 10,
+    gap: 10,
+  },
+  vpRowLeft: {
+    flex: 1,
+    minWidth: 0,
+  },
+  vpRowRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
   vpName: {
     fontSize: 14,
     fontWeight: "500",
+  },
+  vpSub: {
+    fontSize: 12,
+    marginTop: 1,
   },
   vpMeta: {
     fontSize: 12,

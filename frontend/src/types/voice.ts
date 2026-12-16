@@ -29,6 +29,7 @@ export interface VoiceSettings {
   summary_model: string;
   summary_fallback_models: string[];
   auto_summary: boolean;
+  voiceprint_namespace?: string | null;
 }
 
 export interface ModelOption {
@@ -51,6 +52,7 @@ export interface VoiceModels {
 export interface KeyStatus {
   configured: boolean;
   masked: string | null;
+  fingerprint?: string | null;
 }
 
 export interface ConnectionTestResult {
@@ -484,4 +486,117 @@ export interface AppUpdateProgress {
   downloaded: number;
   total: number | null;
   installing: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Cloud voiceprints & Outlook directory contacts
+// ---------------------------------------------------------------------------
+
+export interface EnrolledSpeakerSummary {
+  name: string;
+  meetings: number;
+  total_speech_seconds: number;
+}
+
+export interface VoiceprintStatus {
+  namespace: string;
+  model: string;
+  total_samples: number;
+  local_speakers: number;
+  synced_speakers: number;
+  synced_samples: number;
+  synced_updated_at: string | null;
+  enrolled_speakers: EnrolledSpeakerSummary[];
+}
+
+export interface VoiceprintSyncSummary {
+  namespace: string;
+  cursor_revision?: number;
+  cursor: string | null;
+  last_synced_at: string;
+  speakers_synced: number;
+  samples_synced: number;
+  pushed_samples: number;
+}
+
+export interface VoiceprintSpeakerItem {
+  id: string | null;
+  display_name: string;
+  aliases: string[];
+  email: string | null;
+  company: string | null;
+  phone: string | null;
+  contact_ref: string | null;
+  notes: string | null;
+  revision?: number;
+  sample_count: number;
+  speech_seconds: number;
+  namespace: string;
+  source: string;
+  updated_at: string | null;
+}
+
+export interface CloudSpeaker {
+  id: string;
+  namespace: string;
+  display_name: string;
+  aliases: string[];
+  email: string | null;
+  company: string | null;
+  phone: string | null;
+  contact_ref: string | null;
+  notes: string | null;
+  revision?: number;
+  sample_count: number;
+  speech_seconds: number;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+export interface UpsertVoiceprintSpeakerInput {
+  display_name: string;
+  namespace?: string | null;
+  aliases?: string[];
+  email?: string | null;
+  company?: string | null;
+  phone?: string | null;
+  contact_ref?: string | null;
+  notes?: string | null;
+}
+
+export interface UpdateVoiceprintSpeakerPatch {
+  display_name?: string;
+  aliases?: string[];
+  email?: string | null;
+  company?: string | null;
+  phone?: string | null;
+  contact_ref?: string | null;
+  notes?: string | null;
+  expected_revision?: number;
+}
+
+export interface MergeVoiceprintSpeakerResponse {
+  merged_source_speaker_id: string;
+  moved_sample_count: number;
+  superseded_sample_count: number;
+  speaker: CloudSpeaker;
+}
+
+export interface DeleteVoiceprintSpeakerResponse {
+  deleted: boolean;
+  speaker_id: string;
+}
+
+export interface OutlookContact {
+  display_name: string;
+  email: string | null;
+  company: string | null;
+  phone: string | null;
+  contact_ref: string | null;
+}
+
+export interface OutlookContactsSearchResult {
+  contacts: OutlookContact[];
+  truncated: boolean;
 }

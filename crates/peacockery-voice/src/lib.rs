@@ -76,7 +76,11 @@ pub use text::{Message, Role, Routing, TextContext, TextRequest, TextResponse, T
 pub use tokio_util::sync::CancellationToken;
 pub use turns::{turns_from_artifact, turns_with_source, Turn, TurnSource};
 pub use voiceprints::{
-    VoiceprintCandidateScore, VoiceprintCreateRequest, VoiceprintCreateResponse, VoiceprintEntry,
+    CloudSample, CloudSpeaker, DeleteSampleResponse, DeleteSpeakerResponse, GalleryQuery,
+    MergeSpeakerResponse, UpdateSpeakerRequest, UpsertSampleItem, UpsertSamplesRequest,
+    UpsertSamplesResponse, UpsertSpeakerRequest, VoiceprintCandidateScore, VoiceprintCreateRequest,
+    VoiceprintCreateResponse, VoiceprintEntry, VoiceprintGalleryResponse,
     VoiceprintIdentifyRequest, VoiceprintIdentifyResponse, VoiceprintMatchingOptions,
-    VoiceprintSegment, VoiceprintSpeakerMatch,
+    VoiceprintSegment, VoiceprintSpeakerMatch, MAX_GALLERY_BATCH_SAMPLES, MAX_GALLERY_PAGE_LIMIT,
+    MAX_GALLERY_PAGE_TOKEN_LEN,
 };

@@ -11,6 +11,7 @@ import {
 import type { ReactNode } from "react";
 
 import { useDesktopRuntime } from "@/hooks/useDesktopRuntime";
+import { clearOutlookContactsCache } from "@/hooks/useSpeakerDirectory";
 import { voiceService, errorMessage } from "@/services/voiceService";
 import type { CalendarSnapshot } from "@/types/voice";
 
@@ -18,6 +19,7 @@ const key = "meetily-calendar-v1";
 const changed = "meetily-calendar-changed";
 
 export function calendarChanged() {
+  clearOutlookContactsCache();
   localStorage.removeItem(key);
   window.dispatchEvent(new Event(changed));
 }
@@ -26,12 +28,14 @@ const noopRefresh = () => Promise.resolve();
 
 const CalendarContext = createContext<{
   snapshot: CalendarSnapshot | null;
+  account: string | null;
   error: string;
   now: number;
   checked: boolean;
   refresh: () => Promise<void>;
 }>({
   snapshot: null,
+  account: null,
   error: "",
   now: 0,
   checked: false,
@@ -145,9 +149,11 @@ export function CalendarProvider({ children }: { children: ReactNode }) {
 
   const refresh = useCallback(() => refreshRef.current(), []);
 
+  const account = snapshot?.account ?? null;
+
   return (
     <CalendarContext.Provider
-      value={{ snapshot, error, now, checked, refresh }}
+      value={{ account, snapshot, error, now, checked, refresh }}
     >
       {children}
     </CalendarContext.Provider>

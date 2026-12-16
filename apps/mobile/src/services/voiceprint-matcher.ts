@@ -13,13 +13,17 @@ import {
   selectStridedSegments,
   SUGGEST_THRESHOLD,
   totalIntervalSeconds,
+  VOICEPRINT_MODEL,
+  VoiceApiError,
   type VoiceApiClient,
   type VoiceprintEntry,
+  type VoiceprintIdentifyResponse,
   type VoiceprintSegment,
 } from "@peacockery-meetily/shared";
 
 export interface SpeechTurnLike {
   speaker: string | null;
+  raw_speaker?: string | null;
   transcript: string;
   audio_start_time: number;
   audio_end_time: number;
@@ -74,14 +78,46 @@ export function collectTurnsBySpeaker(
 }
 
 /**
+ * Collect usable speech turns grouped by original diarization cluster label
+ * (`raw_speaker ?? speaker`) so re-renaming a speaker keys enrollment on the
+ * cluster rather than the transient display name.
+ */
+export function collectTurnsByCluster(
+  rows: readonly SpeechTurnLike[]
+): Record<string, VoiceprintSegment[]> {
+  const map: Record<string, VoiceprintSegment[]> = {};
+  for (const row of rows) {
+    const label = row.raw_speaker?.trim() || row.speaker?.trim();
+    if (!label) continue;
+    const dur = row.audio_end_time - row.audio_start_time;
+    if (!isUsableSpeechTurn(row.transcript, dur)) continue;
+    if (!map[label]) {
+      map[label] = [];
+    }
+    map[label].push({
+      start: Math.max(0, row.audio_start_time),
+      end: Math.max(row.audio_start_time, row.audio_end_time),
+    });
+  }
+  return map;
+}
+
+/**
  * Pure core for live and post-meeting speaker voiceprint identification.
  * Always keeps the full gallery (never strips already-named speakers) and passes
  * `exclusive: false` + `prior_labels` so diarizer speaker splits (e.g., Speaker 1
  * and Speaker 2 for the same person) both resolve cleanly to the same person.
+ *
+ * When `useCloudGallery` and `galleryNamespace` are provided, sends
+ * `gallery_namespace` without uploading inline vectors (falling back to local
+ * inline `voiceprints` on non-auth errors if available).
  */
 export async function identifyMeetingSpeakersCore(params: {
   client: VoiceApiClient;
-  gallery: readonly VoiceprintEntry[];
+  gallery?: readonly VoiceprintEntry[];
+  loadFallbackGallery?: () => Promise<readonly VoiceprintEntry[]>;
+  galleryNamespace?: string | null;
+  useCloudGallery?: boolean;
   rows: readonly SpeechTurnLike[];
   isLiveProbe: boolean;
   alreadyProbedTiers?: Map<string, number>;
@@ -93,7 +129,10 @@ export async function identifyMeetingSpeakersCore(params: {
 }): Promise<IdentifySpeakersResult> {
   const {
     client,
-    gallery,
+    gallery = [],
+    loadFallbackGallery,
+    galleryNamespace,
+    useCloudGallery = false,
     rows,
     isLiveProbe,
     alreadyProbedTiers,
@@ -102,7 +141,10 @@ export async function identifyMeetingSpeakersCore(params: {
     onAutoNamed,
   } = params;
 
-  if (gallery.length === 0) {
+  const trimmedNamespace = galleryNamespace?.trim() || null;
+  const shouldUseCloud = Boolean(useCloudGallery && trimmedNamespace);
+
+  if (!shouldUseCloud && gallery.length === 0) {
     return { autoNamed: [], suggestions: [], probedSpeakers: [] };
   }
 
@@ -154,23 +196,63 @@ export async function identifyMeetingSpeakersCore(params: {
     return { autoNamed: [], suggestions: [], probedSpeakers };
   }
 
-  const response = await client.identifyVoiceprints({
-    audio_base64: packed.wavBase64,
-    segments_by_speaker: packed.segmentsBySpeaker,
-    voiceprints: [...gallery],
-    matching: {
-      threshold: AUTO_THRESHOLD,
-      suggestion_threshold: SUGGEST_THRESHOLD,
-      min_margin: AUTO_MIN_MARGIN,
-      prior_labels: priorLabels,
-      prior_threshold: PRIOR_THRESHOLD,
-      prior_min_margin: PRIOR_MIN_MARGIN,
-      exclusive: false,
-    },
-    max_speech_seconds: MAX_IDENTIFY_SPEECH_S,
-    include_embeddings: false,
-    remove_speaker_overlaps: false,
-  });
+  const matching = {
+    threshold: AUTO_THRESHOLD,
+    suggestion_threshold: SUGGEST_THRESHOLD,
+    min_margin: AUTO_MIN_MARGIN,
+    prior_labels: priorLabels,
+    prior_threshold: PRIOR_THRESHOLD,
+    prior_min_margin: PRIOR_MIN_MARGIN,
+    exclusive: false,
+  };
+
+  let response: VoiceprintIdentifyResponse;
+  if (shouldUseCloud && trimmedNamespace) {
+    try {
+      response = await client.identifyVoiceprints({
+        audio_base64: packed.wavBase64,
+        segments_by_speaker: packed.segmentsBySpeaker,
+        gallery_namespace: trimmedNamespace,
+        gallery_model: VOICEPRINT_MODEL,
+        matching,
+        max_speech_seconds: MAX_IDENTIFY_SPEECH_S,
+        include_embeddings: false,
+        remove_speaker_overlaps: false,
+      });
+    } catch (error) {
+      const isAuthError =
+        error instanceof VoiceApiError &&
+        (error.status === 401 || error.status === 403);
+      const fallbackGallery =
+        gallery.length > 0
+          ? gallery
+          : loadFallbackGallery
+            ? await loadFallbackGallery()
+            : [];
+      if (isAuthError || fallbackGallery.length === 0) {
+        throw error;
+      }
+      response = await client.identifyVoiceprints({
+        audio_base64: packed.wavBase64,
+        segments_by_speaker: packed.segmentsBySpeaker,
+        voiceprints: [...fallbackGallery],
+        matching,
+        max_speech_seconds: MAX_IDENTIFY_SPEECH_S,
+        include_embeddings: false,
+        remove_speaker_overlaps: false,
+      });
+    }
+  } else {
+    response = await client.identifyVoiceprints({
+      audio_base64: packed.wavBase64,
+      segments_by_speaker: packed.segmentsBySpeaker,
+      voiceprints: [...gallery],
+      matching,
+      max_speech_seconds: MAX_IDENTIFY_SPEECH_S,
+      include_embeddings: false,
+      remove_speaker_overlaps: false,
+    });
+  }
 
   const autoNamed: AutoNamedSpeaker[] = [];
   const suggestions: SuggestedSpeakerMatch[] = [];

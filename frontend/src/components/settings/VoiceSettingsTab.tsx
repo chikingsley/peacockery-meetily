@@ -42,6 +42,7 @@ import {
   ToggleRow,
   useCommitDraft,
 } from "./SettingsParts";
+import { VoiceprintsSection } from "./VoiceprintsSection";
 
 /** Settings → Peacockery Voice: key, connection, live / final / summary models and transcript options. */
 export function VoiceSettingsTab() {
@@ -157,6 +158,8 @@ export function VoiceSettingsTab() {
       </SettingsSection>
 
       <LanguageSection settings={voiceSettings} update={update} />
+
+      <VoiceprintsSection settings={voiceSettings} update={update} />
 
       <SettingsSection title="Summary" icon={<Sparkles className="h-5 w-5" />}>
         <ModelSelect

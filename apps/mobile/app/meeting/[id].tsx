@@ -34,7 +34,10 @@ import {
 import { ScalePressable } from "../../src/components/ScalePressable";
 import { SimpleMarkdown } from "../../src/components/SimpleMarkdown";
 import { SpeakerChip } from "../../src/components/SpeakerChip";
-import { SpeakerRenameModal } from "../../src/components/SpeakerRenameModal";
+import {
+  SpeakerRenameModal,
+  type SpeakerRenameSelection,
+} from "../../src/components/SpeakerRenameModal";
 import { TranslatedCaptionLine } from "../../src/components/TranslatedCaptionLine";
 import { TranslationModeButton } from "../../src/components/TranslationModeButton";
 import {
@@ -48,8 +51,8 @@ import {
 } from "../../src/db/database";
 import { generateMeetingSummary } from "../../src/services/summarizer";
 import {
+  enrollSpeakerFromMeeting,
   identifyMeetingSpeakers,
-  passivelyEnrollSpeaker,
   type SuggestedSpeakerMatch,
 } from "../../src/services/voiceprints";
 import { useApp } from "../../src/state/AppContext";
@@ -157,19 +160,20 @@ export default function MeetingDetailScreen() {
     [rows, currentPlaybackSec]
   );
 
-  const knownSpeakers = useMemo(() => {
+  const meetingSpeakers = useMemo(() => {
     const names = new Set<string>();
-    if (settings.meLabel && settings.meLabel !== "Me") {
-      names.add(settings.meLabel);
-    }
     for (const r of rows) {
       if (r.speaker) names.add(r.speaker);
     }
-    for (const vp of voiceprints.speakers) {
-      names.add(vp.speaker_name);
-    }
     return [...names];
-  }, [settings.meLabel, rows, voiceprints.speakers]);
+  }, [rows]);
+
+  const suggestedForTarget = useMemo(() => {
+    if (!renameTarget) return [];
+    return suggestions
+      .filter((s) => s.speaker === renameTarget)
+      .map((s) => s.candidateName);
+  }, [suggestions, renameTarget]);
 
   const handleSeekTo = async (seconds: number, autoPlay = true) => {
     if (!audioUri) return;
@@ -248,29 +252,51 @@ export default function MeetingDetailScreen() {
     void handleSeekTo(target, playerStatus.playing);
   };
 
-  const handleRenameSpeaker = async (fromSpeaker: string, toSpeaker: string) => {
+  const handleRenameSpeaker = async (
+    fromSpeaker: string,
+    selection: SpeakerRenameSelection
+  ) => {
     if (!meeting) return;
-    const trimmed = toSpeaker.trim();
+    const trimmed = selection.name.trim();
     if (!trimmed) return;
-    await renameSpeakerInMeeting(meeting.id, fromSpeaker, trimmed);
+    const affectedRawSpeakers = await renameSpeakerInMeeting(
+      meeting.id,
+      fromSpeaker,
+      trimmed
+    );
     const updatedRows = rows.map((r) =>
-      r.speaker === fromSpeaker ? { ...r, speaker: trimmed } : r
+      r.speaker === fromSpeaker
+        ? {
+            ...r,
+            raw_speaker: r.raw_speaker ?? r.speaker,
+            speaker: trimmed,
+          }
+        : r
     );
     setRows(updatedRows);
     setSuggestions((prev) => prev.filter((s) => s.speaker !== fromSpeaker));
     void refreshMeetings();
 
-    if (voiceClient && meeting.audio_path) {
-      void passivelyEnrollSpeaker({
+    if (voiceClient || meeting.audio_path) {
+      void enrollSpeakerFromMeeting({
         client: voiceClient,
         meetingId: meeting.id,
         audioPath: meeting.audio_path,
         speakerName: trimmed,
+        rawSpeakerLabels: affectedRawSpeakers,
         rows: updatedRows,
+        namespace: settings.voiceprintNamespace,
+        contact: {
+          email: selection.email,
+          company: selection.company,
+          phone: selection.phone,
+          contactRef: selection.contactRef,
+        },
         selfCanonical: settings.meLabel,
+        deferCloudUpload: meeting.status === "recording",
       })
         .then((res) => {
-          if (res.enrolled) {
+          if (res.enrolled || res.syncedToCloud) {
             void refreshVoiceprints();
           }
         })
@@ -301,6 +327,7 @@ export default function MeetingDetailScreen() {
         audioPath: meeting.audio_path,
         rows,
         isLiveProbe: false,
+        namespace: settings.voiceprintNamespace,
         selfCanonical: settings.meLabel,
       });
       await loadData();
@@ -629,7 +656,9 @@ export default function MeetingDetailScreen() {
               </Text>
               <Pressable
                 onPress={() =>
-                  void handleRenameSpeaker(sug.speaker, sug.candidateName)
+                  void handleRenameSpeaker(sug.speaker, {
+                    name: sug.candidateName,
+                  })
                 }
                 style={[styles.confirmBtn, { backgroundColor: theme.primary }]}
               >
@@ -1059,9 +1088,12 @@ export default function MeetingDetailScreen() {
       <SpeakerRenameModal
         visible={renameTarget !== null}
         currentSpeaker={renameTarget}
-        knownSpeakers={knownSpeakers}
+        meetingSpeakers={meetingSpeakers}
+        suggestedNames={suggestedForTarget}
+        voiceprintSpeakers={voiceprints.speakers}
+        meLabel={settings.meLabel}
         onClose={() => setRenameTarget(null)}
-        onConfirm={(from, to) => void handleRenameSpeaker(from, to)}
+        onConfirm={(from, selection) => handleRenameSpeaker(from, selection)}
       />
     </SafeAreaView>
   );

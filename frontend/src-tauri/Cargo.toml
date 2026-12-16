@@ -55,6 +55,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
 base64 = "0.22"
+sha2 = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(windows)'.dependencies]

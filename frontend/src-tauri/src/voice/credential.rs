@@ -4,8 +4,11 @@
 //! (UTF-16 blob), written only by activation. Linux (dev only): the kernel keyutils session
 //! keyring. The key is never logged, emitted or returned to the webview.
 
+use std::fmt::Write as _;
+
 use keyring::Entry;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 pub const TARGET: &str = "studio.peacockery.meetily/peacockery-voice-api-key";
 const SERVICE: &str = "studio.peacockery.meetily";
@@ -17,6 +20,20 @@ pub struct KeyStatus {
     pub configured: bool,
     /// `pv_lab_…1a2b`
     pub masked: Option<String>,
+    /// Secret-free deterministic hash prefix so UI caches detect key rotation even when masks match.
+    pub fingerprint: Option<String>,
+}
+
+fn key_fingerprint(key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"meetily-voice-key-fingerprint-v1\0");
+    hasher.update(key.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 impl KeyStatus {
@@ -25,10 +42,12 @@ impl KeyStatus {
             Some(key) => Self {
                 configured: true,
                 masked: Some(peacockery_voice::mask_key(key)),
+                fingerprint: Some(key_fingerprint(key)),
             },
             None => Self {
                 configured: false,
                 masked: None,
+                fingerprint: None,
             },
         }
     }
@@ -115,20 +134,28 @@ mod tests {
     #[test]
     fn status_masks_the_key() {
         let status = KeyStatus::of(Some("pv_lab_0123456789abcdef1a2b"));
-        assert_eq!(
-            status,
-            KeyStatus {
-                configured: true,
-                masked: Some("pv_lab_…1a2b".into())
-            }
-        );
+        assert!(status.configured);
+        assert_eq!(status.masked.as_deref(), Some("pv_lab_…1a2b"));
+        let fp = status
+            .fingerprint
+            .as_deref()
+            .expect("configured key has fingerprint");
+        assert_eq!(fp.len(), 16);
+        assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+
+        // Distinct keys sharing the same mask still produce distinct fingerprints.
+        let other = KeyStatus::of(Some("pv_lab_fedcba98765432101a2b"));
+        assert_eq!(other.masked, status.masked);
+        assert_ne!(other.fingerprint, status.fingerprint);
+
         let json = serde_json::to_string(&status).unwrap();
         assert!(!json.contains("0123456789"));
         assert_eq!(
             KeyStatus::of(None),
             KeyStatus {
                 configured: false,
-                masked: None
+                masked: None,
+                fingerprint: None,
             }
         );
     }

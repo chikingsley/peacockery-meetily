@@ -7,7 +7,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { PermissionsAndroid, Platform } from "react-native";
+import { AppState, PermissionsAndroid, Platform } from "react-native";
 import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import * as Haptics from "expo-haptics";
 import {
@@ -17,6 +17,7 @@ import {
 } from "@peacockery-meetily/shared";
 
 import {
+  getVoiceprintSyncState,
   listMeetings,
   listVoiceprintSummaries,
   renameSpeakerInMeeting,
@@ -47,16 +48,29 @@ import {
 } from "../services/translations";
 import {
   bootstrapSeededVoiceprints,
-  passivelyEnrollSpeaker,
+  enrollSpeakerFromMeeting,
+  syncCloudVoiceprints,
+  type SpeakerContactMetadata,
   type SuggestedSpeakerMatch,
+  type SyncCloudVoiceprintsResult,
 } from "../services/voiceprints";
+import {
+  makeSyncTargetKey,
+  VoiceprintSyncCoordinator,
+} from "../services/voiceprint-sync-coordinator";
+
+const FOREGROUND_SYNC_THROTTLE_MS = 60_000;
 
 export interface VoiceprintLibraryStats {
   totalSamples: number;
   speakerCount: number;
   seededCount: number;
   localCount: number;
+  cloudCount: number;
   updatedAt: string | null;
+  lastSyncedAt: string | null;
+  syncing: boolean;
+  lastSyncError: string | null;
   speakers: VoiceprintSummary[];
 }
 
@@ -92,7 +106,11 @@ interface AppContextValue {
   updateSettings: (patch: Partial<MobileSettings>) => Promise<void>;
   setTranslationMode: (mode: CaptionTranslationMode) => Promise<void>;
   refreshCredentials: () => Promise<void>;
-  refreshVoiceprints: () => Promise<void>;
+  refreshVoiceprints: (namespaceOverride?: string) => Promise<void>;
+  syncVoiceprints: (options?: {
+    forceFull?: boolean;
+    namespace?: string;
+  }) => Promise<SyncCloudVoiceprintsResult | null>;
   refreshMeetings: (query?: string) => Promise<void>;
   setMeetingTitleDraft: (title: string) => void;
   startRecording: (title?: string) => Promise<void>;
@@ -100,7 +118,11 @@ interface AppContextValue {
   resumeRecording: () => Promise<void>;
   stopRecording: () => Promise<string | null>;
   discardRecording: () => Promise<void>;
-  renameLiveSpeaker: (fromSpeaker: string, toSpeaker: string) => Promise<void>;
+  renameLiveSpeaker: (
+    fromSpeaker: string,
+    toSpeaker: string,
+    contact?: SpeakerContactMetadata
+  ) => Promise<void>;
   dismissSuggestion: (speaker: string) => void;
   dismissStatusMessage: () => void;
 }
@@ -141,7 +163,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     speakerCount: 0,
     seededCount: 0,
     localCount: 0,
+    cloudCount: 0,
     updatedAt: null,
+    lastSyncedAt: null,
+    syncing: false,
+    lastSyncError: null,
     speakers: [],
   });
   const [meetings, setMeetings] = useState<MeetingListSummary[]>([]);
@@ -173,6 +199,58 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const uiSessionGenRef = useRef(0);
   const discardedMeetingIdsRef = useRef<Set<string>>(new Set());
   const pendingOpErrorRef = useRef<string | null>(null);
+  const lastSyncAttemptMsRef = useRef(0);
+  const syncCoordinatorRef = useRef<VoiceprintSyncCoordinator | null>(null);
+  if (!syncCoordinatorRef.current) {
+    syncCoordinatorRef.current = new VoiceprintSyncCoordinator({
+      runSync: ({ client, namespace, forceFull }, { shouldContinue }) =>
+        syncCloudVoiceprints(client, { namespace, forceFull, shouldContinue }),
+      onSyncStart: () => {
+        setVoiceprints((prev) => ({
+          ...prev,
+          syncing: true,
+          lastSyncError: null,
+        }));
+      },
+      onPublish: async (result, target) => {
+        const coordinator = syncCoordinatorRef.current;
+        const [summary, syncState] = await Promise.all([
+          listVoiceprintSummaries(target.namespace, target.ownerScope),
+          getVoiceprintSyncState(target.namespace, target.ownerScope),
+        ]);
+        if (
+          !coordinator ||
+          !coordinator.isCurrent(target.generation, target.targetKey)
+        ) {
+          return;
+        }
+        setVoiceprints((prev) => ({
+          ...prev,
+          ...summary,
+          syncing: false,
+          lastSyncedAt:
+            result.lastSyncedAt ??
+            syncState?.last_synced_at ??
+            prev.lastSyncedAt,
+          updatedAt:
+            result.lastSyncedAt ?? syncState?.last_synced_at ?? prev.updatedAt,
+          lastSyncError: result.synced ? null : result.error,
+        }));
+      },
+      onError: (err) => {
+        setVoiceprints((prev) => ({
+          ...prev,
+          syncing: false,
+          lastSyncError: err.message,
+        }));
+      },
+      onIdle: () => {
+        setVoiceprints((prev) =>
+          prev.syncing ? { ...prev, syncing: false } : prev
+        );
+      },
+    });
+  }
 
   // High-frequency 10 Hz audio level bus isolated from React state.
   const audioLevelListenersRef = useRef<Set<AudioLevelListener>>(new Set());
@@ -304,13 +382,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   }
 
-  const refreshVoiceprints = useCallback(async () => {
-    const summary = await listVoiceprintSummaries();
-    setVoiceprints((prev) => ({
-      ...prev,
-      ...summary,
-    }));
-  }, []);
+  const refreshVoiceprints = useCallback(
+    async (namespaceOverride?: string, ownerScopeOverride?: string) => {
+      const ns =
+        namespaceOverride?.trim() || settingsRef.current.voiceprintNamespace;
+      const ownerScope =
+        ownerScopeOverride !== undefined
+          ? ownerScopeOverride
+          : (voiceClientRef.current?.ownerScope ?? "");
+      const coordinator = syncCoordinatorRef.current!;
+      const expectedKey = makeSyncTargetKey(ownerScope, ns);
+      if (coordinator.getActiveTargetKey() === "") {
+        coordinator.setActiveTarget(ownerScope, ns);
+      }
+      const gen = coordinator.getGeneration();
+      const [summary, syncState] = await Promise.all([
+        listVoiceprintSummaries(ns, ownerScope),
+        getVoiceprintSyncState(ns, ownerScope),
+      ]);
+      if (!coordinator.isCurrent(gen, expectedKey)) {
+        return;
+      }
+      setVoiceprints((prev) => ({
+        ...prev,
+        ...summary,
+        lastSyncedAt: syncState?.last_synced_at ?? null,
+        updatedAt: syncState?.last_synced_at ?? null,
+      }));
+    },
+    []
+  );
+
+  const syncVoiceprints = useCallback(
+    async (options?: {
+      forceFull?: boolean;
+      namespace?: string;
+    }): Promise<SyncCloudVoiceprintsResult | null> => {
+      const client = voiceClientRef.current;
+      if (!client) {
+        return null;
+      }
+      lastSyncAttemptMsRef.current = Date.now();
+      const targetNamespace =
+        options?.namespace?.trim() || settingsRef.current.voiceprintNamespace;
+      return syncCoordinatorRef.current!.requestSync({
+        client,
+        namespace: targetNamespace,
+        forceFull: options?.forceFull,
+      });
+    },
+    []
+  );
 
   const refreshMeetings = useCallback(async (query?: string) => {
     const rows = await listMeetings(query);
@@ -321,32 +443,56 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const loaded = await loadMobileSettings();
     const status = await getApiKeyStatus();
     const client = await createVoiceClient(loaded);
+    const ownerScope = client?.ownerScope ?? "";
+    syncCoordinatorRef.current!.setActiveTarget(
+      ownerScope,
+      loaded.voiceprintNamespace
+    );
     setSettings(loaded);
     setKeyStatus(status);
     setVoiceClient(client);
+    voiceClientRef.current = client;
+    settingsRef.current = loaded;
     controllerRef.current?.setTranslationMode(loaded.captionTranslationMode);
-  }, []);
+    await refreshVoiceprints(loaded.voiceprintNamespace, ownerScope);
+    if (client) {
+      void syncVoiceprints({ namespace: loaded.voiceprintNamespace });
+    }
+  }, [refreshVoiceprints, syncVoiceprints]);
 
   useEffect(() => {
     let mounted = true;
     const bootstrap = async () => {
       try {
         const loaded = await loadMobileSettings();
-        const [status, client, vpSeed, meetingRows] = await Promise.all([
+        const [status, client, meetingRows] = await Promise.all([
           getApiKeyStatus(),
           createVoiceClient(loaded),
-          bootstrapSeededVoiceprints(),
           listMeetings(),
         ]);
-        const vpSummary = await listVoiceprintSummaries();
+        const ownerScope = client?.ownerScope ?? "";
+        syncCoordinatorRef.current!.setActiveTarget(
+          ownerScope,
+          loaded.voiceprintNamespace
+        );
+        const vpSeed = await bootstrapSeededVoiceprints(ownerScope);
+        const [vpSummary, syncState] = await Promise.all([
+          listVoiceprintSummaries(loaded.voiceprintNamespace, ownerScope),
+          getVoiceprintSyncState(loaded.voiceprintNamespace, ownerScope),
+        ]);
 
         if (!mounted) return;
         setSettings(loaded);
+        settingsRef.current = loaded;
         setKeyStatus(status);
         setVoiceClient(client);
+        voiceClientRef.current = client;
         setVoiceprints({
           ...vpSummary,
-          updatedAt: vpSeed.updatedAt,
+          updatedAt: syncState?.last_synced_at ?? vpSeed.updatedAt,
+          lastSyncedAt: syncState?.last_synced_at ?? null,
+          syncing: false,
+          lastSyncError: null,
         });
         setMeetings(meetingRows);
         setRecording((prev) => ({
@@ -356,6 +502,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         controllerRef.current?.setTranslationMode(
           loaded.captionTranslationMode
         );
+
+        // Non-blocking boot sync once client is ready.
+        if (client) {
+          void syncVoiceprints({ namespace: loaded.voiceprintNamespace });
+        }
       } finally {
         if (mounted) {
           setReady(true);
@@ -366,24 +517,63 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [syncVoiceprints]);
+
+  // Throttled foreground return cloud sync (every >= 60s when returning to active).
+  useEffect(() => {
+    let previousState = AppState.currentState;
+    const sub = AppState.addEventListener("change", (nextState) => {
+      const wasBackground =
+        previousState === "background" || previousState === "inactive";
+      previousState = nextState;
+      if (wasBackground && nextState === "active") {
+        const elapsed = Date.now() - lastSyncAttemptMsRef.current;
+        if (
+          voiceClientRef.current &&
+          elapsed >= FOREGROUND_SYNC_THROTTLE_MS
+        ) {
+          void syncVoiceprints();
+        }
+      }
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [syncVoiceprints]);
 
   const updateSettings = useCallback(
     async (patch: Partial<MobileSettings>) => {
       const updated = await saveMobileSettingsPatch(patch);
       setSettings(updated);
+      settingsRef.current = updated;
       controllerRef.current?.setTranslationMode(updated.captionTranslationMode);
+      let nextClient = voiceClientRef.current;
       if (patch.baseUrl !== undefined) {
-        const client = await createVoiceClient(updated);
-        setVoiceClient(client);
+        nextClient = await createVoiceClient(updated);
+        setVoiceClient(nextClient);
+        voiceClientRef.current = nextClient;
       }
       if (patch.liveModel !== undefined) {
         setRecording((prev) =>
           prev.isRecording ? prev : { ...prev, activeModel: updated.liveModel }
         );
       }
+      if (
+        patch.baseUrl !== undefined ||
+        patch.voiceprintNamespace !== undefined
+      ) {
+        const nextOwnerScope = nextClient?.ownerScope ?? "";
+        syncCoordinatorRef.current!.setActiveTarget(
+          nextOwnerScope,
+          updated.voiceprintNamespace
+        );
+        await refreshVoiceprints(updated.voiceprintNamespace, nextOwnerScope);
+        if (nextClient) {
+          void syncVoiceprints({ namespace: updated.voiceprintNamespace });
+        }
+      }
     },
-    []
+    [refreshVoiceprints, syncVoiceprints]
   );
 
   const setTranslationMode = useCallback(
@@ -504,6 +694,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       lastWholeSecondRef.current = -1;
       emitAudioLevel(0);
       await refreshMeetings();
+      // Drain any deferred live speaker enrollments now that the recording is saved.
+      if (voiceClientRef.current) {
+        void syncVoiceprints({
+          namespace: settingsRef.current.voiceprintNamespace,
+        });
+      }
       if (uiGen === uiSessionGenRef.current) {
         const partialWarning =
           result.failedTranscriptCount > 0
@@ -569,7 +765,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       throw error;
     }
-  }, [refreshMeetings, emitAudioLevel]);
+  }, [refreshMeetings, syncVoiceprints, emitAudioLevel]);
 
   const discardRecording = useCallback(async () => {
     if (!recordingRef.current.isRecording) return;
@@ -589,7 +785,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       Haptics.NotificationFeedbackType.Warning
     ).catch(() => {});
     setRecording((prev) => ({ ...prev, isStopping: true }));
-    const discardResult = await controllerRef.current!.discard();
+    const discardResult = await controllerRef.current!.discard(
+      voiceClientRef.current
+    );
     await deactivateKeepAwake("meetily-live-recording").catch(() => {});
     interimTranslatorRef.current?.reset();
     lastWholeSecondRef.current = -1;
@@ -627,11 +825,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [refreshMeetings, refreshVoiceprints, emitAudioLevel]);
 
   const renameLiveSpeaker = useCallback(
-    async (fromSpeaker: string, toSpeaker: string) => {
+    async (
+      fromSpeaker: string,
+      toSpeaker: string,
+      contact?: SpeakerContactMetadata
+    ) => {
       const nextName = toSpeaker.trim();
       const controller = controllerRef.current;
       const meetingId = controller?.getMeetingId();
-      const audioPath = controller?.getAudioPath();
+      const audioPath = controller?.getAudioPath() ?? null;
       const sessionGen = controller?.getSessionGeneration();
       if (!controller || !meetingId || !nextName || sessionGen === undefined) {
         return;
@@ -640,7 +842,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      await renameSpeakerInMeeting(meetingId, fromSpeaker, nextName);
+      const affectedRawSpeakers = await renameSpeakerInMeeting(
+        meetingId,
+        fromSpeaker,
+        nextName
+      );
 
       // Re-verify session identity after async DB write so a discarded or
       // superseded recording is never mutated by a late rename.
@@ -670,22 +876,41 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             }
       );
 
-      // Passively enroll the speaker's voiceprint in the background, guarded
-      // against persisting if this meeting is discarded while enrollment is in flight.
+      // Hold speaker enrollment intent durably in `pending_voiceprint_enrollments`
+      // without uploading to Cloud D1 while this recording is still active, so
+      // discarding the recording guarantees zero leaked cloud voiceprints.
       const client = voiceClientRef.current;
-      if (client && audioPath) {
-        const rows = controller.getCommittedRows();
-        void passivelyEnrollSpeaker({
+      const rows = controller.getCommittedRows();
+      const fallbackRawSpeakers =
+        affectedRawSpeakers.length > 0
+          ? affectedRawSpeakers
+          : [
+              ...new Set(
+                rows
+                  .filter((r) => r.speaker === nextName)
+                  .map((r) => r.raw_speaker?.trim() || r.speaker?.trim() || "")
+                  .filter(Boolean)
+              ),
+            ];
+      if (client || audioPath) {
+        void enrollSpeakerFromMeeting({
           client,
           meetingId,
           audioPath,
           speakerName: nextName,
+          rawSpeakerLabels: fallbackRawSpeakers,
           rows,
+          namespace: settingsRef.current.voiceprintNamespace,
+          contact,
           selfCanonical: settingsRef.current.meLabel,
+          deferCloudUpload: true,
           shouldPersist: () => !discardedMeetingIdsRef.current.has(meetingId),
         })
           .then((res) => {
-            if (res.enrolled && !discardedMeetingIdsRef.current.has(meetingId)) {
+            if (
+              (res.enrolled || res.syncedToCloud) &&
+              !discardedMeetingIdsRef.current.has(meetingId)
+            ) {
               void refreshVoiceprints();
             }
           })
@@ -723,6 +948,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setTranslationMode,
       refreshCredentials,
       refreshVoiceprints,
+      syncVoiceprints,
       refreshMeetings,
       setMeetingTitleDraft,
       startRecording,
@@ -747,6 +973,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setTranslationMode,
       refreshCredentials,
       refreshVoiceprints,
+      syncVoiceprints,
       refreshMeetings,
       setMeetingTitleDraft,
       startRecording,

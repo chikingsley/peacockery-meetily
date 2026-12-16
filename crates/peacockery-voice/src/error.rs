@@ -81,6 +81,19 @@ impl Error {
         }
     }
 
+    /// HTTP status code if this error came from an HTTP response.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Error::Unauthorized => Some(401),
+            Error::Forbidden(_) => Some(403),
+            Error::NotFound(_) => Some(404),
+            Error::BadRequest { status, .. }
+            | Error::TextBackoff { status, .. }
+            | Error::Server { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
     /// True when retrying the same request later can succeed (network trouble or 5xx).
     pub fn is_transient(&self) -> bool {
         matches!(
@@ -145,6 +158,9 @@ mod tests {
             Error::from_status(409, String::new()),
             Error::BadRequest { status: 409, .. }
         ));
+        assert_eq!(Error::from_status(409, String::new()).status(), Some(409));
+        assert_eq!(Error::Unauthorized.status(), Some(401));
+        assert_eq!(Error::Config("bad".into()).status(), None);
         assert!(matches!(
             Error::from_status(502, String::new()),
             Error::Server { status: 502, .. }

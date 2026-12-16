@@ -85,6 +85,8 @@ mod tests {
                 "call_destinations",
                 "caption_translations",
                 "caption_translations_v2",
+                "cloud_voiceprint_samples",
+                "cloud_voiceprint_speakers",
                 "meeting_briefs",
                 "meeting_publications",
                 "meeting_reviews",
@@ -94,8 +96,10 @@ mod tests {
                 "text_request_schedule",
                 "transcript_edits",
                 "transcripts",
+                "voiceprint_deleted_slots",
                 "voiceprint_samples",
-                "voiceprint_suggestions"
+                "voiceprint_suggestions",
+                "voiceprint_sync_state"
             ]
         );
         db.cleanup().await;
@@ -250,6 +254,106 @@ mod tests {
         assert_eq!(en_to_zh.as_deref(), Some("哈囉"));
         assert_eq!(en_to_en.as_deref(), Some("Hello"));
         assert_eq!(zh_to_en_again.as_deref(), Some("Hello"));
+
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn voiceprint_namespace_scoping_migration_preserves_legacy_rows_as_local_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .min_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+
+        let full = sqlx::migrate!("./migrations");
+        let prior_migrations: Vec<sqlx::migrate::Migration> = full
+            .migrations
+            .iter()
+            .filter(|m| m.version < 20261216010000)
+            .cloned()
+            .collect();
+        let prior = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(prior_migrations),
+            ignore_missing: false,
+            locking: true,
+            no_tx: false,
+        };
+        prior.run(&pool).await.unwrap();
+
+        sqlx::raw_sql(
+            "INSERT INTO meetings(id, title, status) VALUES ('m-legacy', 'Legacy Call', 'stopped');
+             INSERT INTO voiceprint_samples(meeting_id, source, speaker_label, speaker_name, model, embedding_json, speech_seconds, updated_at)
+             VALUES ('m-legacy', 'final', 'Speaker 1', 'Legacy Person', 'wespeaker-samresnet100-vb2', '[1.0]', 20.0, '2026-12-10T00:00:00Z');
+             INSERT INTO voiceprint_sync_state(namespace, cursor, last_synced_at)
+             VALUES ('default', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = DatabaseManager::open(&path).await.unwrap();
+
+        let legacy: (String, String, String, Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT namespace, owner_scope, sync_state, cloud_sample_id, cloud_revision
+                 FROM voiceprint_samples WHERE meeting_id = 'm-legacy'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            legacy,
+            (
+                "".to_string(),
+                "".to_string(),
+                "local_only".to_string(),
+                None,
+                None
+            )
+        );
+
+        // Scoped inserts for the same (model, meeting_id, source, speaker_label) coexist with the legacy row.
+        sqlx::raw_sql(
+            "INSERT INTO voiceprint_samples
+                (owner_scope, namespace, meeting_id, source, speaker_label, speaker_name, model, embedding_json, speech_seconds, updated_at, sync_state)
+             VALUES
+                ('owner-a', 'ns1', 'm-legacy', 'final', 'Speaker 1', 'Person A1', 'wespeaker-samresnet100-vb2', '[1.0]', 20.0, '2026-12-16T00:00:00Z', 'pending'),
+                ('owner-a', 'ns2', 'm-legacy', 'final', 'Speaker 1', 'Person A2', 'wespeaker-samresnet100-vb2', '[1.0]', 20.0, '2026-12-16T00:00:00Z', 'pending'),
+                ('owner-b', 'ns1', 'm-legacy', 'final', 'Speaker 1', 'Person B1', 'wespeaker-samresnet100-vb2', '[1.0]', 20.0, '2026-12-16T00:00:00Z', 'pending');",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let total_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM voiceprint_samples WHERE meeting_id = 'm-legacy'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(total_rows, 4);
+
+        let sync_row: (String, String, i64, Option<String>) = sqlx::query_as(
+            "SELECT owner_scope, namespace, cursor_revision, cursor FROM voiceprint_sync_state",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            sync_row,
+            (
+                "".to_string(),
+                "default".to_string(),
+                0,
+                Some("2026-12-15T00:00:00Z".to_string())
+            )
+        );
 
         db.cleanup().await;
     }

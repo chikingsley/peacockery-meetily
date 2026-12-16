@@ -1,65 +1,119 @@
 import {
   buildSpeakerGallery,
-  canonicalPersonName,
-  MAX_ENROLL_SPEECH_S,
+  computeVoiceOwnerScope,
+  DEFAULT_VOICEPRINT_NAMESPACE,
+  isValidVoiceprintNamespace,
   parseSyncedVoiceprintsFile,
-  removeSpeakerOverlaps,
-  selectStridedSegments,
-  totalIntervalSeconds,
   type VoiceApiClient,
   type VoiceprintEntry,
+  type VoiceprintSampleDeleteResponse,
+  type VoiceprintSpeakerDeleteResponse,
+  type VoiceprintSpeakerMergeResponse,
+  type VoiceprintSpeakerUpdateRequest,
+  type VoiceprintSpeakerView,
 } from "@peacockery-meetily/shared";
 
 import { packSpeakerSegmentsWavBase64 } from "../../modules/pcm-recorder";
 import { getLocalDevSeed } from "../config/local-seed";
 import {
+  getDatabase,
   getSetting,
+  getVoiceprintSyncState,
+  hasUnsyncedLocalVoiceprints,
   listVoiceprintSummaries,
   loadAllVoiceprints,
   renameSpeakerInMeeting,
   setSetting,
   type TranscriptRow,
-  upsertLocalVoiceprint,
   upsertSeededVoiceprints,
 } from "../db/database";
 import {
-  collectTurnsBySpeaker,
   identifyMeetingSpeakersCore,
   type AutoNamedSpeaker,
   type IdentifySpeakersResult,
   type LiveProbeTier,
   type SuggestedSpeakerMatch,
 } from "./voiceprint-matcher";
+import {
+  cleanupDiscardedMeetingVoiceprintsCore,
+  deleteCloudSampleCore,
+  deleteCloudSpeakerCore,
+  enrollSpeakerFromMeetingCore,
+  mergeCloudSpeakersCore,
+  renameCloudSpeakerCore,
+  syncCloudVoiceprintsCore,
+  updateCloudSpeakerMetadataCore,
+  type DiscardVoiceprintCleanupResult,
+  type EnrollSpeakerResult,
+  type SpeakerContactMetadata,
+  type SyncCloudVoiceprintsResult,
+} from "./voiceprints-core";
 
 export type {
   AutoNamedSpeaker,
+  DiscardVoiceprintCleanupResult,
+  EnrollSpeakerResult,
   IdentifySpeakersResult,
   LiveProbeTier,
+  SpeakerContactMetadata,
   SuggestedSpeakerMatch,
+  SyncCloudVoiceprintsResult,
 };
 
+export async function getActiveVoiceprintNamespace(): Promise<string> {
+  const stored = await getSetting("voiceprint_namespace");
+  if (stored && isValidVoiceprintNamespace(stored)) {
+    return stored.trim();
+  }
+  const seedNs = getLocalDevSeed().voiceprints?.namespace?.trim();
+  if (seedNs && isValidVoiceprintNamespace(seedNs)) {
+    return seedNs;
+  }
+  return DEFAULT_VOICEPRINT_NAMESPACE;
+}
+
 /**
- * Auto-import GMK seeded voiceprints from local-seed.generated.ts on startup
+ * Auto-import seeded voiceprints from local-seed.generated.ts on startup
  * when new or not yet imported. Safe & idempotent.
  */
-export async function bootstrapSeededVoiceprints(): Promise<{
+export async function bootstrapSeededVoiceprints(ownerScope = ""): Promise<{
   imported: number;
   speakerCount: number;
   sampleCount: number;
   updatedAt: string | null;
 }> {
+  const activeNamespace = await getActiveVoiceprintNamespace();
   const seed = getLocalDevSeed();
   const vp = seed.voiceprints;
   if (vp && Array.isArray(vp.samples) && vp.samples.length > 0) {
-    const marker = `${vp.updated_at ?? ""}:${vp.samples.length}`;
+    const seedNamespace =
+      vp.namespace && isValidVoiceprintNamespace(vp.namespace)
+        ? vp.namespace.trim()
+        : activeNamespace;
+    let seedOwnerScope = "";
+    if (seed.baseUrl && seed.apiKey) {
+      try {
+        seedOwnerScope = computeVoiceOwnerScope(seed.baseUrl, seed.apiKey);
+      } catch {
+        seedOwnerScope = "";
+      }
+    }
+    const marker = `${seedOwnerScope}:${seedNamespace}:${vp.updated_at ?? ""}:${vp.samples.length}`;
     const lastMarker = await getSetting("voiceprints_seed_marker");
     if (lastMarker !== marker) {
-      const imported = await upsertSeededVoiceprints(vp.samples);
+      const imported = await upsertSeededVoiceprints(
+        vp.samples,
+        seedNamespace,
+        seedOwnerScope
+      );
       await setSetting("voiceprints_seed_marker", marker);
       if (vp.updated_at) {
         await setSetting("voiceprints_synced_at", vp.updated_at);
       }
-      const summary = await listVoiceprintSummaries();
+      const summary = await listVoiceprintSummaries(
+        activeNamespace,
+        ownerScope
+      );
       return {
         imported,
         speakerCount: summary.speakerCount,
@@ -69,8 +123,10 @@ export async function bootstrapSeededVoiceprints(): Promise<{
     }
   }
 
-  const summary = await listVoiceprintSummaries();
-  const syncedAt = await getSetting("voiceprints_synced_at");
+  const summary = await listVoiceprintSummaries(activeNamespace, ownerScope);
+  const syncState = await getVoiceprintSyncState(activeNamespace, ownerScope);
+  const syncedAt =
+    syncState?.last_synced_at ?? (await getSetting("voiceprints_synced_at"));
   return {
     imported: 0,
     speakerCount: summary.speakerCount,
@@ -80,17 +136,31 @@ export async function bootstrapSeededVoiceprints(): Promise<{
 }
 
 /** Manual import of a synced-voiceprints.json file from Settings. */
-export async function importVoiceprintsJson(rawJson: string): Promise<{
+export async function importVoiceprintsJson(
+  rawJson: string,
+  namespaceOverride?: string,
+  ownerScope = ""
+): Promise<{
   imported: number;
   speakerCount: number;
   sampleCount: number;
 }> {
   const parsed = parseSyncedVoiceprintsFile(JSON.parse(rawJson));
-  const imported = await upsertSeededVoiceprints(parsed.samples);
+  const activeNamespace =
+    namespaceOverride?.trim() || (await getActiveVoiceprintNamespace());
+  const targetNamespace =
+    parsed.namespace && isValidVoiceprintNamespace(parsed.namespace)
+      ? parsed.namespace.trim()
+      : activeNamespace;
+  const imported = await upsertSeededVoiceprints(
+    parsed.samples,
+    targetNamespace,
+    ownerScope
+  );
   if (parsed.updated_at) {
     await setSetting("voiceprints_synced_at", parsed.updated_at);
   }
-  const summary = await listVoiceprintSummaries();
+  const summary = await listVoiceprintSummaries(activeNamespace, ownerScope);
   return {
     imported,
     speakerCount: summary.speakerCount,
@@ -99,16 +169,52 @@ export async function importVoiceprintsJson(rawJson: string): Promise<{
 }
 
 export async function buildActiveGallery(
-  selfCanonical?: string | null
+  selfCanonical?: string | null,
+  namespace?: string,
+  ownerScope?: string
 ): Promise<VoiceprintEntry[]> {
-  const rows = await loadAllVoiceprints();
+  const activeNamespace =
+    namespace?.trim() || (await getActiveVoiceprintNamespace());
+  const rows = await loadAllVoiceprints(activeNamespace, ownerScope);
   return buildSpeakerGallery(rows, selfCanonical);
 }
 
 /**
+ * Two-way sync between local SQLite and Peacockery Voice Cloud Voiceprints API.
+ */
+export async function syncCloudVoiceprints(
+  client: VoiceApiClient,
+  options?: {
+    forceFull?: boolean;
+    namespace?: string;
+    shouldContinue?: () => boolean;
+  }
+): Promise<SyncCloudVoiceprintsResult> {
+  const db = await getDatabase();
+  const namespace =
+    options?.namespace?.trim() || (await getActiveVoiceprintNamespace());
+  const result = await syncCloudVoiceprintsCore(db, client, {
+    namespace,
+    forceFull: options?.forceFull,
+    shouldContinue: options?.shouldContinue,
+    packSegmentsForAudio: (audioPath, segmentsBySpeaker) =>
+      packSpeakerSegmentsWavBase64(audioPath, segmentsBySpeaker),
+  });
+  if (
+    result.synced &&
+    result.lastSyncedAt &&
+    (!options?.shouldContinue || options.shouldContinue())
+  ) {
+    await setSetting("voiceprints_synced_at", result.lastSyncedAt);
+  }
+  return result;
+}
+
+/**
  * Identify unknown diarized speakers (`Speaker 1`, `Speaker 2`, ...) against
- * the local seeded + enrolled voiceprint gallery via POST /v1/voiceprints/identify.
- * Supports both live periodic probing (6s / 14s / 30s tiers) and post-meeting identification.
+ * the cloud gallery (`gallery_namespace`) when synced and no local unsynced
+ * samples exist, or against the local gallery otherwise (with automatic local
+ * fallback on non-auth errors).
  */
 export async function identifyMeetingSpeakers(params: {
   client: VoiceApiClient;
@@ -116,11 +222,12 @@ export async function identifyMeetingSpeakers(params: {
   audioPath: string;
   rows: readonly Pick<
     TranscriptRow,
-    "speaker" | "transcript" | "audio_start_time" | "audio_end_time"
+    "speaker" | "raw_speaker" | "transcript" | "audio_start_time" | "audio_end_time"
   >[];
   isLiveProbe: boolean;
   alreadyProbedTiers?: Map<string, number>;
   selfCanonical?: string | null;
+  namespace?: string;
   shouldPersist?: () => boolean;
 }): Promise<IdentifySpeakersResult> {
   const {
@@ -134,10 +241,38 @@ export async function identifyMeetingSpeakers(params: {
     shouldPersist,
   } = params;
 
-  const gallery = await buildActiveGallery(selfCanonical);
+  const ownerScope = client.ownerScope;
+  const namespace =
+    params.namespace?.trim() || (await getActiveVoiceprintNamespace());
+  const [syncState, hasUnsynced] = await Promise.all([
+    getVoiceprintSyncState(namespace, ownerScope),
+    hasUnsyncedLocalVoiceprints(namespace, ownerScope),
+  ]);
+
+  let useCloudGallery =
+    syncState?.cursor_revision !== null &&
+    syncState?.cursor_revision !== undefined &&
+    !hasUnsynced;
+  let inlineGallery: VoiceprintEntry[] = [];
+
+  if (!useCloudGallery) {
+    inlineGallery = await buildActiveGallery(
+      selfCanonical,
+      namespace,
+      ownerScope
+    );
+    if (inlineGallery.length === 0 && !hasUnsynced && Boolean(namespace)) {
+      useCloudGallery = true;
+    }
+  }
+
   return identifyMeetingSpeakersCore({
     client,
-    gallery,
+    gallery: inlineGallery,
+    loadFallbackGallery: () =>
+      buildActiveGallery(selfCanonical, namespace, ownerScope),
+    galleryNamespace: namespace,
+    useCloudGallery,
     rows,
     isLiveProbe,
     alreadyProbedTiers,
@@ -154,89 +289,104 @@ export async function identifyMeetingSpeakers(params: {
 }
 
 /**
- * Passive voiceprint enrollment when a user renames a speaker chip in either
- * live recording or a past meeting. Extracts a 256-dim WeSpeaker embedding from
- * that speaker's clean segments and persists it in SQLite `voiceprints`.
+ * Enroll or reassign a speaker's voiceprint keyed on `(ownerScope, namespace,
+ * meetingId, rawSpeakerLabel)`. Writes to Cloud (`POST /v1/voiceprints/samples`)
+ * + local SQLite (or holds in `pending_voiceprint_enrollments` when offline or
+ * while an active live recording has `deferCloudUpload: true`).
  */
-export async function passivelyEnrollSpeaker(params: {
-  client: VoiceApiClient;
+export async function enrollSpeakerFromMeeting(params: {
+  client: VoiceApiClient | null;
+  ownerScope?: string;
   meetingId: string;
-  audioPath: string;
+  audioPath: string | null;
   speakerName: string;
+  rawSpeakerLabels?: readonly string[];
   rows: readonly Pick<
     TranscriptRow,
-    "speaker" | "transcript" | "audio_start_time" | "audio_end_time"
+    "speaker" | "raw_speaker" | "transcript" | "audio_start_time" | "audio_end_time"
   >[];
+  namespace?: string;
+  contact?: SpeakerContactMetadata;
   selfCanonical?: string | null;
+  deferCloudUpload?: boolean;
   shouldPersist?: () => boolean;
-}): Promise<{ enrolled: boolean; speechSeconds: number }> {
-  const {
+}): Promise<EnrollSpeakerResult> {
+  const db = await getDatabase();
+  const namespace =
+    params.namespace?.trim() || (await getActiveVoiceprintNamespace());
+  return enrollSpeakerFromMeetingCore(db, {
+    ...params,
+    namespace,
+    packSegments: async (segmentsBySpeaker) => {
+      if (!params.audioPath) {
+        return { wavBase64: "", segmentsBySpeaker: {}, totalSeconds: 0 };
+      }
+      return packSpeakerSegmentsWavBase64(params.audioPath, segmentsBySpeaker);
+    },
+  });
+}
+
+/** Backward-compatible alias for manual/passive speaker enrollment. */
+export const passivelyEnrollSpeaker = enrollSpeakerFromMeeting;
+
+/**
+ * Remove all pending voiceprint enrollments, local voiceprints, and any
+ * already-uploaded cloud samples belonging to a discarded recording.
+ */
+export async function cleanupDiscardedMeetingVoiceprints(
+  meetingId: string,
+  client: VoiceApiClient | null
+): Promise<DiscardVoiceprintCleanupResult> {
+  const db = await getDatabase();
+  return cleanupDiscardedMeetingVoiceprintsCore(db, { client, meetingId });
+}
+
+export async function renameCloudSpeaker(
+  client: VoiceApiClient,
+  speakerId: string,
+  newDisplayName: string,
+  expectedRevision?: number
+): Promise<VoiceprintSpeakerView> {
+  const db = await getDatabase();
+  return renameCloudSpeakerCore(
+    db,
     client,
-    meetingId,
-    audioPath,
-    speakerName,
-    rows,
-    selfCanonical,
-    shouldPersist,
-  } = params;
+    speakerId,
+    newDisplayName,
+    expectedRevision
+  );
+}
 
-  if (shouldPersist && !shouldPersist()) {
-    return { enrolled: false, speechSeconds: 0 };
-  }
+export async function updateCloudSpeakerMetadata(
+  client: VoiceApiClient,
+  speakerId: string,
+  patch: VoiceprintSpeakerUpdateRequest
+): Promise<VoiceprintSpeakerView> {
+  const db = await getDatabase();
+  return updateCloudSpeakerMetadataCore(db, client, speakerId, patch);
+}
 
-  const canonical = canonicalPersonName(speakerName, selfCanonical);
-  if (!canonical) {
-    return { enrolled: false, speechSeconds: 0 };
-  }
+export async function mergeCloudSpeakers(
+  client: VoiceApiClient,
+  targetSpeakerId: string,
+  sourceSpeakerId: string
+): Promise<VoiceprintSpeakerMergeResponse> {
+  const db = await getDatabase();
+  return mergeCloudSpeakersCore(db, client, targetSpeakerId, sourceSpeakerId);
+}
 
-  const rawTurns = collectTurnsBySpeaker(rows);
-  const cleanTurns = removeSpeakerOverlaps(rawTurns);
-  const speakerSegs = cleanTurns[speakerName] ?? cleanTurns[canonical];
-  if (!speakerSegs || speakerSegs.length === 0) {
-    return { enrolled: false, speechSeconds: 0 };
-  }
+export async function deleteCloudSpeaker(
+  client: VoiceApiClient,
+  speakerId: string
+): Promise<VoiceprintSpeakerDeleteResponse> {
+  const db = await getDatabase();
+  return deleteCloudSpeakerCore(db, client, speakerId);
+}
 
-  const cleanTotal = totalIntervalSeconds(speakerSegs);
-  // Require at least 4s of clean non-overlapping speech for a reliable voiceprint.
-  if (cleanTotal < 4.0) {
-    return { enrolled: false, speechSeconds: cleanTotal };
-  }
-
-  if (shouldPersist && !shouldPersist()) {
-    return { enrolled: false, speechSeconds: 0 };
-  }
-
-  const strided = selectStridedSegments(speakerSegs, MAX_ENROLL_SPEECH_S);
-  const packed = await packSpeakerSegmentsWavBase64(audioPath, {
-    [canonical]: strided,
-  });
-  const remappedSegs = packed.segmentsBySpeaker[canonical];
-  if (!packed.wavBase64 || !remappedSegs || remappedSegs.length === 0) {
-    return { enrolled: false, speechSeconds: 0 };
-  }
-
-  if (shouldPersist && !shouldPersist()) {
-    return { enrolled: false, speechSeconds: 0 };
-  }
-
-  const created = await client.createVoiceprint({
-    audio_base64: packed.wavBase64,
-    segments: remappedSegs,
-    max_speech_seconds: MAX_ENROLL_SPEECH_S,
-  });
-
-  if (shouldPersist && !shouldPersist()) {
-    return { enrolled: false, speechSeconds: 0 };
-  }
-
-  await upsertLocalVoiceprint({
-    speakerName: canonical,
-    sourceId: meetingId,
-    sourceKind: "mobile_meeting",
-    speakerLabel: canonical,
-    embedding: created.voiceprint,
-    speechSeconds: created.speech_seconds,
-  });
-
-  return { enrolled: true, speechSeconds: created.speech_seconds };
+export async function deleteCloudSample(
+  client: VoiceApiClient,
+  sampleId: string
+): Promise<VoiceprintSampleDeleteResponse> {
+  const db = await getDatabase();
+  return deleteCloudSampleCore(db, client, sampleId);
 }

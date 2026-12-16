@@ -8,6 +8,7 @@ pub mod final_transcript;
 pub mod live;
 mod meeting_focus;
 mod outlook_calendar;
+mod outlook_contacts;
 mod outlook_secret;
 pub mod publication;
 pub mod recording_context;
@@ -137,6 +138,13 @@ pub fn run() {
             voiceprints::voiceprint_status,
             voiceprints::backfill_voiceprints,
             voiceprints::identify_meeting_speakers,
+            voiceprints::sync_voiceprint_gallery,
+            voiceprints::list_voiceprint_speakers,
+            voiceprints::upsert_voiceprint_speaker,
+            voiceprints::update_voiceprint_speaker,
+            voiceprints::merge_voiceprint_speaker,
+            voiceprints::delete_voiceprint_speaker,
+            outlook_contacts::search_outlook_contacts,
             summary::review::meeting_review,
             briefs::meeting_brief,
             outlook_calendar::change_call_task,

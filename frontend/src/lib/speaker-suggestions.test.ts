@@ -1,11 +1,16 @@
 import { describe, expect, test } from "bun:test";
 
-import type { CalendarEvent } from "@/types/voice";
+import type {
+  CalendarEvent,
+  OutlookContact,
+  VoiceprintSpeakerItem,
+} from "@/types/voice";
 
 import {
   buildSpeakerSuggestions,
   calendarEventsForMeeting,
   cleanParticipantName,
+  filterSpeakerSuggestions,
   isGenericSpeakerLabel,
 } from "./speaker-suggestions";
 
@@ -270,6 +275,284 @@ describe("buildSpeakerSuggestions", () => {
       { badge: "52% voice", name: "Howard Hsu" },
       { isMe: true, name: "Chi" },
       { name: "David Kenzler" },
+    ]);
+  });
+
+  test("ranks all 7 sources cleanly, deduplicates across groups, and attaches contact metadata", () => {
+    const voiceprintSpeakers: VoiceprintSpeakerItem[] = [
+      {
+        aliases: ["Alex"],
+        company: "Acme Corp",
+        contact_ref: "outlook:contact:1",
+        display_name: "Alex Rivera",
+        email: "alex@acme.example",
+        id: "spk_1",
+        namespace: "team-alpha",
+        notes: null,
+        phone: "+1-555-0101",
+        sample_count: 3,
+        source: "cloud",
+        speech_seconds: 95,
+        updated_at: "2026-12-16T00:00:00Z",
+      },
+      {
+        aliases: ["Mo"],
+        company: "Northwind Labs",
+        contact_ref: null,
+        display_name: "Morgan Lee",
+        email: "morgan@northwind.example",
+        id: "spk_2",
+        namespace: "team-alpha",
+        notes: null,
+        phone: null,
+        sample_count: 1,
+        source: "cloud",
+        speech_seconds: 24,
+        updated_at: "2026-12-16T00:00:00Z",
+      },
+    ];
+
+    const directoryContacts: OutlookContact[] = [
+      {
+        company: "Acme Corp",
+        contact_ref: "outlook:contact:1",
+        display_name: "Alex Rivera (Acme Corp)",
+        email: "alex@acme.example",
+        phone: "+1-555-0101",
+      },
+      {
+        company: "Fabrikam",
+        contact_ref: "outlook:contact:3",
+        display_name: "Patel, Jordan (Fabrikam)",
+        email: "jordan@fabrikam.example",
+        phone: "+1-555-0303",
+      },
+      {
+        company: "Self Org",
+        contact_ref: "outlook:contact:self",
+        display_name: "Taylor Kim",
+        email: "taylor@example.org",
+        phone: null,
+      },
+    ];
+
+    const groups = buildSpeakerSuggestions({
+      calendarEvents: [
+        makeEvent({
+          invitees: [
+            { email: "alex@acme.example", name: "Alex Rivera (Acme Corp)" },
+          ],
+        }),
+      ],
+      contactName: "Sam Carter",
+      currentSpeaker: "Speaker 2",
+      directoryContacts,
+      existingSpeakers: ["Speaker 2", "Dana Brooks", "Speaker 3"],
+      meLabel: "Taylor",
+      selfEmail: "taylor@example.org",
+      themLabel: "Them",
+      voiceprintSpeakers,
+      voiceprintSuggestions: [
+        {
+          candidate_name: "Riley Vance",
+          label: "Speaker 2",
+          reason: "voiceprint",
+          score: 0.61,
+        },
+      ],
+    });
+
+    // (1) voiceprint hint, (2) meLabel, (3) call destination, (4) calendar invitee
+    expect(groups.people).toEqual([
+      { badge: "61% voice", name: "Riley Vance" },
+      { isMe: true, name: "Taylor" },
+      { name: "Sam Carter" },
+      { name: "Alex Rivera" },
+    ]);
+
+    // (5) other transcript speakers
+    expect(groups.transcript).toEqual([
+      { name: "Dana Brooks" },
+      { name: "Speaker 3" },
+      { name: "Them" },
+    ]);
+
+    // (6) enrolled voiceprint speakers (Alex Rivera deduplicated because already in invitees)
+    expect(groups.voiceprints).toEqual([
+      {
+        badge: "1 sample",
+        name: "Morgan Lee",
+        searchText: "Morgan Lee Mo Northwind Labs morgan@northwind.example",
+        subtitle: "Northwind Labs · morgan@northwind.example",
+      },
+    ]);
+
+    // (7) directory contacts (Alex deduplicated, Taylor selfEmail skipped, Jordan included with metadata)
+    expect(groups.contacts).toEqual([
+      {
+        contact: {
+          company: "Fabrikam",
+          contact_ref: "outlook:contact:3",
+          display_name: "Jordan Patel",
+          email: "jordan@fabrikam.example",
+          phone: "+1-555-0303",
+        },
+        name: "Jordan Patel",
+        searchText:
+          "Jordan Patel Patel, Jordan (Fabrikam) Fabrikam jordan@fabrikam.example +1-555-0303",
+        subtitle: "Fabrikam · jordan@fabrikam.example",
+      },
+    ]);
+  });
+
+  test("filters across 100+ voiceprints and contacts without truncating matches", () => {
+    const manyVoiceprints: VoiceprintSpeakerItem[] = Array.from(
+      { length: 120 },
+      (_, idx) => ({
+        aliases: idx === 115 ? ["AliasTarget"] : [],
+        company: idx === 115 ? "Contoso Precision" : "Vendor Co",
+        contact_ref: null,
+        display_name: `Enrolled Person ${idx + 1}`,
+        email: `person${idx + 1}@vendor.example`,
+        id: `spk_${idx + 1}`,
+        namespace: "default",
+        notes: null,
+        phone: null,
+        sample_count: 2,
+        source: "cloud",
+        speech_seconds: 30,
+        updated_at: "2026-12-16T00:00:00Z",
+      })
+    );
+
+    const groups = buildSpeakerSuggestions({
+      currentSpeaker: "Speaker 1",
+      directoryContacts: [
+        {
+          company: "Contoso Precision",
+          contact_ref: "outlook:contact:99",
+          display_name: "Casey Lin",
+          email: "casey@contoso.example",
+          phone: null,
+        },
+      ],
+      meLabel: "Host",
+      voiceprintSpeakers: manyVoiceprints,
+    });
+
+    // Initial state where input equals currentSpeaker stays unfiltered across all 120 entries.
+    const initial = filterSpeakerSuggestions(groups, "Speaker 1", "Speaker 1");
+    expect(initial.voiceprints).toHaveLength(120);
+    expect(initial.contacts).toHaveLength(1);
+
+    // Multi-source search matches both voiceprint #116 (by company/alias) and contact Casey Lin.
+    const byCompany = filterSpeakerSuggestions(groups, "contoso", "Speaker 1");
+    expect(byCompany.voiceprints.map((item) => item.name)).toEqual([
+      "Enrolled Person 116",
+    ]);
+    expect(byCompany.contacts.map((item) => item.name)).toEqual(["Casey Lin"]);
+
+    const byAlias = filterSpeakerSuggestions(
+      groups,
+      "aliastarget",
+      "Speaker 1"
+    );
+
+    expect(byAlias.voiceprints.map((item) => item.name)).toEqual([
+      "Enrolled Person 116",
+    ]);
+  });
+
+  test("keeps distinct same-name directory contacts as separate rows with their own metadata", () => {
+    const groups = buildSpeakerSuggestions({
+      currentSpeaker: "Speaker 1",
+      directoryContacts: [
+        {
+          company: "Acme Corp",
+          contact_ref: "outlook:contact:1",
+          display_name: "John Smith",
+          email: "john@acme.example",
+          phone: "+1-555-1000",
+        },
+        {
+          company: "Beta LLC",
+          contact_ref: "outlook:contact:2",
+          display_name: "John Smith",
+          email: "john@beta.example",
+          phone: "+1-555-2000",
+        },
+        {
+          company: "Gamma Inc",
+          contact_ref: "outlook:contact:3",
+          display_name: "John Smith",
+          email: null,
+          phone: "+1-555-3000",
+        },
+      ],
+      meLabel: "Host",
+    });
+
+    expect(groups.contacts).toHaveLength(3);
+    expect(groups.contacts.map((c) => c.contact?.contact_ref)).toEqual([
+      "outlook:contact:1",
+      "outlook:contact:2",
+      "outlook:contact:3",
+    ]);
+    expect(groups.contacts.map((c) => c.subtitle)).toEqual([
+      "Acme Corp · john@acme.example",
+      "Beta LLC · john@beta.example",
+      "Gamma Inc",
+    ]);
+  });
+
+  test("preserves case-distinct contact_ref IDs as separate suggestions without collapsing", () => {
+    const groups = buildSpeakerSuggestions({
+      currentSpeaker: "Speaker 1",
+      directoryContacts: [
+        {
+          company: "Acme Corp",
+          contact_ref: "outlook:contact:AAMkAbc",
+          display_name: "Alice Chen",
+          email: "alice.one@acme.example",
+          phone: "+1-555-1100",
+        },
+        {
+          company: "Beta LLC",
+          contact_ref: "outlook:contact:AAMkabc",
+          display_name: "Alice Chen",
+          email: "alice.two@beta.example",
+          phone: "+1-555-2200",
+        },
+        {
+          company: "Gamma Inc",
+          contact_ref: "outlook:contact:AAMkXyz",
+          display_name: "Morgan Lee",
+          email: null,
+          phone: null,
+        },
+        {
+          company: "Delta Co",
+          contact_ref: "outlook:contact:AAMkxyz",
+          display_name: "Morgan Lee",
+          email: null,
+          phone: null,
+        },
+      ],
+      meLabel: "Host",
+    });
+
+    expect(groups.contacts).toHaveLength(4);
+    expect(groups.contacts.map((c) => c.contact?.contact_ref)).toEqual([
+      "outlook:contact:AAMkAbc",
+      "outlook:contact:AAMkabc",
+      "outlook:contact:AAMkXyz",
+      "outlook:contact:AAMkxyz",
+    ]);
+    expect(groups.contacts.map((c) => c.contact?.email)).toEqual([
+      "alice.one@acme.example",
+      "alice.two@beta.example",
+      null,
+      null,
     ]);
   });
 });

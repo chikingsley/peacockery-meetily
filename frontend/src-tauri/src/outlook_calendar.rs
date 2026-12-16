@@ -12,17 +12,44 @@ const ROOT: &str = "https://outlook.office.com/api/v2.0";
 
 static RENEW_AFTER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 static CONNECTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OUTLOOK_ACCOUNT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const OUTLOOK_BUSY: &str = "Meetily is checking Outlook. Try again when the check finishes.";
+
+pub(crate) fn account_epoch() -> u64 {
+    OUTLOOK_ACCOUNT_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn bump_account_epoch() -> u64 {
+    let next = OUTLOOK_ACCOUNT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    crate::outlook_contacts::clear_cache();
+    next
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutlookHttpError {
+    Unauthorized,
+    Other(String),
+}
+
+impl OutlookHttpError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Unauthorized => "Outlook returned HTTP 401 when reading the calendar.".into(),
+            Self::Other(msg) => msg,
+        }
+    }
+}
+
 struct Guard;
 impl Drop for Guard {
     fn drop(&mut self) {
         CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
-#[derive(Serialize, Deserialize)]
-struct Auth {
-    token: String,
-    account: String,
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Auth {
+    pub(crate) token: String,
+    pub(crate) account: String,
 }
 /// `outlook-calendar.json`; an empty calendar means none is selected.
 #[derive(Default, Serialize, Deserialize)]
@@ -91,6 +118,56 @@ async fn current_auth(app: &tauri::AppHandle) -> Result<Option<Auth>, String> {
     }
     read_auth(app)
 }
+pub(crate) async fn active_auth_for_contacts(app: &tauri::AppHandle) -> Option<Auth> {
+    if let Ok(Some(auth)) = read_auth(app) {
+        if token_identity(&auth.token).is_some() {
+            return Some(auth);
+        }
+    }
+    if CONNECTING.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    current_auth(app).await.ok().flatten()
+}
+
+/// Force one token renewal after an HTTP 401 response even when the cached JWT has not yet
+/// reached its local `exp` timestamp. Never returns an auth belonging to a different epoch.
+pub(crate) async fn force_renew_auth_for_contacts(
+    app: &tauri::AppHandle,
+    stale_token: &str,
+) -> Option<Auth> {
+    let epoch_before = account_epoch();
+    if let Ok(Some(current)) = read_auth(app) {
+        if current.token != stale_token && token_identity(&current.token).is_some() {
+            return (account_epoch() == epoch_before).then_some(current);
+        }
+    }
+    if CONNECTING.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    if chrono::Utc::now().timestamp() < RENEW_AFTER.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    if capture(app, false).await.is_err() {
+        RENEW_AFTER.store(
+            chrono::Utc::now().timestamp() + 300,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        return None;
+    }
+    if account_epoch() != epoch_before {
+        return None;
+    }
+    read_auth(app)
+        .ok()
+        .flatten()
+        .filter(|auth| auth.token != stale_token)
+}
+
+pub(crate) async fn get_outlook_json(auth: &Auth, path: &str) -> Result<Value, OutlookHttpError> {
+    get_checked(auth, path).await
+}
+
 fn selection_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(app
         .path()
@@ -108,7 +185,7 @@ fn selection(app: &tauri::AppHandle) -> Selection {
 fn parse_selection(bytes: &[u8]) -> Selection {
     serde_json::from_slice(bytes).unwrap_or_default()
 }
-async fn get(auth: &Auth, path: &str) -> Result<Value, String> {
+async fn get_checked(auth: &Auth, path: &str) -> Result<Value, OutlookHttpError> {
     let url = if path.starts_with("https://outlook.office.com/api/v2.0/") {
         path.to_string()
     } else {
@@ -118,24 +195,32 @@ async fn get(auth: &Auth, path: &str) -> Result<Value, String> {
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| OutlookHttpError::Other(e.to_string()))?
         .get(url)
         .bearer_auth(&auth.token)
         .header("x-anchormailbox", &auth.account)
         .header("Prefer", "outlook.timezone=\"UTC\"")
         .send()
         .await
-        .map_err(|_| "Calendar connection failed. Try again.".to_string())?;
+        .map_err(|_| OutlookHttpError::Other("Calendar connection failed. Try again.".into()))?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(OutlookHttpError::Unauthorized);
+    }
     if !response.status().is_success() {
-        return Err(format!(
+        return Err(OutlookHttpError::Other(format!(
             "Outlook returned HTTP {} when reading the calendar.",
             response.status().as_u16()
-        ));
+        )));
     }
-    response
-        .json()
+    response.json().await.map_err(|_| {
+        OutlookHttpError::Other("Outlook returned an unreadable calendar response.".into())
+    })
+}
+
+async fn get(auth: &Auth, path: &str) -> Result<Value, String> {
+    get_checked(auth, path)
         .await
-        .map_err(|_| "Outlook returned an unreadable calendar response.".into())
+        .map_err(OutlookHttpError::into_message)
 }
 fn token_identity(token: &str) -> Option<String> {
     let part = token.split('.').nth(1)?;
@@ -238,6 +323,7 @@ pub fn outlook_disconnect(app: tauri::AppHandle) -> Result<(), String> {
     if CONNECTING.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("Finish Outlook sign-in before disconnecting.".into());
     }
+    bump_account_epoch();
     std::fs::write(
         selection_path(&app)?,
         serde_json::to_vec(&Selection::default()).map_err(|e| e.to_string())?,
@@ -264,6 +350,7 @@ pub async fn outlook_connect(app: tauri::AppHandle) -> Result<Connection, String
     let result = capture(&app, true).await;
     if result.is_ok() {
         RENEW_AFTER.store(0, std::sync::atomic::Ordering::SeqCst);
+        bump_account_epoch();
     }
     result
 }

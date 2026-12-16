@@ -22,6 +22,8 @@ export const ACTIVATION_REDEEM_URL =
 export const REALTIME_SAMPLE_RATE = 16_000;
 export const REALTIME_FRAME_SAMPLES = 1_600;
 export const REALTIME_FRAME_BYTES = REALTIME_FRAME_SAMPLES * 2;
+export const MAX_GALLERY_BATCH_SAMPLES = 100;
+export const MAX_GALLERY_PAGE_LIMIT = 500;
 
 export interface CuratedModelOption {
   id: string;
@@ -348,6 +350,171 @@ export function normalizeBaseUrl(baseUrl: string): string {
 }
 
 // ---------------------------------------------------------------------------
+// Pure-TS SHA-256 for credential-safe owner_scope fingerprinting (FIPS 180-4)
+// Works synchronously in Hermes (React Native), browsers, and Bun without
+// requiring WebCrypto or storing raw API keys in SQLite.
+// ---------------------------------------------------------------------------
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+  0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function encodeUtf8Bytes(input: string): Uint8Array {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(input);
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i < input.length; i += 1) {
+    let codePoint = input.charCodeAt(i);
+    if (
+      codePoint >= 0xd800 &&
+      codePoint <= 0xdbff &&
+      i + 1 < input.length
+    ) {
+      const next = input.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        codePoint =
+          0x10000 + ((codePoint - 0xd800) << 10) + (next - 0xdc00);
+        i += 1;
+      }
+    }
+    if (codePoint <= 0x7f) {
+      bytes.push(codePoint);
+    } else if (codePoint <= 0x7ff) {
+      bytes.push(0xc0 | (codePoint >> 6), 0x80 | (codePoint & 0x3f));
+    } else if (codePoint <= 0xffff) {
+      bytes.push(
+        0xe0 | (codePoint >> 12),
+        0x80 | ((codePoint >> 6) & 0x3f),
+        0x80 | (codePoint & 0x3f)
+      );
+    } else {
+      bytes.push(
+        0xf0 | (codePoint >> 18),
+        0x80 | ((codePoint >> 12) & 0x3f),
+        0x80 | ((codePoint >> 6) & 0x3f),
+        0x80 | (codePoint & 0x3f)
+      );
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+export function sha256Hex(input: string): string {
+  const bytes = encodeUtf8Bytes(input);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+
+  const view = new DataView(padded.buffer);
+  const highBits = Math.floor(bitLen / 0x1_0000_0000);
+  const lowBits = bitLen >>> 0;
+  view.setUint32(paddedLen - 8, highBits, false);
+  view.setUint32(paddedLen - 4, lowBits, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const w15 = w[i - 15];
+      const w2 = w[i - 2];
+      const s0 =
+        ((w15 >>> 7) | (w15 << 25)) ^
+        ((w15 >>> 18) | (w15 << 14)) ^
+        (w15 >>> 3);
+      const s1 =
+        ((w2 >>> 17) | (w2 << 15)) ^
+        ((w2 >>> 19) | (w2 << 13)) ^
+        (w2 >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const S1 =
+        ((e >>> 6) | (e << 26)) ^
+        ((e >>> 11) | (e << 21)) ^
+        ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 =
+        ((a >>> 2) | (a << 30)) ^
+        ((a >>> 13) | (a << 19)) ^
+        ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((word) => word.toString(16).padStart(8, "0"))
+    .join("");
+}
+
+/**
+ * Compute an irreversible SHA-256 owner scope fingerprint bound to `(baseUrl, apiKey)`.
+ * Never stores or exposes the raw API key.
+ */
+export function computeVoiceOwnerScope(baseUrl: string, apiKey: string): string {
+  const normalized = normalizeBaseUrl(baseUrl);
+  const trimmedKey = apiKey.trim();
+  if (!trimmedKey) {
+    throw new VoiceApiError("API key is empty.");
+  }
+  return `sha256:${sha256Hex(`${normalized}\0${trimmedKey}`)}`;
+}
+
+// ---------------------------------------------------------------------------
 // API Request / Response Types
 // ---------------------------------------------------------------------------
 
@@ -449,11 +616,163 @@ export interface VoiceprintCreateResponse {
   processing_s: number;
 }
 
+export interface VoiceprintSpeakerView {
+  id: string;
+  namespace: string;
+  display_name: string;
+  aliases: string[];
+  email: string | null;
+  company: string | null;
+  phone: string | null;
+  contact_ref: string | null;
+  notes: string | null;
+  revision: number;
+  sample_count: number;
+  speech_seconds: number;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+export interface VoiceprintSampleView {
+  id: string;
+  speaker_id: string;
+  speaker_name: string;
+  namespace: string;
+  model: string;
+  source_id: string;
+  source_kind: string;
+  speaker_label: string;
+  speech_seconds: number;
+  revision: number;
+  embedding?: number[];
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+export interface VoiceprintGalleryQuery {
+  namespace?: string;
+  model?: string;
+  since?: string;
+  sinceRevision?: number;
+  since_revision?: number;
+  pageToken?: string;
+  page_token?: string;
+  limit?: number;
+  includeEmbeddings?: boolean;
+  includeDeleted?: boolean;
+}
+
+export interface VoiceprintGalleryResponse {
+  namespace: string;
+  server_time: string;
+  snapshot_revision?: number;
+  cursor_revision: number;
+  has_more: boolean;
+  next_page_token?: string | null;
+  next_revision: number | null;
+  speaker_count: number;
+  sample_count: number;
+  speakers: VoiceprintSpeakerView[];
+  samples: VoiceprintSampleView[];
+}
+
+export interface VoiceprintSpeakerUpsertRequest {
+  display_name: string;
+  namespace?: string;
+  aliases?: string[];
+  email?: string | null;
+  company?: string | null;
+  phone?: string | null;
+  contact_ref?: string | null;
+  notes?: string | null;
+}
+
+export interface VoiceprintSpeakerUpdateRequest {
+  display_name?: string;
+  aliases?: string[];
+  email?: string | null;
+  company?: string | null;
+  phone?: string | null;
+  contact_ref?: string | null;
+  notes?: string | null;
+  expected_revision?: number;
+}
+
+export interface VoiceprintSpeakerMergeRequest {
+  source_speaker_id: string;
+}
+
+export interface VoiceprintSpeakerMergeResponse {
+  merged_source_speaker_id: string;
+  moved_sample_count: number;
+  speaker: VoiceprintSpeakerView;
+  superseded_sample_count: number;
+}
+
+export interface VoiceprintSpeakerDeleteResponse {
+  deleted: true;
+  speaker_id: string;
+}
+
+export interface VoiceprintSampleDeleteResponse {
+  deleted: true;
+  sample_id: string;
+}
+
+export interface VoiceprintSampleUpsertItem {
+  source_id: string;
+  source_kind: string;
+  speaker_label: string;
+  speaker_id?: string;
+  speaker_name?: string;
+  embedding?: number[];
+  input_key?: string;
+  audio_base64?: string;
+  segments?: VoiceprintSegment[];
+  max_speech_seconds?: number;
+  model?: string;
+  speech_seconds?: number;
+  aliases?: string[];
+  email?: string | null;
+  company?: string | null;
+  phone?: string | null;
+  contact_ref?: string | null;
+  notes?: string | null;
+}
+
+export interface VoiceprintSingleSampleUpsertRequest
+  extends VoiceprintSampleUpsertItem {
+  namespace?: string;
+  include_embeddings?: boolean;
+}
+
+export interface VoiceprintBatchSamplesUpsertRequest {
+  namespace?: string;
+  include_embeddings?: boolean;
+  samples: VoiceprintSampleUpsertItem[];
+}
+
+export type VoiceprintSamplesUpsertRequest =
+  | VoiceprintBatchSamplesUpsertRequest
+  | VoiceprintSingleSampleUpsertRequest;
+
+export interface VoiceprintSamplesUpsertResponse {
+  namespace: string;
+  created_speaker_count: number;
+  upserted_count: number;
+  speakers: VoiceprintSpeakerView[];
+  samples: VoiceprintSampleView[];
+}
+
 export interface VoiceprintIdentifyRequest {
   input_key?: string;
   audio_base64?: string;
   segments_by_speaker?: Record<string, VoiceprintSegment[]>;
-  voiceprints: VoiceprintEntry[];
+  voiceprints?: VoiceprintEntry[];
+  gallery_namespace?: string;
+  gallery_model?: string;
   matching?: VoiceprintMatchingOptions;
   max_speech_seconds?: number;
   include_embeddings?: boolean;
@@ -494,7 +813,9 @@ export interface VoiceprintMatchRequest {
     speech_seconds?: number;
     windows_used?: number;
   }[];
-  voiceprints: VoiceprintEntry[];
+  voiceprints?: VoiceprintEntry[];
+  gallery_namespace?: string;
+  gallery_model?: string;
   matching?: VoiceprintMatchingOptions;
 }
 
@@ -551,6 +872,7 @@ export function pollDelayMs(pollIndex: number): number {
 
 export class VoiceApiClient {
   readonly baseUrl: string;
+  readonly ownerScope: string;
   private readonly apiKey: string;
   private readonly appId: string;
   private readonly appVersion: string;
@@ -565,6 +887,7 @@ export class VoiceApiClient {
       throw new VoiceApiError("API key is empty.");
     }
     this.apiKey = config.apiKey.trim();
+    this.ownerScope = computeVoiceOwnerScope(this.baseUrl, this.apiKey);
     this.appId = config.appId ?? "peacockery-meetily-mobile";
     this.appVersion = config.appVersion ?? "0.1.0";
     this.platform = config.platform ?? "mobile";
@@ -908,6 +1231,174 @@ export class VoiceApiClient {
       });
       polls += 1;
     }
+  }
+
+  getVoiceprintGallery(
+    query: VoiceprintGalleryQuery = {}
+  ): Promise<VoiceprintGalleryResponse> {
+    const params: [string, string][] = [];
+    if (query.namespace?.trim()) {
+      params.push(["namespace", query.namespace.trim()]);
+    }
+    if (query.model?.trim()) {
+      params.push(["model", query.model.trim()]);
+    }
+    if (query.since?.trim()) {
+      params.push(["since", query.since.trim()]);
+    }
+    const sinceRevision = query.sinceRevision ?? query.since_revision;
+    if (sinceRevision !== undefined) {
+      if (!Number.isInteger(sinceRevision) || sinceRevision < 0) {
+        throw new VoiceApiError(
+          "since_revision must be a non-negative integer.",
+          { status: 400 }
+        );
+      }
+      params.push(["since_revision", String(sinceRevision)]);
+    }
+    const pageToken = query.pageToken ?? query.page_token;
+    if (pageToken !== undefined) {
+      const trimmedToken = pageToken.trim();
+      if (trimmedToken.length === 0 || trimmedToken.length > 2048) {
+        throw new VoiceApiError(
+          "page_token must be between 1 and 2048 characters.",
+          { status: 400 }
+        );
+      }
+      params.push(["page_token", trimmedToken]);
+    }
+    if (query.limit !== undefined) {
+      if (
+        !Number.isInteger(query.limit) ||
+        query.limit < 1 ||
+        query.limit > MAX_GALLERY_PAGE_LIMIT
+      ) {
+        throw new VoiceApiError(
+          `limit must be an integer between 1 and ${MAX_GALLERY_PAGE_LIMIT}.`,
+          { status: 400 }
+        );
+      }
+      params.push(["limit", String(query.limit)]);
+    }
+    if (query.includeEmbeddings !== undefined) {
+      params.push([
+        "include_embeddings",
+        query.includeEmbeddings ? "true" : "false",
+      ]);
+    }
+    if (query.includeDeleted !== undefined) {
+      params.push(["include_deleted", query.includeDeleted ? "true" : "false"]);
+    }
+    const qs =
+      params.length > 0
+        ? `?${params
+            .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+            .join("&")}`
+        : "";
+    return this.requestJson<VoiceprintGalleryResponse>(
+      `v1/voiceprints/gallery${qs}`,
+      {
+        method: "GET",
+        timeoutMs: 45_000,
+      }
+    );
+  }
+
+  upsertVoiceprintSpeaker(
+    body: VoiceprintSpeakerUpsertRequest
+  ): Promise<VoiceprintSpeakerView> {
+    return this.requestJson<VoiceprintSpeakerView>("v1/voiceprints/speakers", {
+      method: "POST",
+      timeoutMs: 30_000,
+      body: JSON.stringify(body),
+    });
+  }
+
+  updateVoiceprintSpeaker(
+    speakerId: string,
+    body: VoiceprintSpeakerUpdateRequest
+  ): Promise<VoiceprintSpeakerView> {
+    const trimmed = speakerId.trim();
+    if (!trimmed) {
+      throw new VoiceApiError("Speaker ID is empty.", { status: 400 });
+    }
+    return this.requestJson<VoiceprintSpeakerView>(
+      `v1/voiceprints/speakers/${encodeURIComponent(trimmed)}`,
+      {
+        method: "PATCH",
+        timeoutMs: 30_000,
+        body: JSON.stringify(body),
+      }
+    );
+  }
+
+  mergeVoiceprintSpeaker(
+    targetSpeakerId: string,
+    sourceSpeakerId: string
+  ): Promise<VoiceprintSpeakerMergeResponse> {
+    const target = targetSpeakerId.trim();
+    const source = sourceSpeakerId.trim();
+    if (!target || !source) {
+      throw new VoiceApiError("Target and source speaker IDs are required.", {
+        status: 400,
+      });
+    }
+    const body: VoiceprintSpeakerMergeRequest = {
+      source_speaker_id: source,
+    };
+    return this.requestJson<VoiceprintSpeakerMergeResponse>(
+      `v1/voiceprints/speakers/${encodeURIComponent(target)}/merge`,
+      {
+        method: "POST",
+        timeoutMs: 30_000,
+        body: JSON.stringify(body),
+      }
+    );
+  }
+
+  deleteVoiceprintSpeaker(
+    speakerId: string
+  ): Promise<VoiceprintSpeakerDeleteResponse> {
+    const trimmed = speakerId.trim();
+    if (!trimmed) {
+      throw new VoiceApiError("Speaker ID is empty.", { status: 400 });
+    }
+    return this.requestJson<VoiceprintSpeakerDeleteResponse>(
+      `v1/voiceprints/speakers/${encodeURIComponent(trimmed)}`,
+      {
+        method: "DELETE",
+        timeoutMs: 30_000,
+      }
+    );
+  }
+
+  upsertVoiceprintSamples(
+    body: VoiceprintSamplesUpsertRequest
+  ): Promise<VoiceprintSamplesUpsertResponse> {
+    return this.requestJson<VoiceprintSamplesUpsertResponse>(
+      "v1/voiceprints/samples",
+      {
+        method: "POST",
+        timeoutMs: 60_000,
+        body: JSON.stringify(body),
+      }
+    );
+  }
+
+  deleteVoiceprintSample(
+    sampleId: string
+  ): Promise<VoiceprintSampleDeleteResponse> {
+    const trimmed = sampleId.trim();
+    if (!trimmed) {
+      throw new VoiceApiError("Sample ID is empty.", { status: 400 });
+    }
+    return this.requestJson<VoiceprintSampleDeleteResponse>(
+      `v1/voiceprints/samples/${encodeURIComponent(trimmed)}`,
+      {
+        method: "DELETE",
+        timeoutMs: 30_000,
+      }
+    );
   }
 
   createVoiceprint(

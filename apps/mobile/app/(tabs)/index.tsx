@@ -60,19 +60,20 @@ export default function RecordScreen() {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleInputValue, setTitleInputValue] = useState("");
 
-  const knownSpeakers = useMemo(() => {
+  const meetingSpeakers = useMemo(() => {
     const names = new Set<string>();
-    if (settings.meLabel && settings.meLabel !== "Me") {
-      names.add(settings.meLabel);
-    }
     for (const row of recording.lines) {
       if (row.speaker) names.add(row.speaker);
     }
-    for (const vp of voiceprints.speakers) {
-      names.add(vp.speaker_name);
-    }
     return [...names];
-  }, [settings.meLabel, recording.lines, voiceprints.speakers]);
+  }, [recording.lines]);
+
+  const suggestedForTarget = useMemo(() => {
+    if (!renameTarget) return [];
+    return recording.suggestions
+      .filter((s) => s.speaker === renameTarget)
+      .map((s) => s.candidateName);
+  }, [recording.suggestions, renameTarget]);
 
   const openTitleEdit = () => {
     setTitleInputValue(recording.meetingTitle);
@@ -631,9 +632,19 @@ export default function RecordScreen() {
       <SpeakerRenameModal
         visible={renameTarget !== null}
         currentSpeaker={renameTarget}
-        knownSpeakers={knownSpeakers}
+        meetingSpeakers={meetingSpeakers}
+        suggestedNames={suggestedForTarget}
+        voiceprintSpeakers={voiceprints.speakers}
+        meLabel={settings.meLabel}
         onClose={() => setRenameTarget(null)}
-        onConfirm={(from, to) => void renameLiveSpeaker(from, to)}
+        onConfirm={(from, selection) =>
+          renameLiveSpeaker(from, selection.name, {
+            email: selection.email,
+            company: selection.company,
+            phone: selection.phone,
+            contactRef: selection.contactRef,
+          })
+        }
       />
     </SafeAreaView>
   );
