@@ -122,6 +122,7 @@ pub fn run() {
             audio::recording_preferences::get_recording_preferences,
             audio::recording_preferences::set_recording_preferences,
             audio::recording_preferences::set_preferred_audio_devices,
+            audio::recording_preferences::set_mic_isolation_preference,
             audio::recording_preferences::get_default_recordings_folder_path,
             audio::recording_preferences::open_recordings_folder,
             // Meetings / transcripts

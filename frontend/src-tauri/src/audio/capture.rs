@@ -415,6 +415,26 @@ impl CaptureInner {
         }
     }
 
+    /// Flushes any already-admitted resampler tail belonging to a prior epoch (`rs.epoch !=
+    /// current_epoch`) without touching incoming pre-resume packet data, then resets filter state.
+    fn flush_if_prior_epoch(&self, current_epoch: u32) {
+        if !self.needs_resampling {
+            return;
+        }
+        let mut deferred_errors = Vec::new();
+        {
+            let Ok(mut rs) = self.resampler.lock() else {
+                return;
+            };
+            if rs.epoch != current_epoch && rs.has_buffered_state() {
+                self.drain_if_eligible_and_reset_locked(&mut rs, &mut deferred_errors);
+            }
+        }
+        for err in deferred_errors {
+            self.state.report_error(err);
+        }
+    }
+
     /// Idempotently flushes any already-admitted buffered samples and `SincFixedIn::output_delay()`
     /// tail for the outgoing active capture epoch, then immediately resets filter state.
     /// Strict no-op when stopped, discarded, or when no active samples are buffered (including
@@ -448,12 +468,38 @@ impl Drop for CaptureInner {
     }
 }
 
+/// Returns `true` when a CPAL input callback packet originated before the active capture epoch
+/// started (or cannot be proven post-resume on an epoch transition when a driver supplies
+/// zero-latency dummy timestamps), ensuring delayed pre-resume FIFO audio never leaks across
+/// pause/resume on selected render endpoints (`SystemSource::Endpoint`) or CPAL microphones.
+pub(crate) fn cpal_packet_predates_epoch(
+    now: Instant,
+    epoch_start: Instant,
+    callback_latency: Duration,
+    packet_duration: Duration,
+    was_same_epoch: bool,
+) -> bool {
+    let elapsed_in_epoch = now.saturating_duration_since(epoch_start);
+    let capture_age = callback_latency.saturating_add(packet_duration);
+    if elapsed_in_epoch < capture_age {
+        return true;
+    }
+    if !was_same_epoch && (elapsed_in_epoch < packet_duration || callback_latency.is_zero()) {
+        return true;
+    }
+    false
+}
+
 /// Per-device capture processor, called from the WASAPI / cpal callback.
 #[derive(Clone)]
 pub struct AudioCapture {
     clock: PacketClock,
     clock_origin: Option<cpal::StreamInstant>,
     monotonic_origin: Option<Instant>,
+    /// Last active capture epoch seen by CPAL callbacks (initialized to `0` — invalidated — so
+    /// the first packet after start or resume must prove it was captured strictly after
+    /// `RecordingState::epoch_started_at()`).
+    cpal_last_epoch: u32,
     inner: Arc<CaptureInner>,
     /// Optional recovery channel for runtime capture failures (mic and system), tagged with this
     /// stream's immutable generation.
@@ -532,6 +578,7 @@ impl AudioCapture {
             clock: PacketClock::default(),
             clock_origin: None,
             monotonic_origin: None,
+            cpal_last_epoch: 0,
             inner: Arc::new(CaptureInner {
                 device,
                 state,
@@ -568,11 +615,67 @@ impl AudioCapture {
 
     /// A microphone delivers continuously. Render loopback can omit silent packets by design.
     pub fn process_device_packet(&mut self, data: &[f32], info: &cpal::InputCallbackInfo) {
-        if self.inner.device_type == DeviceType::Microphone && !data.is_empty() {
-            self.observe_mic_packet(
-                data.len() / usize::from(self.inner.channels),
-                info.timestamp(),
-            );
+        let timestamp = info.timestamp();
+        let callback_latency = timestamp
+            .callback
+            .duration_since(&timestamp.capture)
+            .unwrap_or_default();
+        self.process_device_packet_at(data, callback_latency, Some(timestamp), Instant::now());
+    }
+
+    pub(crate) fn process_device_packet_at(
+        &mut self,
+        data: &[f32],
+        callback_latency: Duration,
+        timestamp: Option<cpal::InputStreamTimestamp>,
+        now: Instant,
+    ) {
+        if !self.inner.state.is_admitting_capture() {
+            self.cpal_last_epoch = 0;
+            self.inner.handle_inactive_callback();
+            return;
+        }
+        let current_epoch = self.inner.state.capture_epoch();
+        if current_epoch == 0 {
+            self.cpal_last_epoch = 0;
+            self.inner.handle_inactive_callback();
+            return;
+        }
+        if data.is_empty() {
+            return;
+        }
+
+        let channels = usize::from(self.inner.channels).max(1);
+        let frames = data.len() / channels;
+        let packet_duration = if self.inner.sample_rate > 0 {
+            Duration::from_secs_f64(frames as f64 / f64::from(self.inner.sample_rate))
+        } else {
+            Duration::ZERO
+        };
+
+        let was_same_epoch = self.cpal_last_epoch == current_epoch;
+        self.cpal_last_epoch = current_epoch;
+
+        if let Some(epoch_start) = self.inner.state.epoch_started_at() {
+            if cpal_packet_predates_epoch(
+                now,
+                epoch_start,
+                callback_latency,
+                packet_duration,
+                was_same_epoch,
+            ) {
+                self.inner.flush_if_prior_epoch(current_epoch);
+                return;
+            }
+        } else if !was_same_epoch {
+            self.inner.flush_if_prior_epoch(current_epoch);
+            return;
+        }
+
+        if self.inner.device_type == DeviceType::Microphone {
+            if let Some(ts) = timestamp {
+                self.observe_mic_packet(frames, ts);
+            }
         }
         self.process_audio_data(data);
     }
@@ -1777,5 +1880,170 @@ mod resampler_lifecycle_tests {
             ErrorProvenance::StreamGeneration(expected_gen)
         );
         assert_eq!(event.message, "process 4242 exited");
+    }
+
+    #[test]
+    fn h1_cpal_endpoint_rejects_delayed_paused_packet_and_admits_fresh_post_resume_packet() {
+        // HIGH (H1) regression test — exact `gpt-6.3-astra` probe:
+        // Selected playback endpoint (`SystemSource::Endpoint` -> CPAL stereo capture) pauses,
+        // captures a 10 ms stereo packet during pause (`capture` before resume, `callback` after
+        // resume), resumes recording, and delivers the delayed packet through
+        // `process_device_packet_at` -> assert 0 paused mono samples enter the capture channel,
+        // while a subsequent fresh post-resume packet IS admitted cleanly!
+        // Tested at BOTH 48 kHz (direct) and 44.1 kHz (resampled) AND with zero-latency dummy
+        // timestamps!
+        for &rate in &[48_000u32, 44_100] {
+            let state = RecordingState::new();
+            state.start_recording().unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            state.set_audio_sender(tx);
+
+            let mut capture = AudioCapture::new(
+                Arc::new(AudioDevice::new(
+                    "Speakers (Realtek High Definition Audio)".to_string(),
+                    HardwareDeviceType::Output,
+                )),
+                Arc::clone(&state),
+                rate,
+                2,
+                DeviceType::System,
+            );
+
+            let frames_10ms = (rate / 100) as usize;
+            let paused_stereo = vec![0.75f32; frames_10ms * 2];
+            let fresh_stereo = vec![0.35f32; frames_10ms * 2];
+
+            // Pause recording -> `epoch_started_at()` clears to `None`.
+            state.pause_recording().unwrap();
+            assert!(state.epoch_started_at().is_none());
+
+            // Resume recording -> `epoch_started_at()` is stamped BEFORE epoch 2 activates.
+            state.resume_recording().unwrap();
+            let resumed_at = state
+                .epoch_started_at()
+                .expect("resume_recording must stamp epoch_started_at");
+            assert_eq!(state.capture_epoch(), 2);
+
+            // Delayed 10 ms stereo packet captured during pause (5 ms BEFORE resume) and delivered
+            // 5 ms AFTER resume (`callback_latency = 10 ms`, `packet_duration = 10 ms`,
+            // `elapsed_in_epoch = 5 ms < 20 ms`).
+            capture.process_device_packet_at(
+                &paused_stereo,
+                Duration::from_millis(10),
+                None,
+                resumed_at + Duration::from_millis(5),
+            );
+            // Second delayed packet captured during pause (still `capture_age = 25 ms > 12 ms`).
+            capture.process_device_packet_at(
+                &paused_stereo,
+                Duration::from_millis(15),
+                None,
+                resumed_at + Duration::from_millis(12),
+            );
+
+            let mut paused_leaked_mono = 0usize;
+            while let Ok(chunk) = rx.try_recv() {
+                paused_leaked_mono += chunk.data.len();
+            }
+
+            // Subsequent fresh post-resume packet(s) delivered at `resumed_at + 25 ms` with
+            // `callback_latency = 10 ms` (`capture_age = 20 ms <= 25 ms`) MUST be admitted cleanly!
+            for k in 0..4u64 {
+                capture.process_device_packet_at(
+                    &fresh_stereo,
+                    Duration::from_millis(10),
+                    None,
+                    resumed_at + Duration::from_millis(25 + k * 10),
+                );
+            }
+            capture.flush();
+
+            let mut fresh_admitted = Vec::new();
+            while let Ok(chunk) = rx.try_recv() {
+                fresh_admitted.extend_from_slice(&chunk.data);
+            }
+            let fresh_peak = fresh_admitted
+                .iter()
+                .map(|s| s.abs())
+                .fold(0.0f32, f32::max);
+
+            eprintln!(
+                "[H1 CPAL endpoint guard {rate}Hz] paused_leaked_mono={paused_leaked_mono} \
+                 fresh_admitted_mono={} fresh_peak={fresh_peak:.4}",
+                fresh_admitted.len()
+            );
+            assert_eq!(
+                paused_leaked_mono, 0,
+                "{rate}Hz CPAL endpoint leaked {paused_leaked_mono} paused mono samples"
+            );
+            assert_eq!(
+                fresh_admitted.len(),
+                1_920,
+                "{rate}Hz expected 4 x 10 ms = 1,920 fresh post-resume mono samples at 48 kHz"
+            );
+            assert!(
+                (fresh_peak - 0.35).abs() < 0.05,
+                "{rate}Hz fresh post-resume packet peak {fresh_peak} did not match ~0.35"
+            );
+        }
+
+        // Also verify drivers with zero-latency dummy timestamps (`callback_latency == 0`):
+        // even if a stale paused packet arrives late (`elapsed = 25 ms >= 10 ms`), the first
+        // transition packet in a new epoch (`was_same_epoch == false`) MUST be conservatively
+        // rejected, while the next steady packet at `35 ms` IS admitted!
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        state.set_audio_sender(tx);
+        let mut dummy_cap = AudioCapture::new(
+            Arc::new(AudioDevice::new(
+                "Dummy Timestamp Endpoint".to_string(),
+                HardwareDeviceType::Output,
+            )),
+            Arc::clone(&state),
+            48_000,
+            2,
+            DeviceType::System,
+        );
+        state.pause_recording().unwrap();
+        state.resume_recording().unwrap();
+        let resumed_at = state.epoch_started_at().unwrap();
+
+        assert!(cpal_packet_predates_epoch(
+            resumed_at + Duration::from_millis(25),
+            resumed_at,
+            Duration::ZERO,
+            Duration::from_millis(10),
+            false,
+        ));
+        assert!(!cpal_packet_predates_epoch(
+            resumed_at + Duration::from_millis(35),
+            resumed_at,
+            Duration::ZERO,
+            Duration::from_millis(10),
+            true,
+        ));
+
+        dummy_cap.process_device_packet_at(
+            &vec![0.8f32; 960],
+            Duration::ZERO,
+            None,
+            resumed_at + Duration::from_millis(25),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "zero-latency transition packet must be conservatively rejected"
+        );
+        dummy_cap.process_device_packet_at(
+            &vec![0.25f32; 960],
+            Duration::ZERO,
+            None,
+            resumed_at + Duration::from_millis(35),
+        );
+        let admitted = rx
+            .try_recv()
+            .expect("steady post-transition packet must be admitted");
+        assert_eq!(admitted.data.len(), 480);
+        assert!((admitted.data[0] - 0.25).abs() < 1e-6);
     }
 }

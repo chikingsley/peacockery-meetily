@@ -4,7 +4,7 @@
 //!   WASAPI `AUDCLNT_STREAMFLAGS_LOOPBACK` mixed on a 20 ms clock with hot-plug recovery.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -30,9 +30,10 @@ use windows::Win32::System::Threading::{
 
 use crate::{
     decode_to_mono_f32, decode_to_mono_f32_limited, downmix_stereo_f32le,
-    drain_single_stream_guarded, load_capture_epoch, resample_linear, run_guarded_mixer_tick,
-    signal_topology_change, AppLoopbackError, EpochQueueGuard, MicStreamInfo, PcmFormat,
-    ProcessEntry, SAMPLE_RATE,
+    drain_single_stream_guarded, load_capture_epoch, resample_linear,
+    run_guarded_mixer_tick_with_need, signal_topology_change,
+    transition_silence_samples_for_elapsed, AppLoopbackError, EpochClock, EpochQueueGuard,
+    MicStreamInfo, PcmFormat, ProcessEntry, SAMPLE_RATE,
 };
 
 /// Stereo f32 frame size of the requested stream format.
@@ -106,32 +107,27 @@ pub(crate) struct Capture {
 impl Capture {
     pub(crate) fn start(
         pid: u32,
-        active_capture_epoch: Option<Arc<AtomicU32>>,
+        epoch_clock: Option<Arc<EpochClock>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
-        Self::start_process(pid, active_capture_epoch, on_samples, on_error)
+        Self::start_process(pid, epoch_clock, on_samples, on_error)
     }
 
     pub(crate) fn start_system_excluding(
         _pid: u32,
         on_topology_change: Option<Arc<AtomicBool>>,
-        active_capture_epoch: Option<Arc<AtomicU32>>,
+        epoch_clock: Option<Arc<EpochClock>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
-        Self::start_all_endpoints(
-            on_topology_change,
-            active_capture_epoch,
-            on_samples,
-            on_error,
-        )
+        Self::start_all_endpoints(on_topology_change, epoch_clock, on_samples, on_error)
     }
 
     pub(crate) fn start_microphone(
         device_name: Option<String>,
         communications_mode: bool,
-        active_capture_epoch: Option<Arc<AtomicU32>>,
+        epoch_clock: Option<Arc<EpochClock>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<(Capture, MicStreamInfo), AppLoopbackError> {
@@ -148,7 +144,7 @@ impl Capture {
                 microphone_thread(
                     device_name,
                     communications_mode,
-                    active_capture_epoch,
+                    epoch_clock,
                     thread_stop,
                     ready_tx,
                     on_samples,
@@ -181,7 +177,7 @@ impl Capture {
 
     fn start_process(
         pid: u32,
-        active_capture_epoch: Option<Arc<AtomicU32>>,
+        epoch_clock: Option<Arc<EpochClock>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
@@ -205,7 +201,7 @@ impl Capture {
                 capture_thread(
                     pid,
                     process,
-                    active_capture_epoch,
+                    epoch_clock,
                     thread_stop,
                     ready_tx,
                     on_samples,
@@ -219,7 +215,7 @@ impl Capture {
 
     fn start_all_endpoints(
         on_topology_change: Option<Arc<AtomicBool>>,
-        active_capture_epoch: Option<Arc<AtomicU32>>,
+        epoch_clock: Option<Arc<EpochClock>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
@@ -237,7 +233,7 @@ impl Capture {
                     thread_stop,
                     ready_tx,
                     on_topology_change,
-                    active_capture_epoch,
+                    epoch_clock,
                     on_samples,
                     on_error,
                 )
@@ -298,7 +294,7 @@ impl Drop for Capture {
 fn capture_thread(
     pid: u32,
     process: OwnedHandle,
-    active_capture_epoch: Option<Arc<AtomicU32>>,
+    epoch_clock: Option<Arc<EpochClock>>,
     stop_event: Arc<OwnedHandle>,
     ready_tx: mpsc::SyncSender<Result<(), AppLoopbackError>>,
     mut on_samples: impl FnMut(&[f32]),
@@ -321,7 +317,7 @@ fn capture_thread(
                     &stream,
                     &process,
                     &stop_event,
-                    active_capture_epoch.as_ref(),
+                    epoch_clock.as_deref(),
                     &mut on_samples,
                 ) {
                     on_error(message);
@@ -338,6 +334,7 @@ struct Stream {
     client: AudioClient,
     capture: AudioCaptureClient,
     event: wasapi::Handle,
+    started_at: Instant,
 }
 
 fn open_stream(pid: u32) -> Result<Stream, AppLoopbackError> {
@@ -353,11 +350,13 @@ fn open_stream(pid: u32) -> Result<Stream, AppLoopbackError> {
         .map_err(activation)?;
     let event = client.set_get_eventhandle().map_err(activation)?;
     let capture = client.get_audiocaptureclient().map_err(activation)?;
+    let started_at = Instant::now();
     client.start_stream().map_err(activation)?;
     Ok(Stream {
         client,
         capture,
         event,
+        started_at,
     })
 }
 
@@ -367,7 +366,7 @@ fn run_loop(
     stream: &Stream,
     process: &OwnedHandle,
     stop_event: &OwnedHandle,
-    active_capture_epoch: Option<&Arc<AtomicU32>>,
+    epoch_clock: Option<&EpochClock>,
     on_samples: &mut impl FnMut(&[f32]),
 ) -> Result<(), String> {
     const STOP: WAIT_EVENT = WAIT_OBJECT_0;
@@ -377,7 +376,8 @@ fn run_loop(
     let handles = [stop_event.0, process.0, stream.event.as_handle()];
     let mut bytes: Vec<u8> = Vec::new();
     let mut mono: Vec<f32> = Vec::new();
-    let mut epoch_guard = EpochQueueGuard::new(load_capture_epoch(active_capture_epoch));
+    let active_capture_epoch = epoch_clock.map(EpochClock::epoch_flag_ref);
+    let mut epoch_guard = EpochQueueGuard::new_for_stream(active_capture_epoch);
     loop {
         // SAFETY: all handles in `handles` stay open for the duration of the wait.
         let woke = unsafe { WaitForMultipleObjects(&handles, false, IDLE_WAIT_MS) };
@@ -385,9 +385,9 @@ fn run_loop(
             STOP => return Ok(()),
             TARGET_EXIT => {
                 drain(
-                    &stream.capture,
+                    stream,
                     &mut epoch_guard,
-                    active_capture_epoch,
+                    epoch_clock,
                     &mut bytes,
                     &mut mono,
                     on_samples,
@@ -395,9 +395,9 @@ fn run_loop(
                 return Err(format!("process {pid} exited"));
             }
             w if w == PACKET_READY || w == WAIT_TIMEOUT => drain(
-                &stream.capture,
+                stream,
                 &mut epoch_guard,
-                active_capture_epoch,
+                epoch_clock,
                 &mut bytes,
                 &mut mono,
                 on_samples,
@@ -420,7 +420,7 @@ fn all_endpoints_thread(
     stop_event: Arc<OwnedHandle>,
     ready_tx: mpsc::SyncSender<Result<(), AppLoopbackError>>,
     on_topology_change: Option<Arc<AtomicBool>>,
-    active_capture_epoch: Option<Arc<AtomicU32>>,
+    epoch_clock: Option<Arc<EpochClock>>,
     mut on_samples: impl FnMut(&[f32]),
     mut on_error: impl FnMut(String),
 ) {
@@ -441,6 +441,7 @@ fn all_endpoints_thread(
         }
     };
 
+    let stream_started_at = Instant::now();
     let mut active: HashMap<String, EndpointStream> = HashMap::new();
     let _ = sync_endpoints(&enumerator, &mut active);
     log::info!(
@@ -452,9 +453,10 @@ fn all_endpoints_thread(
         if let Err(message) = run_all_endpoints_loop(
             &enumerator,
             &mut active,
+            stream_started_at,
             &stop_event,
             on_topology_change.as_ref(),
-            active_capture_epoch.as_ref(),
+            epoch_clock.as_deref(),
             &mut on_samples,
         ) {
             on_error(message);
@@ -644,23 +646,26 @@ fn drain_endpoint(
 fn run_all_endpoints_loop(
     enumerator: &DeviceEnumerator,
     active: &mut HashMap<String, EndpointStream>,
+    stream_started_at: Instant,
     stop_event: &OwnedHandle,
     on_topology_change: Option<&Arc<AtomicBool>>,
-    active_capture_epoch: Option<&Arc<AtomicU32>>,
+    epoch_clock: Option<&EpochClock>,
     on_samples: &mut impl FnMut(&[f32]),
 ) -> Result<(), String> {
     const TICK_MS: u32 = 20;
     const SCAN_INTERVAL: Duration = Duration::from_secs(2);
     const RECONNECT_DELAY: Duration = Duration::from_millis(300);
 
-    let start = Instant::now();
+    let mut epoch_timeline_id: u32 = 0;
+    let mut epoch_start = stream_started_at;
     let mut emitted: u64 = 0;
-    let mut next_scan = start + SCAN_INTERVAL;
+    let mut next_scan = stream_started_at + SCAN_INTERVAL;
     let mut bytes = Vec::new();
     let mut mono = Vec::new();
     let mut resampled = Vec::new();
     let mut mixed = Vec::new();
-    let mut epoch_guard = EpochQueueGuard::new(load_capture_epoch(active_capture_epoch));
+    let active_capture_epoch = epoch_clock.map(EpochClock::epoch_flag_ref);
+    let mut epoch_guard = EpochQueueGuard::new_for_stream(active_capture_epoch);
 
     loop {
         // SAFETY: `stop_event` stays valid for the lifetime of this thread.
@@ -686,15 +691,31 @@ fn run_all_endpoints_loop(
             next_scan = now + SCAN_INTERVAL;
         }
 
-        let target = (now.duration_since(start).as_secs_f64() * SAMPLE_RATE as f64) as u64;
-        let need = target.saturating_sub(emitted).min(4_800) as usize;
         let mut failed_ids = Vec::new();
         let mut emitted_now = 0u64;
-        let _ = run_guarded_mixer_tick(
+        let _ = run_guarded_mixer_tick_with_need(
             active,
             &mut epoch_guard,
             active_capture_epoch,
-            need,
+            |epoch_before| {
+                if epoch_before == 0 {
+                    epoch_timeline_id = 0;
+                    emitted = 0;
+                    return 0;
+                }
+                if epoch_before != epoch_timeline_id {
+                    epoch_timeline_id = epoch_before;
+                    emitted = 0;
+                    let shared_origin = match epoch_clock {
+                        Some(clock) => clock.origin_for_epoch(epoch_before).unwrap_or(now),
+                        None => stream_started_at,
+                    };
+                    epoch_start = shared_origin.max(stream_started_at);
+                }
+                let elapsed = now.saturating_duration_since(epoch_start);
+                let target = (elapsed.as_secs_f64() * f64::from(SAMPLE_RATE)).round() as u64;
+                target.saturating_sub(emitted).min(4_800) as usize
+            },
             &mut mixed,
             |endpoints, f| {
                 let mut queues: Vec<&mut VecDeque<f32>> =
@@ -737,41 +758,59 @@ fn run_all_endpoints_loop(
 /// Reads every pending packet and hands each one to `on_samples` as mono when admitted by
 /// `epoch_guard` (draining and discarding pre-resume/paused hardware FIFO packets otherwise).
 fn drain(
-    capture: &AudioCaptureClient,
+    stream: &Stream,
     epoch_guard: &mut EpochQueueGuard,
-    active_capture_epoch: Option<&Arc<AtomicU32>>,
+    epoch_clock: Option<&EpochClock>,
     bytes: &mut Vec<u8>,
     mono: &mut Vec<f32>,
     on_samples: &mut impl FnMut(&[f32]),
 ) -> Result<(), String> {
-    drain_single_stream_guarded(epoch_guard, active_capture_epoch, |admit_epoch| {
-        let frames = capture
-            .get_next_packet_size()
-            .map_err(|e| format!("GetNextPacketSize: {e}"))?
-            .unwrap_or(0) as usize;
-        if frames == 0 {
-            return Ok(false);
-        }
-        if bytes.len() < frames * BLOCK_ALIGN {
-            bytes.resize(frames * BLOCK_ALIGN, 0);
-        }
-        let (read, _) = capture
-            .read_from_device(bytes)
-            .map_err(|e| format!("capture read: {e}"))?;
-        if read == 0 {
-            return Ok(false);
-        }
-        let Some(expected_epoch) = admit_epoch else {
-            return Ok(true);
-        };
-        if load_capture_epoch(active_capture_epoch) != expected_epoch {
-            return Ok(true);
-        }
-        mono.clear();
-        downmix_stereo_f32le(&bytes[..read as usize * BLOCK_ALIGN], mono);
-        on_samples(mono);
-        Ok(true)
-    })
+    let active_capture_epoch = epoch_clock.map(EpochClock::epoch_flag_ref);
+    drain_single_stream_guarded(
+        epoch_guard,
+        active_capture_epoch,
+        |epoch| {
+            let Some(origin) = epoch_clock.and_then(|c| c.origin_for_epoch(epoch)) else {
+                return 0;
+            };
+            let effective = origin.max(stream.started_at);
+            transition_silence_samples_for_elapsed(
+                Instant::now().saturating_duration_since(effective),
+                SAMPLE_RATE,
+            )
+        },
+        |samples| on_samples(samples),
+        |admit_epoch, emit| {
+            let frames = stream
+                .capture
+                .get_next_packet_size()
+                .map_err(|e| format!("GetNextPacketSize: {e}"))?
+                .unwrap_or(0) as usize;
+            if frames == 0 {
+                return Ok(false);
+            }
+            if bytes.len() < frames * BLOCK_ALIGN {
+                bytes.resize(frames * BLOCK_ALIGN, 0);
+            }
+            let (read, _) = stream
+                .capture
+                .read_from_device(bytes)
+                .map_err(|e| format!("capture read: {e}"))?;
+            if read == 0 {
+                return Ok(false);
+            }
+            let Some(expected_epoch) = admit_epoch else {
+                return Ok(true);
+            };
+            if load_capture_epoch(active_capture_epoch) != expected_epoch {
+                return Ok(true);
+            }
+            mono.clear();
+            downmix_stereo_f32le(&bytes[..read as usize * BLOCK_ALIGN], mono);
+            emit(mono);
+            Ok(true)
+        },
+    )
 }
 
 struct MicStream {
@@ -781,6 +820,7 @@ struct MicStream {
     info: MicStreamInfo,
     format: PcmFormat,
     block_align: usize,
+    started_at: Instant,
 }
 
 fn find_capture_device(
@@ -869,6 +909,7 @@ fn open_microphone_stream(
         .map_err(activation)?;
     let event = client.set_get_eventhandle().map_err(activation)?;
     let capture = client.get_audiocaptureclient().map_err(activation)?;
+    let started_at = Instant::now();
     client.start_stream().map_err(activation)?;
 
     Ok(MicStream {
@@ -883,13 +924,14 @@ fn open_microphone_stream(
         },
         format,
         block_align,
+        started_at,
     })
 }
 
 fn microphone_thread(
     device_name: Option<String>,
     communications_mode: bool,
-    active_capture_epoch: Option<Arc<AtomicU32>>,
+    epoch_clock: Option<Arc<EpochClock>>,
     stop_event: Arc<OwnedHandle>,
     ready_tx: mpsc::SyncSender<Result<MicStreamInfo, AppLoopbackError>>,
     mut on_samples: impl FnMut(&[f32]),
@@ -911,7 +953,7 @@ fn microphone_thread(
                 if let Err(message) = run_microphone_loop(
                     &stream,
                     &stop_event,
-                    active_capture_epoch.as_ref(),
+                    epoch_clock.as_deref(),
                     &mut on_samples,
                 ) {
                     on_error(message);
@@ -927,7 +969,7 @@ fn microphone_thread(
 fn run_microphone_loop(
     stream: &MicStream,
     stop_event: &OwnedHandle,
-    active_capture_epoch: Option<&Arc<AtomicU32>>,
+    epoch_clock: Option<&EpochClock>,
     on_samples: &mut impl FnMut(&[f32]),
 ) -> Result<(), String> {
     const STOP: WAIT_EVENT = WAIT_OBJECT_0;
@@ -936,7 +978,8 @@ fn run_microphone_loop(
     let handles = [stop_event.0, stream.event.as_handle()];
     let mut bytes: Vec<u8> = Vec::new();
     let mut mono: Vec<f32> = Vec::new();
-    let mut epoch_guard = EpochQueueGuard::new(load_capture_epoch(active_capture_epoch));
+    let active_capture_epoch = epoch_clock.map(EpochClock::epoch_flag_ref);
+    let mut epoch_guard = EpochQueueGuard::new_for_stream(active_capture_epoch);
     loop {
         // SAFETY: both handles stay open for the duration of the wait.
         let woke = unsafe { WaitForMultipleObjects(&handles, false, IDLE_WAIT_MS) };
@@ -945,7 +988,7 @@ fn run_microphone_loop(
             w if w == PACKET_READY || w == WAIT_TIMEOUT => drain_mic(
                 stream,
                 &mut epoch_guard,
-                active_capture_epoch,
+                epoch_clock,
                 &mut bytes,
                 &mut mono,
                 on_samples,
@@ -965,7 +1008,7 @@ fn run_microphone_loop(
 fn drain_mic(
     stream: &MicStream,
     epoch_guard: &mut EpochQueueGuard,
-    active_capture_epoch: Option<&Arc<AtomicU32>>,
+    epoch_clock: Option<&EpochClock>,
     bytes: &mut Vec<u8>,
     mono: &mut Vec<f32>,
     on_samples: &mut impl FnMut(&[f32]),
@@ -973,48 +1016,64 @@ fn drain_mic(
     if stream.block_align == 0 {
         return Ok(());
     }
-    drain_single_stream_guarded(epoch_guard, active_capture_epoch, |admit_epoch| {
-        let frames = stream
-            .capture
-            .get_next_packet_size()
-            .map_err(|e| format!("GetNextPacketSize: {e}"))?
-            .unwrap_or(0) as usize;
-        if frames == 0 {
-            return Ok(false);
-        }
-        let needed = frames * stream.block_align;
-        if bytes.len() < needed {
-            bytes.resize(needed, 0);
-        }
-        let (read, info) = stream
-            .capture
-            .read_from_device(&mut bytes[..needed])
-            .map_err(|e| format!("microphone read: {e}"))?;
-        if read == 0 {
-            return Ok(false);
-        }
-        let Some(expected_epoch) = admit_epoch else {
-            return Ok(true);
-        };
-        if load_capture_epoch(active_capture_epoch) != expected_epoch {
-            return Ok(true);
-        }
-        if info.flags.silent {
-            // Keep the mic master clock advancing with explicit digital silence.
-            mono.clear();
-            mono.resize(read as usize, 0.0);
-        } else {
-            let byte_len = read as usize * stream.block_align;
-            // Limit multi-channel arrays to first 2 channels to avoid anti-phase reference cancel.
-            decode_to_mono_f32_limited(
-                &bytes[..byte_len],
-                usize::from(stream.info.channels),
-                Some(2),
-                stream.format,
-                mono,
-            );
-        }
-        on_samples(mono);
-        Ok(true)
-    })
+    let active_capture_epoch = epoch_clock.map(EpochClock::epoch_flag_ref);
+    drain_single_stream_guarded(
+        epoch_guard,
+        active_capture_epoch,
+        |epoch| {
+            let Some(origin) = epoch_clock.and_then(|c| c.origin_for_epoch(epoch)) else {
+                return 0;
+            };
+            let effective = origin.max(stream.started_at);
+            transition_silence_samples_for_elapsed(
+                Instant::now().saturating_duration_since(effective),
+                stream.info.sample_rate,
+            )
+        },
+        |samples| on_samples(samples),
+        |admit_epoch, emit| {
+            let frames = stream
+                .capture
+                .get_next_packet_size()
+                .map_err(|e| format!("GetNextPacketSize: {e}"))?
+                .unwrap_or(0) as usize;
+            if frames == 0 {
+                return Ok(false);
+            }
+            let needed = frames * stream.block_align;
+            if bytes.len() < needed {
+                bytes.resize(needed, 0);
+            }
+            let (read, info) = stream
+                .capture
+                .read_from_device(&mut bytes[..needed])
+                .map_err(|e| format!("microphone read: {e}"))?;
+            if read == 0 {
+                return Ok(false);
+            }
+            let Some(expected_epoch) = admit_epoch else {
+                return Ok(true);
+            };
+            if load_capture_epoch(active_capture_epoch) != expected_epoch {
+                return Ok(true);
+            }
+            if info.flags.silent {
+                // Keep the mic master clock advancing with explicit digital silence.
+                mono.clear();
+                mono.resize(read as usize, 0.0);
+            } else {
+                let byte_len = read as usize * stream.block_align;
+                // Limit multi-channel arrays to first 2 channels to avoid anti-phase reference cancel.
+                decode_to_mono_f32_limited(
+                    &bytes[..byte_len],
+                    usize::from(stream.info.channels),
+                    Some(2),
+                    stream.format,
+                    mono,
+                );
+            }
+            emit(mono);
+            Ok(true)
+        },
+    )
 }

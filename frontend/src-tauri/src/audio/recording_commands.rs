@@ -1244,8 +1244,24 @@ where
             return MicRecoveryOutcome::Superseded;
         }
 
-        let candidates = gather_candidates().await;
+        let candidates = if let Some(rx) = shutdown_rx.as_deref_mut() {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(rx) => return MicRecoveryOutcome::Superseded,
+                candidates = gather_candidates() => candidates,
+            }
+        } else {
+            gather_candidates().await
+        };
+        if !host.is_valid(recovery_token) {
+            return MicRecoveryOutcome::Superseded;
+        }
         for candidate in candidates {
+            if let Some(rx) = shutdown_rx.as_deref() {
+                if *rx.borrow() {
+                    return MicRecoveryOutcome::Superseded;
+                }
+            }
             match run_mic_recovery_attempt(lifecycle_lock, host, recovery_token, &candidate).await {
                 MicSwapOutcome::Swapped => {
                     info!(
@@ -5375,5 +5391,196 @@ mod recovery_concurrency_tests {
             "[Recovery task shutdown] idle_sys_exit_ms={elapsed_a_ms:.2} \
              backoff_sys_exit_ms={elapsed_b_ms:.2} backoff_mic_exit_ms={elapsed_c_ms:.2}"
         );
+    }
+
+    #[tokio::test]
+    async fn l1_in_flight_mic_discovery_cancels_immediately_on_session_shutdown() {
+        // LOW (L1) regression test — exact `gpt-6.3-astra` probe:
+        // Block `gather_candidates()` for 3 seconds (Part A: 3 s sleep; Part B: real blocked
+        // `DeviceDiscovery::scan_since`) -> trigger session shutdown -> assert recovery exits with
+        // `MicRecoveryOutcome::Superseded` in `< 100 ms`, AND verify `DeviceDiscovery`'s freshness
+        // protections remain completely intact after cancelling the receiver!
+        use super::super::devices::discovery::{advance_discovery_seq, DeviceDiscovery};
+
+        // Part A: 3-second blocked `gather_candidates()` cancelled immediately on shutdown.
+        let state_a = RecordingState::new();
+        state_a.start_recording().unwrap();
+        let mut shutdown_a = state_a.subscribe_shutdown();
+        let lock_a = Arc::new(tokio::sync::Mutex::new(()));
+        let shared_a = Arc::new(Mutex::new(SharedRecorderState {
+            recording: true,
+            next_gen: 1,
+            mic_recovery_token: Some(1),
+            active_mic: None,
+            active_mic_name: None,
+            isolated_summary: false,
+            override_enabled: None,
+            pref: MicIsolationPreference::Auto,
+            stopped_streams: Vec::new(),
+            switched_events: Vec::new(),
+            unavailable_events: 0,
+            emitted_isolation: Vec::new(),
+            open_delay_ms: 0,
+            fail_next_opens: 0,
+            open_attempts: 0,
+        }));
+        let (entered_a_tx, entered_a_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_a = Arc::new(Mutex::new(Some(entered_a_tx)));
+
+        let task_a = tokio::spawn({
+            let lock = Arc::clone(&lock_a);
+            let shared = Arc::clone(&shared_a);
+            async move {
+                let mut host = MockRecoveryHost {
+                    shared,
+                    open_entered_tx: None,
+                    attempt_failed_tx: None,
+                };
+                run_mic_recovery_with_shutdown(
+                    &lock,
+                    &mut host,
+                    1,
+                    &[0],
+                    None,
+                    Some(&mut shutdown_a),
+                    move || {
+                        let entered_a = Arc::clone(&entered_a);
+                        async move {
+                            if let Some(tx) = entered_a.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                            vec!["USB".to_string()]
+                        }
+                    },
+                )
+                .await
+            }
+        });
+
+        entered_a_rx.await.unwrap();
+        let t0_a = std::time::Instant::now();
+        state_a.begin_stopping_save();
+        let outcome_a = tokio::time::timeout(std::time::Duration::from_millis(100), task_a)
+            .await
+            .expect("blocked gather_candidates() MUST cancel within 100 ms on shutdown")
+            .unwrap();
+        let elapsed_a_ms = t0_a.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(outcome_a, MicRecoveryOutcome::Superseded);
+
+        // Part B: Real blocked `DeviceDiscovery::scan_since` cancelled on shutdown leaves
+        // `DeviceDiscovery` freshness intact for subsequent callers!
+        let discovery = Arc::new(DeviceDiscovery::new(std::time::Duration::from_secs(5)));
+        let (scan_started_tx, scan_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (scan_release_tx, scan_release_rx) = std::sync::mpsc::channel::<()>();
+        let scan_started = Arc::new(Mutex::new(Some(scan_started_tx)));
+        let scan_release = Arc::new(Mutex::new(Some(scan_release_rx)));
+
+        let state_b = RecordingState::new();
+        state_b.start_recording().unwrap();
+        let mut shutdown_b = state_b.subscribe_shutdown();
+        let lock_b = Arc::new(tokio::sync::Mutex::new(()));
+        let shared_b = Arc::new(Mutex::new(SharedRecorderState {
+            recording: true,
+            next_gen: 1,
+            mic_recovery_token: Some(1),
+            active_mic: None,
+            active_mic_name: None,
+            isolated_summary: false,
+            override_enabled: None,
+            pref: MicIsolationPreference::Auto,
+            stopped_streams: Vec::new(),
+            switched_events: Vec::new(),
+            unavailable_events: 0,
+            emitted_isolation: Vec::new(),
+            open_delay_ms: 0,
+            fail_next_opens: 0,
+            open_attempts: 0,
+        }));
+
+        let task_b = tokio::spawn({
+            let lock = Arc::clone(&lock_b);
+            let shared = Arc::clone(&shared_b);
+            let discovery = Arc::clone(&discovery);
+            async move {
+                let mut host = MockRecoveryHost {
+                    shared,
+                    open_entered_tx: None,
+                    attempt_failed_tx: None,
+                };
+                run_mic_recovery_with_shutdown(
+                    &lock,
+                    &mut host,
+                    1,
+                    &[0],
+                    None,
+                    Some(&mut shutdown_b),
+                    move || {
+                        let discovery = Arc::clone(&discovery);
+                        let scan_started = Arc::clone(&scan_started);
+                        let scan_release = Arc::clone(&scan_release);
+                        async move {
+                            let devices = discovery
+                                .scan_since(0, move || {
+                                    if let Some(tx) = scan_started.lock().unwrap().take() {
+                                        let _ = tx.send(());
+                                    }
+                                    if let Some(rx) = scan_release.lock().unwrap().take() {
+                                        let _ = rx.recv_timeout(std::time::Duration::from_secs(3));
+                                    }
+                                    Ok(vec![AudioDevice::new(
+                                        "Old Mic".into(),
+                                        HardwareDeviceType::Input,
+                                    )])
+                                })
+                                .await
+                                .map(|(_, devs)| devs)
+                                .unwrap_or_default();
+                            devices.into_iter().map(|d| d.name).collect()
+                        }
+                    },
+                )
+                .await
+            }
+        });
+
+        scan_started_rx.await.unwrap();
+        let t0_b = std::time::Instant::now();
+        state_b.begin_stopping_save();
+        let outcome_b = tokio::time::timeout(std::time::Duration::from_millis(100), task_b)
+            .await
+            .expect("discovery-backed gather_candidates() MUST cancel within 100 ms on shutdown")
+            .unwrap();
+        let elapsed_b_ms = t0_b.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(outcome_b, MicRecoveryOutcome::Superseded);
+
+        // Freshness check after cancellation: advancing seq requires a fresh scan, NOT returning
+        // the cancelled stale scan's `["Old Mic"]` result!
+        let min_fresh = advance_discovery_seq();
+        let fresh_task = tokio::spawn({
+            let discovery = Arc::clone(&discovery);
+            async move {
+                discovery
+                    .scan_since(min_fresh, || {
+                        Ok(vec![AudioDevice::new(
+                            "Fresh USB".into(),
+                            HardwareDeviceType::Input,
+                        )])
+                    })
+                    .await
+            }
+        });
+        scan_release_tx.send(()).unwrap();
+        let (fresh_seq, fresh_devs) = fresh_task.await.unwrap().unwrap();
+        assert!(fresh_seq >= min_fresh);
+        assert_eq!(fresh_devs.len(), 1);
+        assert_eq!(fresh_devs[0].name, "Fresh USB");
+
+        eprintln!(
+            "[L1 discovery shutdown] blocked_3s_exit_ms={elapsed_a_ms:.2} \
+             real_discovery_exit_ms={elapsed_b_ms:.2} post_cancel_fresh_seq={fresh_seq}>={min_fresh}"
+        );
+        assert!(elapsed_a_ms < 100.0);
+        assert!(elapsed_b_ms < 100.0);
     }
 }

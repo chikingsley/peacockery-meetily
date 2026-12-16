@@ -174,6 +174,45 @@ where
     Ok(prefs)
 }
 
+/// Acquires `lifecycle_lock` ONCE via [`save_and_apply_preferences_serialized`], loads the latest
+/// committed `RecordingPreferences`, merges ONLY `mic_isolation` (preserving
+/// `preferred_mic_device`, `preferred_system_device`, and `save_folder` untouched), persists to
+/// disk, applies live to any active recording under the same lock, and returns the persisted
+/// preferences.
+pub(crate) async fn merge_mic_isolation_preference_serialized<
+    LoadFn,
+    PersistFn,
+    ApplyFn,
+    ApplyFut,
+>(
+    lifecycle_lock: &tokio::sync::Mutex<()>,
+    mic_isolation: MicIsolationPreference,
+    load_latest: LoadFn,
+    persist: PersistFn,
+    apply_live: ApplyFn,
+) -> Result<RecordingPreferences, String>
+where
+    LoadFn: FnOnce() -> RecordingPreferences,
+    PersistFn: FnOnce(&RecordingPreferences) -> Result<(), String>,
+    ApplyFn: FnOnce(super::recording_commands::LifecycleLockWitness) -> ApplyFut,
+    ApplyFut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut persisted = None;
+    save_and_apply_preferences_serialized(
+        lifecycle_lock,
+        || {
+            let mut prefs = load_latest();
+            prefs.mic_isolation = mic_isolation;
+            persist(&prefs)?;
+            persisted = Some(prefs);
+            Ok(())
+        },
+        apply_live,
+    )
+    .await?;
+    Ok(persisted.expect("persist closure populated merged preferences"))
+}
+
 #[tauri::command]
 pub async fn set_recording_preferences<R: Runtime>(
     app: AppHandle<R>,
@@ -205,6 +244,27 @@ pub async fn set_preferred_audio_devices<R: Runtime>(
         preferred_system_device,
         || load_recording_preferences(&app),
         |prefs| persist_recording_preferences(&app, prefs),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn set_mic_isolation_preference<R: Runtime>(
+    app: AppHandle<R>,
+    mic_isolation: MicIsolationPreference,
+) -> Result<RecordingPreferences, String> {
+    merge_mic_isolation_preference_serialized(
+        &super::recording_commands::LIFECYCLE_LOCK,
+        mic_isolation,
+        || load_recording_preferences(&app),
+        |prefs| persist_recording_preferences(&app, prefs),
+        |witness| {
+            super::recording_commands::apply_saved_mic_isolation_preference_locked(
+                &app,
+                mic_isolation,
+                witness,
+            )
+        },
     )
     .await
 }
@@ -410,5 +470,99 @@ mod tests {
             Some("app:chrome (output)")
         );
         assert_eq!(final_disk.save_folder, PathBuf::from("/recordings/cica"));
+    }
+
+    #[tokio::test]
+    async fn m2_merge_mic_isolation_preference_preserves_newer_audio_devices_under_lifecycle_lock()
+    {
+        // MEDIUM (M2) Rust regression test:
+        // While a device save commits `USB` + `Chrome` under `LIFECYCLE_LOCK`, a concurrent
+        // `merge_mic_isolation_preference_serialized` updating `mic_isolation: On` acquires
+        // `LIFECYCLE_LOCK` ONCE, reads the latest committed preferences, merges ONLY
+        // `mic_isolation`, preserves `USB` + `Chrome` and `save_folder`, and applies live in order.
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let disk = Arc::new(Mutex::new(RecordingPreferences {
+            save_folder: PathBuf::from("/recordings/cica"),
+            preferred_mic_device: Some("Old Mic (input)".to_string()),
+            preferred_system_device: None,
+            mic_isolation: MicIsolationPreference::Auto,
+        }));
+        let live_applied = Arc::new(Mutex::new(None::<MicIsolationPreference>));
+
+        // Hold `LIFECYCLE_LOCK` while committing `USB` + `Chrome` first, then run
+        // `merge_mic_isolation_preference_serialized` concurrently waiting on `LIFECYCLE_LOCK`.
+        let (dev_locked_tx, dev_locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_dev_tx, release_dev_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let lock_dev = Arc::clone(&lock);
+        let disk_dev = Arc::clone(&disk);
+        let dev_task = tokio::spawn(async move {
+            let _guard = lock_dev.lock().await;
+            let _ = dev_locked_tx.send(());
+            let _ = release_dev_rx.await;
+            let mut prefs = disk_dev.lock().unwrap().clone();
+            prefs.preferred_mic_device = Some("USB (input)".to_string());
+            prefs.preferred_system_device = Some("app:chrome (output)".to_string());
+            *disk_dev.lock().unwrap() = prefs.clone();
+            prefs
+        });
+
+        dev_locked_rx.await.unwrap();
+
+        let lock_iso = Arc::clone(&lock);
+        let disk_iso = Arc::clone(&disk);
+        let live_iso = Arc::clone(&live_applied);
+        let iso_task = tokio::spawn(async move {
+            merge_mic_isolation_preference_serialized(
+                &lock_iso,
+                MicIsolationPreference::On,
+                || disk_iso.lock().unwrap().clone(),
+                |prefs| {
+                    *disk_iso.lock().unwrap() = prefs.clone();
+                    Ok(())
+                },
+                |_witness| async move {
+                    *live_iso.lock().unwrap() = Some(MicIsolationPreference::On);
+                    Ok(())
+                },
+            )
+            .await
+        });
+
+        // Release device save while isolation save is queued behind `LIFECYCLE_LOCK`.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        release_dev_tx.send(()).unwrap();
+
+        let _ = dev_task.await.unwrap();
+        let persisted = iso_task
+            .await
+            .unwrap()
+            .expect("isolation merge must succeed");
+        let final_disk = disk.lock().unwrap().clone();
+        let applied = *live_applied.lock().unwrap();
+
+        eprintln!(
+            "[M2 Rust atomic isolation merge] mic={:?} system={:?} mic_isolation={:?} \
+             save_folder={:?} live_applied={:?}",
+            final_disk.preferred_mic_device,
+            final_disk.preferred_system_device,
+            final_disk.mic_isolation,
+            final_disk.save_folder,
+            applied
+        );
+        assert_eq!(persisted, final_disk);
+        assert_eq!(
+            final_disk.preferred_mic_device.as_deref(),
+            Some("USB (input)"),
+            "isolation save MUST preserve newer USB mic selection"
+        );
+        assert_eq!(
+            final_disk.preferred_system_device.as_deref(),
+            Some("app:chrome (output)"),
+            "isolation save MUST preserve newer Chrome system selection"
+        );
+        assert_eq!(final_disk.mic_isolation, MicIsolationPreference::On);
+        assert_eq!(final_disk.save_folder, PathBuf::from("/recordings/cica"));
+        assert_eq!(applied, Some(MicIsolationPreference::On));
     }
 }

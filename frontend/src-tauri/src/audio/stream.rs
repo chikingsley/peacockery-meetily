@@ -83,11 +83,11 @@ impl AudioStream {
                 let error_device_name = device_for_open.name.clone();
                 let error_state = state_for_open.clone();
                 let error_sender = error_tx_for_open.clone();
-                let active_epoch_flag = state_for_open.active_capture_epoch_flag();
+                let epoch_clock = state_for_open.epoch_clock();
                 let mic = app_loopback::WasapiMicCapture::start(
                     Some(device_for_open.name.clone()),
                     communications_mode,
-                    Some(active_epoch_flag),
+                    Some(epoch_clock),
                     move |samples| {
                         if capture_slot.is_none() {
                             capture_slot = sample_rx.recv().ok();
@@ -416,7 +416,7 @@ impl SystemStream {
                     super::devices::DeviceType::Output,
                 ));
                 let topology_flag = state.aec_dsp_reset_flag();
-                let active_epoch_flag = state.active_capture_epoch_flag();
+                let epoch_clock = state.epoch_clock();
                 let mut capture = AudioCapture::new(
                     device,
                     state,
@@ -433,7 +433,7 @@ impl SystemStream {
                     app_loopback::AppLoopbackCapture::start_system_excluding(
                         pid,
                         Some(topology_flag),
-                        Some(active_epoch_flag),
+                        Some(epoch_clock),
                         move |samples| capture.process_audio_data(samples),
                         move |message| on_error.report_source_ended(&message),
                     )
@@ -470,7 +470,7 @@ impl SystemStream {
                     CHROME_APP_DEVICE.to_string(),
                     super::devices::DeviceType::Output,
                 ));
-                let active_epoch_flag = state.active_capture_epoch_flag();
+                let epoch_clock = state.epoch_clock();
                 let mut capture = AudioCapture::new(
                     device,
                     state,
@@ -487,7 +487,7 @@ impl SystemStream {
                 let started = tokio::task::spawn_blocking(move || {
                     app_loopback::AppLoopbackCapture::start(
                         pid,
-                        Some(active_epoch_flag),
+                        Some(epoch_clock),
                         move |samples| capture.process_audio_data(samples),
                         move |message| on_error.report_source_ended(&message),
                     )

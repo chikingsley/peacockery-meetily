@@ -64,12 +64,9 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
 
   const saveMicIsolationPref = useCallback(
     async (pref: MicIsolationPreference) => {
-      const base = await voiceService.getRecordingPreferences();
-      const next = { ...base, mic_isolation: pref };
-
       try {
-        await voiceService.setRecordingPreferences(next);
-        setMicIsolationPref(pref);
+        const saved = await voiceService.setMicIsolationPreference(pref);
+        setMicIsolationPref(saved.mic_isolation ?? pref);
       } catch (error) {
         try {
           const actual = await voiceService.getRecordingPreferences();

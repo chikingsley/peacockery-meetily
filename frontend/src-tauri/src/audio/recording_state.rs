@@ -139,11 +139,15 @@ pub struct RecordingState {
     /// True once `begin_discarding()` starts so teardown never flushes buffered tails.
     is_discarding: AtomicBool,
     capture_epoch: AtomicU32,
-    /// Shared active capture epoch exposed to upstream capture threads (such as Windows
-    /// multi-endpoint loopback): `0` whenever `!is_recording || is_paused || !admitting_capture`
-    /// (before start, while paused, while stopping/discarding, or after stop), and positive
-    /// monotonic (`1, 2, ...`) strictly while actively admitting capture.
-    active_capture_epoch: Arc<AtomicU32>,
+    /// Shared lock-free active capture epoch + monotonic wall-clock epoch origin exposed to
+    /// upstream capture threads (`AllSystemAudio`, `ChromeApp`, `WasapiMicCapture`): epoch is `0`
+    /// whenever `!is_recording || is_paused || !admitting_capture` and positive monotonic
+    /// (`1, 2, ...`) strictly while actively admitting capture.
+    epoch_clock: Arc<app_loopback::EpochClock>,
+    /// Wall-clock start `Instant` of the currently active capture epoch (stamped in
+    /// `set_audio_sender()` / `start_recording()` / `resume_recording()` right before activating
+    /// the epoch so CPAL callbacks can reject delayed pre-resume packets).
+    epoch_started_at: Mutex<Option<Instant>>,
     mic_gap_ms: AtomicU64,
     system_expected: AtomicBool,
     last_system_packet: Mutex<Option<Instant>>,
@@ -185,7 +189,8 @@ impl Default for RecordingState {
             admitting_capture: AtomicBool::new(false),
             is_discarding: AtomicBool::new(false),
             capture_epoch: AtomicU32::new(0),
-            active_capture_epoch: Arc::new(AtomicU32::new(0)),
+            epoch_clock: app_loopback::EpochClock::new(),
+            epoch_started_at: Mutex::new(None),
             mic_gap_ms: AtomicU64::new(0),
             system_expected: AtomicBool::new(false),
             last_system_packet: Mutex::new(None),
@@ -246,15 +251,36 @@ impl RecordingState {
         self.aec_dsp_reset.store(true, Ordering::Release);
     }
 
+    /// Returns the shared lock-free epoch clock (active capture epoch + shared monotonic resume
+    /// origin) for Windows WASAPI capture threads (`AllSystemAudio`, `ChromeApp`, `WasapiMicCapture`).
+    pub fn epoch_clock(&self) -> Arc<app_loopback::EpochClock> {
+        Arc::clone(&self.epoch_clock)
+    }
+
     /// Returns the shared active capture epoch flag (`0` when inactive/paused/stopping, positive
     /// monotonic epoch strictly while admitting active capture).
     pub fn active_capture_epoch_flag(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.active_capture_epoch)
+        self.epoch_clock.epoch_flag()
     }
 
-    fn sync_active_capture_epoch(&self) {
-        let epoch = self.capture_epoch();
-        self.active_capture_epoch.store(epoch, Ordering::SeqCst);
+    /// Returns the monotonic `Instant` when the current active capture epoch started, or `None`
+    /// while inactive, paused, or stopping.
+    pub fn epoch_started_at(&self) -> Option<Instant> {
+        *lock(&self.epoch_started_at)
+    }
+
+    fn activate_epoch_with_origin(&self, epoch: u32, origin: Instant) {
+        if epoch == 0 {
+            self.deactivate_epoch();
+            return;
+        }
+        *lock(&self.epoch_started_at) = Some(origin);
+        self.epoch_clock.activate(epoch, origin);
+    }
+
+    fn deactivate_epoch(&self) {
+        self.epoch_clock.deactivate();
+        *lock(&self.epoch_started_at) = None;
     }
 
     /// Allocates the next monotonic stream generation for a newly opened capture stream.
@@ -285,12 +311,25 @@ impl RecordingState {
     pub fn start_recording(&self) -> Result<()> {
         let _ = self.shutdown_tx.send(false);
         *lock(&self.frozen_stop_duration) = None;
+        let now = Instant::now();
+        *lock(&self.recording_start) = Some(now);
+        let pre_attached_epoch = self.capture_epoch.load(Ordering::SeqCst);
+        if pre_attached_epoch != 0 {
+            // `set_audio_sender()` ran before `start_recording()`: stamp origin BEFORE admitting
+            // capture so CPAL and WASAPI streams observe a valid origin immediately.
+            *lock(&self.epoch_started_at) = Some(now);
+            self.epoch_clock.stage_origin(now);
+        } else {
+            self.deactivate_epoch();
+        }
         self.is_stopping.store(false, Ordering::SeqCst);
         self.is_discarding.store(false, Ordering::SeqCst);
         self.is_recording.store(true, Ordering::SeqCst);
         self.admitting_capture.store(true, Ordering::SeqCst);
-        self.sync_active_capture_epoch();
-        *lock(&self.recording_start) = Some(Instant::now());
+        let active_epoch = self.capture_epoch();
+        if active_epoch != 0 {
+            self.activate_epoch_with_origin(active_epoch, now);
+        }
         self.error_count.store(0, Ordering::SeqCst);
         self.recoverable_error_count.store(0, Ordering::SeqCst);
         self.mic_gap_ms.store(0, Ordering::Relaxed);
@@ -310,7 +349,7 @@ impl RecordingState {
         }
         self.is_stopping.store(true, Ordering::SeqCst);
         self.admitting_capture.store(false, Ordering::SeqCst);
-        self.active_capture_epoch.store(0, Ordering::SeqCst);
+        self.deactivate_epoch();
         self.signal_shutdown();
     }
 
@@ -320,7 +359,7 @@ impl RecordingState {
         self.is_stopping.store(true, Ordering::SeqCst);
         self.is_discarding.store(true, Ordering::SeqCst);
         self.admitting_capture.store(false, Ordering::SeqCst);
-        self.active_capture_epoch.store(0, Ordering::SeqCst);
+        self.deactivate_epoch();
         self.stop_recording();
     }
 
@@ -330,7 +369,7 @@ impl RecordingState {
         self.admitting_capture.store(false, Ordering::SeqCst);
         self.is_recording.store(false, Ordering::SeqCst);
         self.is_paused.store(false, Ordering::SeqCst);
-        self.active_capture_epoch.store(0, Ordering::SeqCst);
+        self.deactivate_epoch();
         *lock(&self.pause_start) = None;
         *lock(&self.audio_sender) = None;
         self.signal_shutdown();
@@ -344,7 +383,7 @@ impl RecordingState {
             return Err(anyhow::anyhow!("Recording is already paused"));
         }
         self.is_paused.store(true, Ordering::SeqCst);
-        self.active_capture_epoch.store(0, Ordering::SeqCst);
+        self.deactivate_epoch();
         *lock(&self.pause_start) = Some(Instant::now());
         log::info!("Recording paused");
         Ok(())
@@ -365,11 +404,21 @@ impl RecordingState {
                 paused_for.as_secs_f64()
             );
         }
-        self.capture_epoch.fetch_add(1, Ordering::SeqCst);
+        // Stamp the shared monotonic resume origin BEFORE activating `is_paused = false` or the
+        // epoch counter so CPAL callbacks and WASAPI capture threads observe the exact same resume
+        // boundary immediately.
+        let resumed_at = Instant::now();
+        *lock(&self.last_system_packet) = Some(resumed_at);
+        *lock(&self.epoch_started_at) = Some(resumed_at);
+        self.epoch_clock.stage_origin(resumed_at);
+        let next_epoch = self.capture_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.request_aec_dsp_reset();
-        *lock(&self.last_system_packet) = Some(Instant::now());
         self.is_paused.store(false, Ordering::SeqCst);
-        self.sync_active_capture_epoch();
+        if self.is_admitting_capture() {
+            self.activate_epoch_with_origin(next_epoch, resumed_at);
+        } else {
+            self.deactivate_epoch();
+        }
         Ok(())
     }
 
@@ -406,10 +455,17 @@ impl RecordingState {
     /// Attach the pipeline. Chunks captured before this are skipped, so this is audio time 0:
     /// the recording clock restarts here (opening the streams can take seconds).
     pub fn set_audio_sender(&self, sender: mpsc::UnboundedSender<AudioChunk>) {
+        let started_at = Instant::now();
+        *lock(&self.recording_start) = Some(started_at);
+        *lock(&self.epoch_started_at) = Some(started_at);
+        self.epoch_clock.stage_origin(started_at);
         *lock(&self.audio_sender) = Some(sender);
-        *lock(&self.recording_start) = Some(Instant::now());
-        self.capture_epoch.fetch_add(1, Ordering::SeqCst);
-        self.sync_active_capture_epoch();
+        let next_epoch = self.capture_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.is_admitting_capture() {
+            self.activate_epoch_with_origin(next_epoch, started_at);
+        } else {
+            self.deactivate_epoch();
+        }
     }
 
     pub fn capture_epoch(&self) -> u32 {

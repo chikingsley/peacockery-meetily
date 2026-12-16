@@ -7,7 +7,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::devices::{default_input_device, list_input_devices, AudioDevice};
+use super::devices::{
+    advance_discovery_seq, default_input_device, list_input_devices_since, AudioDevice,
+};
 
 /// How often the input device list is polled during active recording.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -87,20 +89,38 @@ impl MonitoredMic {
 /// `(new_mic_name, monitored_generation, follow_default)`.
 type MicUpdate = (Option<String>, Option<u64>, bool);
 
-#[derive(Default)]
 struct MailboxState {
     seq: u64,
+    /// Minimum discovery scan start sequence required for any poll evaluated against the current
+    /// tracked microphone selection (advanced on `start_monitoring` and every `notify_mic_swapped`
+    /// so a shared discovery scan started prior to a mic selection can never be treated as fresh).
+    min_scan_seq: u64,
     pending: Option<MicUpdate>,
+}
+
+impl Default for MailboxState {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            min_scan_seq: advance_discovery_seq(),
+            pending: None,
+        }
+    }
 }
 
 impl MailboxState {
     fn push(&mut self, update: MicUpdate) {
         self.seq = self.seq.wrapping_add(1);
+        self.min_scan_seq = advance_discovery_seq();
         self.pending = Some(update);
     }
 
-    fn take_and_seq(&mut self) -> (Option<MicUpdate>, u64) {
-        (self.pending.take(), self.seq)
+    fn stamp_min_scan_seq(&mut self) {
+        self.min_scan_seq = advance_discovery_seq();
+    }
+
+    fn take_and_snapshot(&mut self) -> (Option<MicUpdate>, u64, u64) {
+        (self.pending.take(), self.seq, self.min_scan_seq)
     }
 }
 
@@ -181,6 +201,13 @@ impl AudioDeviceMonitor {
                 follow_default
             ),
         }
+        {
+            let mut mailbox = self
+                .mic_update_mailbox
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mailbox.stamp_min_scan_seq();
+        }
         let event_sender = self.event_sender.clone();
         let mailbox = self.mic_update_mailbox.clone();
         self.monitor_handle = Some(tokio::spawn(async move {
@@ -190,7 +217,7 @@ impl AudioDeviceMonitor {
                 event_sender,
                 mailbox,
                 POLL_INTERVAL,
-                list_input_devices,
+                list_input_devices_since,
                 default_input_device,
             )
             .await;
@@ -205,13 +232,13 @@ impl AudioDeviceMonitor {
         }
     }
 
-    async fn monitor_loop<F: Future<Output = anyhow::Result<Vec<AudioDevice>>>>(
+    async fn monitor_loop<F: Future<Output = anyhow::Result<(u64, Vec<AudioDevice>)>>>(
         mut mic: Option<MonitoredMic>,
         mut follow_default: bool,
         event_sender: mpsc::UnboundedSender<MicEvent>,
         mailbox: MicUpdateMailbox,
         interval: Duration,
-        list_devices: impl Fn() -> F,
+        list_devices_since: impl Fn(u64) -> F,
         default_device: impl Fn() -> anyhow::Result<AudioDevice>,
     ) {
         // Prevents repeated event emission while a swap or reconnection is already underway
@@ -221,35 +248,40 @@ impl AudioDeviceMonitor {
         loop {
             tokio::time::sleep(interval).await;
 
-            // Consume any pending mic update BEFORE starting device enumeration and snapshot the
-            // mailbox sequence number so a discovery list captured prior to a concurrent mic swap
-            // can never be evaluated against the newer mic or generation.
-            let seq_before = {
+            // Consume any pending mic update BEFORE starting device enumeration and snapshot BOTH
+            // the mailbox sequence number and minimum fresh discovery sequence so neither a
+            // concurrent mic swap nor a shared pre-swap discovery scan can be evaluated against
+            // the newer mic or generation.
+            let (seq_before, min_scan_seq) = {
                 let mut guard = mailbox
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let (pending, seq) = guard.take_and_seq();
+                let (pending, seq, min_scan_seq) = guard.take_and_snapshot();
                 if let Some(update) = pending {
                     apply_mailbox_update(update, &mut mic, &mut follow_default, &mut last_target);
                 }
-                seq
+                (seq, min_scan_seq)
             };
 
-            let current_devices = match list_devices().await {
-                Ok(devices) => devices,
+            let (scan_started_seq, current_devices) = match list_devices_since(min_scan_seq).await {
+                Ok(result) => result,
                 Err(e) => {
                     error!("Failed to list audio devices: {}", e);
                     continue;
                 }
             };
 
-            // If the microphone changed while discovery was in flight, consume the newer update
+            // If the microphone changed while discovery was in flight OR the returned scan started
+            // prior to the tracked mic selection's `min_scan_seq`, consume any newer update
             // immediately and discard the stale `current_devices` snapshot completely.
             let discovery_stale = {
                 let mut guard = mailbox
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if guard.seq != seq_before {
+                if guard.seq != seq_before
+                    || scan_started_seq < min_scan_seq
+                    || scan_started_seq < guard.min_scan_seq
+                {
                     if let Some(update) = guard.pending.take() {
                         apply_mailbox_update(
                             update,
@@ -265,7 +297,8 @@ impl AudioDeviceMonitor {
             };
             if discovery_stale {
                 debug!(
-                    "[DEVICE_MONITOR] Discarding stale discovery snapshot after concurrent mic update"
+                    "[DEVICE_MONITOR] Discarding stale discovery snapshot (scan_started_seq={}, min_scan_seq={})",
+                    scan_started_seq, min_scan_seq
                 );
                 continue;
             }
@@ -390,9 +423,9 @@ mod tests {
                 tx,
                 mailbox,
                 Duration::from_millis(5),
-                move || {
+                move |min_seq| {
                     let l = list_a.clone();
-                    async move { Ok(l) }
+                    async move { Ok((min_seq, l)) }
                 },
                 move || Ok(dev_b.clone()),
             )
@@ -413,9 +446,9 @@ mod tests {
                 tx,
                 mailbox,
                 Duration::from_millis(5),
-                move || {
+                move |min_seq| {
                     let l = list_a.clone();
-                    async move { Ok(l) }
+                    async move { Ok((min_seq, l)) }
                 },
                 move || {
                     switched.store(true, Ordering::SeqCst);
@@ -451,9 +484,9 @@ mod tests {
                 tx,
                 mailbox,
                 Duration::from_millis(5),
-                move || {
+                move |min_seq| {
                     let l = vec![dev_b.clone()];
-                    async move { Ok(l) }
+                    async move { Ok((min_seq, l)) }
                 },
                 || Err(anyhow::anyhow!("no default")),
             )
@@ -481,7 +514,7 @@ mod tests {
             monitor.event_sender.clone(),
             monitor.mic_update_mailbox.clone(),
             Duration::ZERO,
-            move || {
+            move |_min_seq| {
                 started.send(()).unwrap();
                 std::future::pending()
             },
@@ -519,9 +552,9 @@ mod tests {
                 tx,
                 mailbox,
                 Duration::from_millis(5),
-                move || {
+                move |min_seq| {
                     let l = list.clone();
-                    async move { Ok(l) }
+                    async move { Ok((min_seq, l)) }
                 },
                 move || Ok(dev_b.clone()),
             )
@@ -587,7 +620,7 @@ mod tests {
                 event_sender,
                 mailbox,
                 Duration::from_millis(5),
-                move || {
+                move |min_seq| {
                     let n = poll_count.fetch_add(1, Ordering::SeqCst) + 1;
                     let old_list = old_list.clone();
                     let new_list = new_list.clone();
@@ -603,17 +636,17 @@ mod tests {
                             if let Some(rx) = poll1_release.lock().await.take() {
                                 let _ = rx.await;
                             }
-                            Ok(old_list)
+                            Ok((min_seq, old_list))
                         } else if n == 2 {
                             if let Some(tx) = poll2_done.lock().unwrap().take() {
                                 let _ = tx.send(());
                             }
-                            Ok(new_list)
+                            Ok((min_seq, new_list))
                         } else {
                             if let Some(tx) = poll3_started.lock().unwrap().take() {
                                 let _ = tx.send(());
                             }
-                            Ok(new_list)
+                            Ok((min_seq, new_list))
                         }
                     }
                 },
@@ -678,14 +711,14 @@ mod tests {
                 event_sender,
                 mailbox,
                 Duration::from_millis(5),
-                move || {
+                move |min_seq| {
                     let list = list.clone();
                     let gate = Arc::clone(&gate);
                     async move {
                         if let Some(rx) = gate.lock().await.take() {
                             let _ = rx.await;
                         }
-                        Ok(list)
+                        Ok((min_seq, list))
                     }
                 },
                 move || Ok(dev_webcam.clone()),
@@ -707,6 +740,147 @@ mod tests {
                 to: "Webcam".into(),
                 monitored_generation: Some(3),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn h3_shared_discovery_pre_swap_scan_never_disconnects_newly_installed_usb_gen42() {
+        // HIGH (H3) regression test — exact `gpt-6.3-astra` probe using REAL `DeviceDiscovery` +
+        // REAL `AudioDeviceMonitor::monitor_loop`:
+        // 1. Another caller starts a blocked shared scan containing ONLY `["Room Mic"]`.
+        // 2. While that scan is in flight, install `"USB"` generation 42 via `notify_mic_swapped`
+        //    (advancing `min_scan_seq`).
+        // 3. Let `AudioDeviceMonitor::monitor_loop` start polling while the blocked scan is STILL
+        //    in flight, then release the blocked scan.
+        // 4. Assert:
+        //    - 0 `Disconnected` events emitted for `"USB"` gen 42!
+        //    - A fresh scan started AFTER gen 42 (`scan_started_seq >= min_scan_seq`) actually
+        //      ran and observed `"USB"`!
+        use super::super::devices::discovery::{current_discovery_seq, DeviceDiscovery};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let discovery = Arc::new(DeviceDiscovery::new(Duration::from_secs(5)));
+        let (stale_started_tx, stale_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stale_release_tx, stale_release_rx) = std::sync::mpsc::channel::<()>();
+
+        // Step 1: Another caller starts a blocked shared scan containing only `["Room Mic"]`.
+        let stale_caller = tokio::spawn({
+            let discovery = Arc::clone(&discovery);
+            async move {
+                discovery
+                    .scan(move || {
+                        let _ = stale_started_tx.send(());
+                        let _ = stale_release_rx.recv_timeout(Duration::from_secs(3));
+                        Ok(vec![AudioDevice::new("Room Mic".into(), DeviceType::Input)])
+                    })
+                    .await
+            }
+        });
+        stale_started_rx.await.unwrap();
+
+        // Step 2: Install `"USB"` gen 42 (advancing `min_scan_seq` past the in-flight scan!).
+        let (monitor, mut rx) = AudioDeviceMonitor::new();
+        monitor.notify_mic_swapped(Some("USB".into()), Some(42), false);
+        let gen42_seq = current_discovery_seq();
+
+        let fresh_scans_run = Arc::new(AtomicUsize::new(0));
+        let (fresh_scan_done_tx, fresh_scan_done_rx) = tokio::sync::oneshot::channel::<u64>();
+        let fresh_scan_done = Arc::new(std::sync::Mutex::new(Some(fresh_scan_done_tx)));
+        let (monitor_entered_discovery_tx, monitor_entered_discovery_rx) =
+            tokio::sync::oneshot::channel::<()>();
+        let monitor_entered = Arc::new(std::sync::Mutex::new(Some(monitor_entered_discovery_tx)));
+
+        // Step 3: Start REAL `monitor_loop` backed by REAL `discovery.scan_since(min_seq, ...)`.
+        let handle = tokio::spawn({
+            let discovery = Arc::clone(&discovery);
+            let event_sender = monitor.event_sender.clone();
+            let mailbox = monitor.mic_update_mailbox.clone();
+            let fresh_scans_run = Arc::clone(&fresh_scans_run);
+            let fresh_scan_done = Arc::clone(&fresh_scan_done);
+            let monitor_entered = Arc::clone(&monitor_entered);
+            AudioDeviceMonitor::monitor_loop(
+                Some(MonitoredMic::new("Room Mic".into(), Some(1))),
+                false,
+                event_sender,
+                mailbox,
+                Duration::from_millis(5),
+                move |min_seq| {
+                    let discovery = Arc::clone(&discovery);
+                    let fresh_scans_run = Arc::clone(&fresh_scans_run);
+                    let fresh_scan_done = Arc::clone(&fresh_scan_done);
+                    let monitor_entered = Arc::clone(&monitor_entered);
+                    async move {
+                        if let Some(tx) = monitor_entered.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let (started_seq, devices) = discovery
+                            .scan_since(min_seq, {
+                                let fresh_scans_run = Arc::clone(&fresh_scans_run);
+                                move || {
+                                    fresh_scans_run.fetch_add(1, Ordering::SeqCst);
+                                    Ok(vec![
+                                        AudioDevice::new("Room Mic".into(), DeviceType::Input),
+                                        AudioDevice::new("USB".into(), DeviceType::Input),
+                                    ])
+                                }
+                            })
+                            .await?;
+                        if let Some(tx) = fresh_scan_done.lock().unwrap().take() {
+                            let _ = tx.send(started_seq);
+                        }
+                        Ok((started_seq, devices))
+                    }
+                },
+                || Ok(AudioDevice::new("USB".into(), DeviceType::Input)),
+            )
+        });
+
+        // Wait until `monitor_loop` has consumed gen 42 and entered `discovery.scan_since` WHILE
+        // the blocked pre-swap scan is STILL in flight!
+        monitor_entered_discovery_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(
+            fresh_scans_run.load(Ordering::SeqCst),
+            0,
+            "fresh scan should wait for blocked pre-swap scan rather than racing it"
+        );
+
+        // Release the blocked pre-swap scan (`["Room Mic"]`).
+        stale_release_tx.send(()).unwrap();
+        let stale_result = stale_caller.await.unwrap().unwrap();
+        assert_eq!(stale_result.len(), 1);
+        assert_eq!(stale_result[0].name, "Room Mic");
+
+        // Wait for the fresh post-swap scan to complete and give the monitor an extra cycle.
+        let fresh_started_seq = tokio::time::timeout(Duration::from_secs(2), fresh_scan_done_rx)
+            .await
+            .expect("fresh post-swap scan must run after stale scan finishes")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let mut emitted = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            emitted.push(ev);
+        }
+        handle.abort();
+
+        let fresh_count = fresh_scans_run.load(Ordering::SeqCst);
+        eprintln!(
+            "[H3 shared discovery freshness] gen42_seq={gen42_seq} fresh_started_seq={fresh_started_seq} \
+             fresh_scans_run={fresh_count} emitted_events={:?}",
+            emitted
+        );
+        assert!(
+            fresh_started_seq >= gen42_seq,
+            "monitor scan seq {fresh_started_seq} must be >= gen 42 min_scan_seq {gen42_seq}"
+        );
+        assert!(
+            fresh_count >= 1,
+            "a fresh scan started AFTER gen 42 MUST run and observe USB"
+        );
+        assert!(
+            emitted.is_empty(),
+            "0 Disconnected events may be emitted for USB gen 42, got {emitted:?}"
         );
     }
 }

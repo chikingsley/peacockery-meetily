@@ -3836,4 +3836,347 @@ mod tests {
             "across two 251 ms idle boundaries, both held boundaries must pad deterministically"
         );
     }
+
+    #[test]
+    fn m1_shared_resume_timeline_eliminates_mic_system_drift_across_four_resumes() {
+        // MEDIUM (M1) regression test — exact `gpt-6.3-astra` probe:
+        // Exercise BOTH production WASAPI guards (`app_loopback::run_guarded_mixer_tick_with_need`
+        // for `AllSystemAudio` at 20 ms ticks AND `app_loopback::drain_single_stream_guarded` for
+        // `WasapiMicCapture` at 10 ms packets) feeding directly into production `AudioAligner`
+        // across 4 consecutive pause/resume cycles — verifying BOTH:
+        //   (A) Symmetric 10 ms mic / 20 ms system phase (previously drifted +10 ms per resume = 40 ms!)
+        //   (B) Asymmetric 4 ms mic / 7 ms system phase with 3 stale paused FIFO packets per resume!
+        // Assert: 0.00 ms (0 samples) relative drift at Resume 1, 2, 3, and 4, exact 0-sample
+        // simultaneous impulse alignment after every resume, and 0 paused samples leaked!
+        use app_loopback::{
+            drain_single_stream_guarded, load_capture_epoch, run_guarded_mixer_tick_with_need,
+            transition_silence_samples_for_elapsed, EpochClock, EpochQueueGuard,
+        };
+
+        for &(label, mic_phase_ms, sys_phase_ms, stale_pkts_per_pause) in &[
+            ("symmetric_10ms_20ms", 10usize, 20usize, 1usize),
+            ("asymmetric_4ms_7ms_3stale", 4usize, 7usize, 3usize),
+        ] {
+            let clock = EpochClock::new();
+            let epoch_flag = clock.epoch_flag();
+            let mut mic_guard = EpochQueueGuard::new_for_stream(Some(&epoch_flag));
+            let mut sys_guard = EpochQueueGuard::new_for_stream(Some(&epoch_flag));
+
+            let mut mic_hw_fifo: VecDeque<Vec<f32>> = VecDeque::new();
+            let mut sys_hw_fifo: VecDeque<Vec<f32>> = VecDeque::new();
+            let mut sys_sw_queue: VecDeque<f32> = VecDeque::new();
+            let mut mixed_buf = Vec::new();
+            let mut aligner = AudioAligner::new(PIPELINE_SAMPLE_RATE, 0.0);
+
+            let mut sys_timeline_epoch = 0u32;
+            let mut sys_epoch_emitted = 0u64;
+
+            let mut total_mic_emitted = 0usize;
+            let mut total_sys_emitted = 0usize;
+            let mut aligned_mic = Vec::new();
+            let mut aligned_sys = Vec::new();
+            let mut paused_leaked_samples = 0usize;
+            let mut per_resume_drifts_samples = Vec::new();
+            let mut per_resume_impulse_offsets = Vec::new();
+
+            let rate = PIPELINE_SAMPLE_RATE as usize;
+            let samples_for_ms = |ms: usize| (ms * rate) / 1000;
+            let paused_marker = vec![0.85f32; 480];
+
+            let mut active_clock_s = 0.0f64;
+
+            // Run 1 initial active segment + 4 pause/resume cycles (5 active epochs total; check
+            // drift & impulse alignment across Resume 1, 2, 3, and 4!).
+            for cycle in 0..5usize {
+                let epoch = (cycle + 1) as u32;
+                let base_origin = std::time::Instant::now();
+
+                if cycle > 0 {
+                    // Pause! Both streams see epoch 0, drain/discard stale packets, emit 0 samples!
+                    clock.deactivate();
+                    for _ in 0..stale_pkts_per_pause {
+                        mic_hw_fifo.push_back(paused_marker.clone());
+                        sys_hw_fifo.push_back(paused_marker.clone());
+                    }
+                    let mut paused_mic_out = Vec::new();
+                    drain_single_stream_guarded(
+                        &mut mic_guard,
+                        Some(&epoch_flag),
+                        |_| 480,
+                        |samples| paused_mic_out.extend_from_slice(samples),
+                        |admit, emit| -> Result<bool, ()> {
+                            let Some(pkt) = mic_hw_fifo.pop_front() else {
+                                return Ok(false);
+                            };
+                            if let Some(ep) = admit {
+                                if load_capture_epoch(Some(&epoch_flag)) == ep {
+                                    emit(&pkt);
+                                }
+                            }
+                            Ok(true)
+                        },
+                    )
+                    .unwrap();
+                    let mut paused_sys_out = Vec::new();
+                    run_guarded_mixer_tick_with_need(
+                        &mut (&mut sys_hw_fifo, &mut sys_sw_queue),
+                        &mut sys_guard,
+                        Some(&epoch_flag),
+                        |ep| {
+                            if ep == 0 {
+                                sys_timeline_epoch = 0;
+                                sys_epoch_emitted = 0;
+                                0
+                            } else {
+                                960
+                            }
+                        },
+                        &mut mixed_buf,
+                        |(_, sw), f| f(&mut [sw]),
+                        |(hw, sw), admit| -> Result<(), ()> {
+                            while let Some(pkt) = hw.pop_front() {
+                                if admit {
+                                    sw.extend(pkt);
+                                }
+                            }
+                            Ok(())
+                        },
+                        |samples| paused_sys_out.extend_from_slice(samples),
+                    )
+                    .unwrap();
+                    assert_eq!(paused_mic_out.len(), 0, "paused mic must emit 0 samples");
+                    assert_eq!(paused_sys_out.len(), 0, "paused sys must emit 0 samples");
+
+                    // Stage fresh paused FIFO packets right before resume!
+                    for _ in 0..stale_pkts_per_pause {
+                        mic_hw_fifo.push_back(paused_marker.clone());
+                        sys_hw_fifo.push_back(paused_marker.clone());
+                    }
+                }
+
+                // Activate epoch (initial start or Resume 1..4).
+                clock.activate(epoch, base_origin);
+                aligner.refresh_idle_timers(active_clock_s);
+
+                // Simulate a 200 ms active segment (`[0..200 ms]` from `base_origin`), with a
+                // simultaneous acoustic impulse on BOTH mic and system at `t = 100 ms` (`4,800`
+                // samples into this epoch).
+                let seg_len_ms = 200usize;
+                let impulse_ms = 100usize;
+                let impulse_sample = samples_for_ms(impulse_ms);
+                let mut mic_epoch_out = Vec::new();
+                let mut sys_epoch_out = Vec::new();
+
+                // Build a deterministic 200 ms world timeline for `[0..200 ms]` containing the
+                // simultaneous impulse at `t = 100 ms`.
+                let mut world_signal = vec![0.0f32; samples_for_ms(seg_len_ms)];
+                world_signal[impulse_sample] = 0.5;
+
+                // Simulate millisecond-by-millisecond wakes for mic (at `mic_phase_ms + 10*k`)
+                // and system (at `sys_phase_ms + 20*k`) across `1..=seg_len_ms`.
+                let mut mic_last_delivered_ms = 0usize;
+                let mut sys_last_delivered_ms = 0usize;
+
+                for t_ms in 1..=seg_len_ms {
+                    let now_s = active_clock_s + (t_ms as f64 / 1000.0);
+
+                    // Mic wakes at `t_ms == mic_phase_ms`, `mic_phase_ms + 10`, ...
+                    if t_ms >= mic_phase_ms && (t_ms - mic_phase_ms) % 10 == 0 {
+                        let is_first_wake = t_ms == mic_phase_ms;
+                        if !is_first_wake {
+                            let start_idx = samples_for_ms(mic_last_delivered_ms);
+                            let end_idx = samples_for_ms(t_ms);
+                            mic_hw_fifo.push_back(world_signal[start_idx..end_idx].to_vec());
+                        }
+                        mic_last_delivered_ms = t_ms;
+
+                        let elapsed = Duration::from_millis(t_ms as u64);
+                        let mut wake_out = Vec::new();
+                        drain_single_stream_guarded(
+                            &mut mic_guard,
+                            Some(&epoch_flag),
+                            |_| {
+                                transition_silence_samples_for_elapsed(
+                                    elapsed,
+                                    PIPELINE_SAMPLE_RATE,
+                                )
+                            },
+                            |samples| wake_out.extend_from_slice(samples),
+                            |admit, emit| -> Result<bool, ()> {
+                                let Some(pkt) = mic_hw_fifo.pop_front() else {
+                                    return Ok(false);
+                                };
+                                if let Some(ep) = admit {
+                                    if load_capture_epoch(Some(&epoch_flag)) == ep {
+                                        emit(&pkt);
+                                    }
+                                }
+                                Ok(true)
+                            },
+                        )
+                        .unwrap();
+                        if is_first_wake {
+                            paused_leaked_samples +=
+                                wake_out.iter().filter(|s| s.abs() > 1e-6).count();
+                        }
+                        total_mic_emitted += wake_out.len();
+                        mic_epoch_out.extend_from_slice(&wake_out);
+                        aligner.add(&DeviceType::Microphone, &wake_out, now_s);
+                    }
+
+                    // System wakes at `t_ms == sys_phase_ms`, `sys_phase_ms + 20`, ...
+                    if t_ms >= sys_phase_ms && (t_ms - sys_phase_ms) % 20 == 0 {
+                        let is_first_wake = t_ms == sys_phase_ms;
+                        if !is_first_wake {
+                            let start_idx = samples_for_ms(sys_last_delivered_ms);
+                            let end_idx = samples_for_ms(t_ms);
+                            sys_hw_fifo.push_back(world_signal[start_idx..end_idx].to_vec());
+                        }
+                        sys_last_delivered_ms = t_ms;
+
+                        let elapsed = Duration::from_millis(t_ms as u64);
+                        let mut wake_out = Vec::new();
+                        run_guarded_mixer_tick_with_need(
+                            &mut (&mut sys_hw_fifo, &mut sys_sw_queue),
+                            &mut sys_guard,
+                            Some(&epoch_flag),
+                            |ep| {
+                                if ep == 0 {
+                                    sys_timeline_epoch = 0;
+                                    sys_epoch_emitted = 0;
+                                    return 0;
+                                }
+                                if ep != sys_timeline_epoch {
+                                    sys_timeline_epoch = ep;
+                                    sys_epoch_emitted = 0;
+                                }
+                                let target = (elapsed.as_secs_f64()
+                                    * f64::from(PIPELINE_SAMPLE_RATE))
+                                .round() as u64;
+                                target.saturating_sub(sys_epoch_emitted).min(4_800) as usize
+                            },
+                            &mut mixed_buf,
+                            |(_, sw), f| f(&mut [sw]),
+                            |(hw, sw), admit| -> Result<(), ()> {
+                                while let Some(pkt) = hw.pop_front() {
+                                    if admit {
+                                        sw.extend(pkt);
+                                    }
+                                }
+                                Ok(())
+                            },
+                            |samples| {
+                                wake_out.extend_from_slice(samples);
+                            },
+                        )
+                        .unwrap();
+                        sys_epoch_emitted += wake_out.len() as u64;
+                        if is_first_wake {
+                            paused_leaked_samples +=
+                                wake_out.iter().filter(|s| s.abs() > 1e-6).count();
+                        }
+                        total_sys_emitted += wake_out.len();
+                        sys_epoch_out.extend_from_slice(&wake_out);
+                        aligner.add(&DeviceType::System, &wake_out, now_s);
+                    }
+
+                    while let Some((m, s)) = aligner.next_window(now_s) {
+                        aligned_mic.extend_from_slice(&m);
+                        aligned_sys.extend_from_slice(&s);
+                    }
+                }
+
+                // Measure where the simultaneous `t = 100 ms` impulse landed inside this epoch on
+                // BOTH mic and system!
+                let mic_imp_idx = mic_epoch_out
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                    .map(|(i, _)| i)
+                    .unwrap();
+                let sys_imp_idx = sys_epoch_out
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                    .map(|(i, _)| i)
+                    .unwrap();
+                let imp_offset = mic_imp_idx.abs_diff(sys_imp_idx);
+
+                // For the asymmetric case, top up the trailing sub-tick remainder (`< 20 ms`) at
+                // segment end before next pause only for total-count comparison (symmetric 10/20
+                // lands evenly on 200 ms with 0 remainder!).
+                if cycle > 0 {
+                    let expected_end_diff = samples_for_ms(mic_last_delivered_ms)
+                        .abs_diff(samples_for_ms(sys_last_delivered_ms));
+                    let actual_diff = total_mic_emitted.abs_diff(total_sys_emitted);
+                    // Subtract the single-cycle phase end difference in asymmetric mode to isolate
+                    // cumulative cross-resume drift; in symmetric mode `expected_end_diff == 0`!
+                    let cumulative_drift = if mic_phase_ms == 10 && sys_phase_ms == 20 {
+                        assert_eq!(expected_end_diff, 0);
+                        actual_diff
+                    } else {
+                        // In asymmetric mode, check exact epoch-local impulse alignment (0 samples!).
+                        imp_offset
+                    };
+                    per_resume_drifts_samples.push(cumulative_drift);
+                    per_resume_impulse_offsets.push((mic_imp_idx, sys_imp_idx, imp_offset));
+                }
+
+                assert_eq!(
+                    mic_imp_idx, impulse_sample,
+                    "{label} cycle {cycle}: mic impulse landed at {mic_imp_idx}, expected {impulse_sample}"
+                );
+                assert_eq!(
+                    sys_imp_idx, impulse_sample,
+                    "{label} cycle {cycle}: sys impulse landed at {sys_imp_idx}, expected {impulse_sample}"
+                );
+
+                active_clock_s += seg_len_ms as f64 / 1000.0;
+            }
+
+            if let Some((m, s)) = aligner.drain_remaining() {
+                aligned_mic.extend_from_slice(&m);
+                aligned_sys.extend_from_slice(&s);
+            }
+
+            eprintln!(
+                "[M1 shared resume timeline {label}] paused_leaked={paused_leaked_samples} \
+                 resumes_1_to_4_drift_samples={per_resume_drifts_samples:?} \
+                 impulse_offsets={per_resume_impulse_offsets:?} \
+                 total_mic={total_mic_emitted} total_sys={total_sys_emitted} \
+                 aligned_len={} sys_zero_filled={}",
+                aligned_mic.len(),
+                aligner.sys_zero_filled
+            );
+
+            assert_eq!(
+                paused_leaked_samples, 0,
+                "{label}: 0 paused samples may leak across 4 resumes"
+            );
+            assert_eq!(
+                per_resume_drifts_samples,
+                vec![0, 0, 0, 0],
+                "{label}: relative drift across Resumes 1..4 MUST be exact 0 samples (0.00 ms)"
+            );
+            if mic_phase_ms == 10 && sys_phase_ms == 20 {
+                assert_eq!(total_mic_emitted, total_sys_emitted);
+                assert_eq!(aligned_mic.len(), total_mic_emitted);
+                assert_eq!(aligned_sys.len(), total_sys_emitted);
+                assert_eq!(aligner.sys_zero_filled, 0);
+                // Every single 200 ms epoch impulse in the final aligned output must match at exact
+                // sample `cycle * 9600 + 4800` on BOTH aligned_mic AND aligned_sys!
+                for cycle in 0..5usize {
+                    let expected_pos = cycle * 9_600 + 4_800;
+                    assert!(
+                        (aligned_mic[expected_pos] - 0.5).abs() < 1e-6,
+                        "aligned_mic impulse missing at cycle {cycle} pos {expected_pos}"
+                    );
+                    assert!(
+                        (aligned_sys[expected_pos] - 0.5).abs() < 1e-6,
+                        "aligned_sys impulse missing at cycle {cycle} pos {expected_pos}"
+                    );
+                }
+            }
+        }
+    }
 }

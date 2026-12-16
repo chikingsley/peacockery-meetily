@@ -33,6 +33,7 @@ import type {
   MeetingTitleUpdatedEvent,
   MeetingTranscriptsPage,
   MicDeviceSwitchedEvent,
+  MicIsolationPreference,
   MicIsolationState,
   MicRecoveryExhaustedEvent,
   MicSwapFailedEvent,
@@ -145,6 +146,10 @@ export const voiceService = {
     invoke<RecordingPreferences>("set_preferred_audio_devices", {
       preferredMicDevice,
       preferredSystemDevice,
+    }),
+  setMicIsolationPreference: (micIsolation: MicIsolationPreference) =>
+    invoke<RecordingPreferences>("set_mic_isolation_preference", {
+      micIsolation,
     }),
   getDefaultRecordingsFolderPath: () =>
     invoke<string>("get_default_recordings_folder_path"),

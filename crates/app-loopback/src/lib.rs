@@ -7,8 +7,9 @@
 //!
 //! Samples are delivered as mono `f32` at [`SAMPLE_RATE`] Hz from a dedicated capture thread.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod windows_impl;
@@ -50,6 +51,112 @@ pub fn find_process_tree_root(exe_name: &str) -> Option<u32> {
     select_tree_root(&imp::process_snapshot()?, exe_name)
 }
 
+/// Lock-free shared capture epoch state and monotonic wall-clock epoch origin shared between
+/// `RecordingState` and Windows WASAPI capture threads (`AllSystemAudio`, `ChromeApp`,
+/// `WasapiMicCapture`).
+///
+/// `epoch` is `0` while paused, inactive, or stopping, and a positive monotonic counter
+/// (`1, 2, ...`) strictly while actively admitting capture. `origin_ns` stores monotonic
+/// nanoseconds elapsed since `base` when the active epoch began (`INACTIVE_ORIGIN` while
+/// inactive), written before publishing each positive `epoch` so independent capture threads share
+/// one exact resume origin with zero lock contention.
+#[derive(Debug)]
+pub struct EpochClock {
+    base: Instant,
+    epoch: Arc<AtomicU32>,
+    origin_ns: AtomicU64,
+}
+
+impl EpochClock {
+    const INACTIVE_ORIGIN: u64 = u64::MAX;
+
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: Instant::now(),
+            epoch: Arc::new(AtomicU32::new(0)),
+            origin_ns: AtomicU64::new(Self::INACTIVE_ORIGIN),
+        })
+    }
+
+    /// Returns a cloned handle to the shared active capture epoch atomic (`0` when inactive).
+    pub fn epoch_flag(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.epoch)
+    }
+
+    /// Returns a borrowed reference to the shared active capture epoch atomic.
+    pub fn epoch_flag_ref(&self) -> &Arc<AtomicU32> {
+        &self.epoch
+    }
+
+    /// Pre-stages `origin` before flipping state flags so any reader observing the upcoming epoch
+    /// sees its exact wall-clock start immediately.
+    pub fn stage_origin(&self, origin: Instant) {
+        let ns = origin
+            .saturating_duration_since(self.base)
+            .as_nanos()
+            .min((Self::INACTIVE_ORIGIN - 1) as u128) as u64;
+        self.origin_ns.store(ns, Ordering::SeqCst);
+    }
+
+    /// Publishes an active capture epoch alongside its shared monotonic wall-clock `origin`.
+    pub fn activate(&self, epoch: u32, origin: Instant) {
+        if epoch == 0 {
+            self.deactivate();
+            return;
+        }
+        self.stage_origin(origin);
+        self.epoch.store(epoch, Ordering::SeqCst);
+    }
+
+    /// Deactivates capture (`epoch = 0`) and clears the epoch origin.
+    pub fn deactivate(&self) {
+        self.epoch.store(0, Ordering::SeqCst);
+        self.origin_ns
+            .store(Self::INACTIVE_ORIGIN, Ordering::SeqCst);
+    }
+
+    pub fn load_epoch(&self) -> u32 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the shared monotonic origin `Instant` for `expected_epoch` iff `expected_epoch != 0`
+    /// and the clock is still on `expected_epoch` (lock-free and ABA-free because active epochs
+    /// are strictly monotonic).
+    pub fn origin_for_epoch(&self, expected_epoch: u32) -> Option<Instant> {
+        if expected_epoch == 0 {
+            return None;
+        }
+        let ep1 = self.epoch.load(Ordering::Acquire);
+        if ep1 != expected_epoch {
+            return None;
+        }
+        let ns = self.origin_ns.load(Ordering::Acquire);
+        let ep2 = self.epoch.load(Ordering::Acquire);
+        if ep2 != expected_epoch || ns == Self::INACTIVE_ORIGIN {
+            return None;
+        }
+        Some(self.base + Duration::from_nanos(ns))
+    }
+
+    /// Atomically snapshots `(active_epoch, origin)` while active, or `None` while inactive.
+    pub fn snapshot(&self) -> Option<(u32, Instant)> {
+        loop {
+            let ep1 = self.epoch.load(Ordering::Acquire);
+            if ep1 == 0 {
+                return None;
+            }
+            let ns = self.origin_ns.load(Ordering::Acquire);
+            let ep2 = self.epoch.load(Ordering::Acquire);
+            if ep1 == ep2 {
+                if ns == Self::INACTIVE_ORIGIN {
+                    return None;
+                }
+                return Some((ep1, self.base + Duration::from_nanos(ns)));
+            }
+        }
+    }
+}
+
 /// A running process-tree loopback capture. Stops and joins its thread on [`stop`](Self::stop) or
 /// drop.
 pub struct AppLoopbackCapture {
@@ -67,17 +174,18 @@ impl AppLoopbackCapture {
     /// which the capture thread ends. While the target renders nothing, Windows may deliver
     /// silent packets or no packets at all; [`stop`](Self::stop) never blocks on that.
     ///
-    /// When `active_capture_epoch` is provided, its value is `0` while paused/inactive/stopping
-    /// and a positive monotonic epoch while actively capturing; pending hardware FIFO packets are
-    /// drained and discarded whenever `epoch == 0` or the epoch changes so paused or prior-epoch
-    /// audio never survives resume.
+    /// When `epoch_clock` is provided, its epoch is `0` while paused/inactive/stopping and a
+    /// positive monotonic counter while actively capturing; pending hardware FIFO packets are
+    /// drained and discarded whenever `epoch == 0` or the epoch changes (including on the stream's
+    /// very first wake), and active transition intervals emit shared-origin silence so timelines
+    /// stay drift-free across pause/resume.
     pub fn start(
         pid: u32,
-        active_capture_epoch: Option<Arc<AtomicU32>>,
+        epoch_clock: Option<Arc<EpochClock>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<AppLoopbackCapture, AppLoopbackError> {
-        imp::Capture::start(pid, active_capture_epoch, on_samples, on_error)
+        imp::Capture::start(pid, epoch_clock, on_samples, on_error)
             .map(|inner| AppLoopbackCapture { _inner: inner })
     }
 
@@ -88,20 +196,21 @@ impl AppLoopbackCapture {
     /// an active render endpoint is added, removed, or disconnects/reconnects mid-session so
     /// downstream acoustic echo cancellation can reset its adaptive filter cleanly.
     ///
-    /// When `active_capture_epoch` is provided, its value is `0` while paused/inactive/stopping
-    /// and a positive monotonic epoch while actively capturing; endpoint queues are cleared
-    /// whenever the epoch is `0` or changes so paused or prior-epoch audio never survives resume.
+    /// When `epoch_clock` is provided, its epoch is `0` while paused/inactive/stopping and a
+    /// positive monotonic counter while actively capturing; endpoint queues are cleared and
+    /// hardware FIFOs are discarded whenever `epoch == 0` or the epoch changes (including on the
+    /// stream's very first tick), with active-epoch timing anchored to the shared epoch origin.
     pub fn start_system_excluding(
         pid: u32,
         on_topology_change: Option<Arc<AtomicBool>>,
-        active_capture_epoch: Option<Arc<AtomicU32>>,
+        epoch_clock: Option<Arc<EpochClock>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<AppLoopbackCapture, AppLoopbackError> {
         imp::Capture::start_system_excluding(
             pid,
             on_topology_change,
-            active_capture_epoch,
+            epoch_clock,
             on_samples,
             on_error,
         )
@@ -137,20 +246,21 @@ impl WasapiMicCapture {
     /// via `IAudioClient2::SetClientProperties` before initialization so Windows 11 Voice Clarity
     /// and hardware communications APOs engage natively.
     ///
-    /// When `active_capture_epoch` is provided, pending WASAPI hardware FIFO packets are drained
-    /// and discarded whenever `epoch == 0` or the epoch transitions so paused audio never enters
-    /// resumed capture.
+    /// When `epoch_clock` is provided, pending WASAPI hardware FIFO packets are drained and
+    /// discarded whenever `epoch == 0` or the epoch transitions (including on the stream's very
+    /// first wake), emitting shared-origin transition silence on active resumes so the microphone
+    /// stays sample-locked to `AllSystemAudio` across pause/resume.
     pub fn start(
         device_name: Option<String>,
         communications_mode: bool,
-        active_capture_epoch: Option<Arc<AtomicU32>>,
+        epoch_clock: Option<Arc<EpochClock>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<WasapiMicCapture, AppLoopbackError> {
         imp::Capture::start_microphone(
             device_name,
             communications_mode,
-            active_capture_epoch,
+            epoch_clock,
             on_samples,
             on_error,
         )
@@ -338,29 +448,56 @@ fn mix_endpoint_queues(
 }
 
 /// Reads the active capture epoch (`1` when no shared epoch flag is attached).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn load_capture_epoch(active_capture_epoch: Option<&Arc<AtomicU32>>) -> u32 {
+pub fn load_capture_epoch(active_capture_epoch: Option<&Arc<AtomicU32>>) -> u32 {
     active_capture_epoch.map_or(1, |flag| flag.load(Ordering::Acquire))
+}
+
+/// Converts elapsed time in an active capture epoch into a bounded transition-silence sample count
+/// at `sample_rate` (capped at 100 ms, matching the multi-endpoint mixer's `4,800`-sample cap at
+/// 48 kHz) so single-stream and multi-endpoint guards advance identically across resume transitions
+/// without emitting an unbounded burst after an OS sleep or scheduler stall.
+pub fn transition_silence_samples_for_elapsed(elapsed: Duration, sample_rate: u32) -> usize {
+    if sample_rate == 0 {
+        return 0;
+    }
+    let max_samples = (sample_rate as usize / 10).max(1);
+    let raw = (elapsed.as_secs_f64() * f64::from(sample_rate)).round();
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0;
+    }
+    (raw as usize).min(max_samples)
 }
 
 /// Guards WASAPI capture loops and multi-endpoint loopback queues against leaking paused
 /// (`epoch == 0`) or prior-epoch (`epoch != last_epoch`) hardware FIFO or software-queued audio
 /// across pause/resume boundaries.
-#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Default)]
-pub(crate) struct EpochQueueGuard {
+pub struct EpochQueueGuard {
     last_epoch: u32,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 impl EpochQueueGuard {
-    pub(crate) fn new(initial_epoch: u32) -> Self {
+    pub fn new(initial_epoch: u32) -> Self {
         Self {
             last_epoch: initial_epoch,
         }
     }
 
-    pub(crate) fn last_epoch(&self) -> u32 {
+    /// Initializes a guard for a newly started capture loop.
+    ///
+    /// When `active_capture_epoch.is_some()`, ALWAYS initializes `last_epoch = 0` (invalidated),
+    /// forcing the very first hardware drain on `AllSystemAudio`, `ChromeApp`, and
+    /// `WasapiMicCapture` to discard any pre-start or pre-resume packets already sitting in the
+    /// WASAPI FIFO — even when the hardware stream opened during pause and recording resumed
+    /// before the capture loop entered. Only when `active_capture_epoch.is_none()` (standalone
+    /// CLI capture without pause tracking) initializes `last_epoch = 1`.
+    pub fn new_for_stream(active_capture_epoch: Option<&Arc<AtomicU32>>) -> Self {
+        Self {
+            last_epoch: if active_capture_epoch.is_some() { 0 } else { 1 },
+        }
+    }
+
+    pub fn last_epoch(&self) -> u32 {
         self.last_epoch
     }
 
@@ -371,7 +508,7 @@ impl EpochQueueGuard {
     /// queues, updates `self.last_epoch = current_epoch`, and returns `false` so the caller drains
     /// and discards every pre-resume hardware packet sitting in the WASAPI FIFO on the transition
     /// tick before fresh post-resume packets are admitted on the next tick.
-    pub(crate) fn prepare_for_ingest(
+    pub fn prepare_for_ingest(
         &mut self,
         current_epoch: u32,
         queues: &mut [&mut std::collections::VecDeque<f32>],
@@ -392,7 +529,7 @@ impl EpochQueueGuard {
     /// occurred mid-drain clears every endpoint queue immediately, resets `self.last_epoch = 0`
     /// (guaranteeing the next tick also discards any hardware FIFO packets produced around the
     /// transition), and outputs silence (`0.0`).
-    pub(crate) fn mix_for_epoch(
+    pub fn mix_for_epoch(
         &mut self,
         current_epoch: u32,
         queues: &mut [&mut std::collections::VecDeque<f32>],
@@ -413,7 +550,7 @@ impl EpochQueueGuard {
 
     /// Clears all software queues and resets `self.last_epoch = 0` after an out-of-band or
     /// mid-drain epoch transition so the next drain pass discards pre-resume hardware FIFO packets.
-    pub(crate) fn invalidate_after_transition(
+    pub fn invalidate_after_transition(
         &mut self,
         queues: &mut [&mut std::collections::VecDeque<f32>],
     ) {
@@ -424,32 +561,40 @@ impl EpochQueueGuard {
     }
 }
 
-/// Executes one epoch-guarded multi-endpoint hardware FIFO drain + mix tick.
+/// Executes one epoch-guarded multi-endpoint hardware FIFO drain + mix tick, computing `need` from
+/// the exact `epoch_before` observed on this tick.
 ///
-/// Shared directly between Windows `run_all_endpoints_loop` and portable WASAPI FIFO regression
-/// tests:
-/// 1. Synchronizes `epoch_guard` against `active_capture_epoch` before draining.
+/// Shared directly between Windows `run_all_endpoints_loop` and portable WASAPI FIFO/drift tests:
+/// 1. Loads `epoch_before` once, computes `need_for_epoch(epoch_before)`, and synchronizes
+///    `epoch_guard` against `epoch_before` before draining.
 /// 2. Calls `drain_endpoints(state, admit_samples)` which ALWAYS drains pending WASAPI packets
 ///    and discards them whenever `admit_samples == false` (paused OR resume-transition tick).
-/// 3. Re-validates `active_capture_epoch` after draining before mixing `need` samples.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// 3. Re-validates `active_capture_epoch` after draining:
+///    - While paused (`epoch_before == 0` or `epoch_after == 0`) or after a mid-drain epoch jump
+///      (`epoch_after != epoch_guard.last_epoch()`), clears queues, invalidates `last_epoch = 0`,
+///      and skips `on_samples` completely (0 samples emitted while paused!).
+///    - Otherwise (`epoch_before != 0 && epoch_after == epoch_guard.last_epoch()`), mixes `need`
+///      samples (fresh audio on steady ticks, or exact digital silence `0.0` on transition ticks)
+///      and hands them to `on_samples`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_guarded_mixer_tick<T, E, Q, D, S>(
+pub fn run_guarded_mixer_tick_with_need<T, E, N, Q, D, S>(
     state: &mut T,
     epoch_guard: &mut EpochQueueGuard,
     active_capture_epoch: Option<&Arc<AtomicU32>>,
-    need: usize,
+    mut need_for_epoch: N,
     mixed: &mut Vec<f32>,
     mut with_queues: Q,
     mut drain_endpoints: D,
     mut on_samples: S,
 ) -> Result<(), E>
 where
+    N: FnMut(u32) -> usize,
     Q: FnMut(&mut T, &mut dyn FnMut(&mut [&mut std::collections::VecDeque<f32>])),
     D: FnMut(&mut T, bool) -> Result<(), E>,
     S: FnMut(&[f32]),
 {
     let epoch_before = load_capture_epoch(active_capture_epoch);
+    let need = need_for_epoch(epoch_before);
     let mut admit_samples = false;
     with_queues(state, &mut |queues| {
         admit_samples = epoch_guard.prepare_for_ingest(epoch_before, queues);
@@ -458,39 +603,78 @@ where
     drain_endpoints(state, admit_samples)?;
 
     let epoch_after = load_capture_epoch(active_capture_epoch);
+    if epoch_before == 0 || epoch_after == 0 || epoch_after != epoch_guard.last_epoch() {
+        with_queues(state, &mut |queues| {
+            epoch_guard.invalidate_after_transition(queues);
+        });
+        return Ok(());
+    }
     if need > 0 {
         with_queues(state, &mut |queues| {
             epoch_guard.mix_for_epoch(epoch_after, queues, need, mixed);
         });
         on_samples(mixed);
-    } else if epoch_after == 0 || epoch_after != epoch_guard.last_epoch() {
-        with_queues(state, &mut |queues| {
-            epoch_guard.invalidate_after_transition(queues);
-        });
     }
     Ok(())
+}
+
+/// Executes one epoch-guarded multi-endpoint hardware FIFO drain + mix tick with a fixed `need`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_guarded_mixer_tick<T, E, Q, D, S>(
+    state: &mut T,
+    epoch_guard: &mut EpochQueueGuard,
+    active_capture_epoch: Option<&Arc<AtomicU32>>,
+    need: usize,
+    mixed: &mut Vec<f32>,
+    with_queues: Q,
+    drain_endpoints: D,
+    on_samples: S,
+) -> Result<(), E>
+where
+    Q: FnMut(&mut T, &mut dyn FnMut(&mut [&mut std::collections::VecDeque<f32>])),
+    D: FnMut(&mut T, bool) -> Result<(), E>,
+    S: FnMut(&[f32]),
+{
+    run_guarded_mixer_tick_with_need(
+        state,
+        epoch_guard,
+        active_capture_epoch,
+        |_| need,
+        mixed,
+        with_queues,
+        drain_endpoints,
+        on_samples,
+    )
 }
 
 /// Executes one epoch-guarded single-stream WASAPI hardware FIFO drain pass (used by Chrome
 /// process-tree loopback and Windows WASAPI microphone capture).
 ///
 /// Calls `read_next_packet(admit_epoch)` until it returns `Ok(false)` (FIFO empty):
-/// - On paused (`epoch == 0`) or transition (`epoch != last_epoch`) wakes, passes `None` so every
-///   pre-resume packet sitting in the WASAPI FIFO is drained and discarded before fresh
-///   post-resume packets are admitted on the next wake.
+/// - On paused (`epoch == 0`) wakes, passes `None` so every pending packet is drained and
+///   discarded, and emits 0 samples (never calling `on_transition_silence`).
+/// - On active transition (`epoch != 0 && epoch != last_epoch`) wakes, passes `None` so every
+///   pre-resume packet sitting in the WASAPI FIFO is drained and discarded; once the FIFO is empty
+///   and the active epoch has not changed, emits `transition_silence_samples(epoch_before)` digital
+///   zeros (`0.0`) ONCE via `on_transition_silence` so single-stream timelines stay sample-locked
+///   to the shared resume origin alongside multi-endpoint `AllSystemAudio`.
 /// - Re-checks `active_capture_epoch` before each packet and after draining: if the epoch changes
-///   mid-drain, remaining packets are discarded and `epoch_guard` is invalidated to `0` so the
-///   next wake also flushes the hardware FIFO.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn drain_single_stream_guarded<E, F>(
+///   mid-drain, remaining packets are discarded, `epoch_guard` is invalidated to `0`, and no
+///   transition silence is emitted so the next wake flushes and compensates against the new epoch.
+pub fn drain_single_stream_guarded<E, N, S, F>(
     epoch_guard: &mut EpochQueueGuard,
     active_capture_epoch: Option<&Arc<AtomicU32>>,
+    transition_silence_samples: N,
+    mut on_samples: S,
     mut read_next_packet: F,
 ) -> Result<(), E>
 where
-    F: FnMut(Option<u32>) -> Result<bool, E>,
+    N: FnOnce(u32) -> usize,
+    S: FnMut(&[f32]),
+    F: FnMut(Option<u32>, &mut S) -> Result<bool, E>,
 {
     let epoch_before = load_capture_epoch(active_capture_epoch);
+    let is_active_transition = epoch_before != 0 && epoch_before != epoch_guard.last_epoch();
     let mut admit_epoch = epoch_guard
         .prepare_for_ingest(epoch_before, &mut [])
         .then_some(epoch_before);
@@ -503,7 +687,7 @@ where
                 epoch_guard.invalidate_after_transition(&mut []);
             }
         }
-        if !read_next_packet(admit_epoch)? {
+        if !read_next_packet(admit_epoch, &mut on_samples)? {
             break;
         }
     }
@@ -511,6 +695,14 @@ where
     let epoch_after = load_capture_epoch(active_capture_epoch);
     if epoch_after == 0 || epoch_after != epoch_before {
         epoch_guard.invalidate_after_transition(&mut []);
+        return Ok(());
+    }
+    if is_active_transition {
+        let silence_len = transition_silence_samples(epoch_before);
+        if silence_len > 0 {
+            let zeros = vec![0.0f32; silence_len];
+            on_samples(&zeros);
+        }
     }
     Ok(())
 }
@@ -893,18 +1085,21 @@ mod tests {
 
         let drain_sim = |fifo: &mut VecDeque<Vec<f32>>,
                          guard: &mut EpochQueueGuard,
-                         epoch_flag: &Arc<AtomicU32>| {
+                         epoch_flag: &Arc<AtomicU32>,
+                         transition_silence: usize| {
             let mut emitted = Vec::new();
             drain_single_stream_guarded(
                 guard,
                 Some(epoch_flag),
-                |admit_epoch| -> Result<bool, ()> {
+                |_| transition_silence,
+                |samples| emitted.extend_from_slice(samples),
+                |admit_epoch, emit| -> Result<bool, ()> {
                     let Some(pkt) = fifo.pop_front() else {
                         return Ok(false);
                     };
                     if let Some(expected) = admit_epoch {
                         if load_capture_epoch(Some(epoch_flag)) == expected {
-                            emitted.extend_from_slice(&pkt);
+                            emit(&pkt);
                         }
                     }
                     Ok(true)
@@ -918,16 +1113,28 @@ mod tests {
         let silence_pkt = vec![0.0f32; 480];
         let fresh_pkt = vec![0.42f32; 480];
 
-        // 1. Observed pause (`0 -> 2`): transition wake discards 100% of FIFO, next wake admits fresh.
+        // 1. Observed pause (`0 -> 2`): transition wake discards 100% of FIFO (even multiple stale
+        //    packets), emits exact transition silence ONCE, and next wake admits fresh audio.
         let epoch_0_to_2 = Arc::new(AtomicU32::new(0));
-        let mut guard_0_to_2 = EpochQueueGuard::new(0);
+        let mut guard_0_to_2 = EpochQueueGuard::new_for_stream(Some(&epoch_0_to_2));
         let mut fifo_0_to_2 = VecDeque::from(vec![paused_marker.clone(), silence_pkt.clone()]);
+        // Paused wake emits 0 samples (never calls transition silence while epoch == 0).
+        let paused_wake = drain_sim(&mut fifo_0_to_2, &mut guard_0_to_2, &epoch_0_to_2, 480);
+        assert_eq!(paused_wake.len(), 0);
+        fifo_0_to_2.push_back(paused_marker.clone());
+        fifo_0_to_2.push_back(silence_pkt.clone());
         epoch_0_to_2.store(2, Ordering::SeqCst);
-        let emitted_t1 = drain_sim(&mut fifo_0_to_2, &mut guard_0_to_2, &epoch_0_to_2);
+        let emitted_t1 = drain_sim(&mut fifo_0_to_2, &mut guard_0_to_2, &epoch_0_to_2, 480);
         assert!(fifo_0_to_2.is_empty());
-        assert_eq!(emitted_t1.len(), 0);
+        assert_eq!(
+            emitted_t1.len(),
+            480,
+            "transition wake must emit exact transition silence once (not once per FIFO packet)"
+        );
+        let t1_peak = emitted_t1.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert_eq!(t1_peak, 0.0);
         fifo_0_to_2.push_back(fresh_pkt.clone());
-        let emitted_t2 = drain_sim(&mut fifo_0_to_2, &mut guard_0_to_2, &epoch_0_to_2);
+        let emitted_t2 = drain_sim(&mut fifo_0_to_2, &mut guard_0_to_2, &epoch_0_to_2, 480);
         assert_eq!(emitted_t2, fresh_pkt);
 
         // 2. Pause + resume between wakes (`1 -> 2`): transition wake discards 100% of FIFO.
@@ -935,37 +1142,276 @@ mod tests {
         let mut guard_1_to_2 = EpochQueueGuard::new(1);
         let mut fifo_1_to_2 = VecDeque::from(vec![paused_marker.clone(), silence_pkt.clone()]);
         epoch_1_to_2.store(2, Ordering::SeqCst);
-        let emitted_direct_t1 = drain_sim(&mut fifo_1_to_2, &mut guard_1_to_2, &epoch_1_to_2);
+        let emitted_direct_t1 = drain_sim(&mut fifo_1_to_2, &mut guard_1_to_2, &epoch_1_to_2, 480);
         assert!(fifo_1_to_2.is_empty());
-        assert_eq!(emitted_direct_t1.len(), 0);
+        assert_eq!(emitted_direct_t1.len(), 480);
+        assert_eq!(
+            emitted_direct_t1
+                .iter()
+                .map(|s| s.abs())
+                .fold(0.0f32, f32::max),
+            0.0
+        );
         fifo_1_to_2.push_back(fresh_pkt.clone());
-        let emitted_direct_t2 = drain_sim(&mut fifo_1_to_2, &mut guard_1_to_2, &epoch_1_to_2);
+        let emitted_direct_t2 = drain_sim(&mut fifo_1_to_2, &mut guard_1_to_2, &epoch_1_to_2, 480);
         assert_eq!(emitted_direct_t2, fresh_pkt);
 
-        // 3. Startup `0 -> 1` discards pre-time-0 hardware packets, while already-active `1` flows immediately.
+        // 3. Startup `0 -> 1` discards pre-time-0 hardware packets, and `new_for_stream(None)`
+        //    (standalone CLI without pause tracking) admits immediately.
         let epoch_start = Arc::new(AtomicU32::new(0));
-        let mut guard_start = EpochQueueGuard::new(load_capture_epoch(Some(&epoch_start)));
+        let mut guard_start = EpochQueueGuard::new_for_stream(Some(&epoch_start));
         let mut fifo_start = VecDeque::from(vec![paused_marker]);
         epoch_start.store(1, Ordering::SeqCst);
-        let startup_transition = drain_sim(&mut fifo_start, &mut guard_start, &epoch_start);
+        let startup_transition = drain_sim(&mut fifo_start, &mut guard_start, &epoch_start, 0);
         assert_eq!(startup_transition.len(), 0);
         fifo_start.push_back(fresh_pkt.clone());
-        let startup_live = drain_sim(&mut fifo_start, &mut guard_start, &epoch_start);
+        let startup_live = drain_sim(&mut fifo_start, &mut guard_start, &epoch_start, 0);
         assert_eq!(startup_live, fresh_pkt);
 
-        let epoch_hot = Arc::new(AtomicU32::new(1));
-        let mut guard_hot = EpochQueueGuard::new(load_capture_epoch(Some(&epoch_hot)));
-        let mut fifo_hot = VecDeque::from(vec![fresh_pkt.clone()]);
-        let hot_live = drain_sim(&mut fifo_hot, &mut guard_hot, &epoch_hot);
-        assert_eq!(hot_live, fresh_pkt);
+        let mut guard_standalone = EpochQueueGuard::new_for_stream(None);
+        let mut fifo_standalone = VecDeque::from(vec![fresh_pkt.clone()]);
+        let mut standalone_out = Vec::new();
+        drain_single_stream_guarded(
+            &mut guard_standalone,
+            None,
+            |_| 480,
+            |samples| standalone_out.extend_from_slice(samples),
+            |admit_epoch, emit| -> Result<bool, ()> {
+                let Some(pkt) = fifo_standalone.pop_front() else {
+                    return Ok(false);
+                };
+                if admit_epoch.is_some() {
+                    emit(&pkt);
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(standalone_out, fresh_pkt);
 
         eprintln!(
-            "[WASAPI FIFO single-stream guard] 0_to_2_leaked={} 1_to_2_leaked={} \
+            "[WASAPI FIFO single-stream guard] 0_to_2_peak={t1_peak:.6} 1_to_2_peak={:.6} \
              startup_0_to_1_leaked={} steady_admitted={}",
-            emitted_t1.len(),
-            emitted_direct_t1.len(),
+            emitted_direct_t1
+                .iter()
+                .map(|s| s.abs())
+                .fold(0.0f32, f32::max),
             startup_transition.len(),
             emitted_t2.len()
+        );
+    }
+
+    #[test]
+    fn h2_stream_guard_init_discards_pre_resume_fifo_packets_across_all_stream_types() {
+        // HIGH (H2) regression test — exact `gpt-6.3-astra` probe:
+        // Hardware stream opens during pause (`epoch == 0`) and accumulates 480 paused samples
+        // (`0.75`) in its WASAPI FIFO. Recording resumes (`epoch = 2`) BEFORE the capture loop
+        // constructs its guard via production `EpochQueueGuard::new_for_stream(Some(&epoch))`.
+        // Verify 0 paused samples leak (`peak == 0.0`) on the first tick across ALL THREE stream
+        // types (`AllSystemAudio`, `ChromeApp`, `WasapiMicCapture`), while fresh post-resume
+        // packets are admitted on the next tick.
+        use std::collections::VecDeque;
+
+        let paused_480 = vec![0.75f32; 480];
+        let fresh_480 = vec![0.35f32; 480];
+
+        // 1. AllSystemAudio (`run_guarded_mixer_tick` + `EpochQueueGuard::new_for_stream`)
+        let clock = EpochClock::new();
+        clock.deactivate(); // paused (epoch 0) while hardware stream opens & accumulates 480 samples
+        let mut all_sys_hw_fifo = VecDeque::from(vec![paused_480.clone()]);
+        let mut all_sys_sw_queue: VecDeque<f32> = VecDeque::new();
+        // Recording resumes -> epoch advances to 2 BEFORE guard initialization!
+        clock.activate(2, Instant::now());
+        let epoch_flag = clock.epoch_flag();
+        let mut all_sys_guard = EpochQueueGuard::new_for_stream(Some(&epoch_flag));
+        assert_eq!(
+            all_sys_guard.last_epoch(),
+            0,
+            "new_for_stream(Some(_)) MUST initialize invalidated (last_epoch == 0)"
+        );
+
+        let mut mixed = Vec::new();
+        let mut all_sys_first_tick = Vec::new();
+        run_guarded_mixer_tick(
+            &mut (&mut all_sys_hw_fifo, &mut all_sys_sw_queue),
+            &mut all_sys_guard,
+            Some(&epoch_flag),
+            960,
+            &mut mixed,
+            |(_, sw), f| f(&mut [sw]),
+            |(hw, sw), admit| -> Result<(), ()> {
+                while let Some(pkt) = hw.pop_front() {
+                    if admit {
+                        sw.extend(pkt);
+                    }
+                }
+                Ok(())
+            },
+            |samples| all_sys_first_tick.extend_from_slice(samples),
+        )
+        .unwrap();
+        let all_sys_leaked = all_sys_first_tick.iter().filter(|s| s.abs() > 1e-6).count();
+        let all_sys_peak = all_sys_first_tick
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        assert!(all_sys_hw_fifo.is_empty());
+
+        // Subsequent fresh post-resume packet must be admitted cleanly.
+        all_sys_hw_fifo.push_back(vec![0.35f32; 960]);
+        let mut all_sys_second_tick = Vec::new();
+        run_guarded_mixer_tick(
+            &mut (&mut all_sys_hw_fifo, &mut all_sys_sw_queue),
+            &mut all_sys_guard,
+            Some(&epoch_flag),
+            960,
+            &mut mixed,
+            |(_, sw), f| f(&mut [sw]),
+            |(hw, sw), admit| -> Result<(), ()> {
+                while let Some(pkt) = hw.pop_front() {
+                    if admit {
+                        sw.extend(pkt);
+                    }
+                }
+                Ok(())
+            },
+            |samples| all_sys_second_tick.extend_from_slice(samples),
+        )
+        .unwrap();
+        let all_sys_fresh_peak = all_sys_second_tick
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+
+        // 2 & 3. ChromeApp & WasapiMicCapture (`drain_single_stream_guarded` + `new_for_stream`)
+        let mut single_results = Vec::new();
+        for stream_name in ["ChromeApp", "WasapiMicCapture"] {
+            let mut fifo = VecDeque::from(vec![paused_480.clone()]);
+            let mut guard = EpochQueueGuard::new_for_stream(Some(&epoch_flag));
+            assert_eq!(guard.last_epoch(), 0);
+            let mut first_wake = Vec::new();
+            drain_single_stream_guarded(
+                &mut guard,
+                Some(&epoch_flag),
+                |_| 480,
+                |samples| first_wake.extend_from_slice(samples),
+                |admit_epoch, emit| -> Result<bool, ()> {
+                    let Some(pkt) = fifo.pop_front() else {
+                        return Ok(false);
+                    };
+                    if let Some(expected) = admit_epoch {
+                        if load_capture_epoch(Some(&epoch_flag)) == expected {
+                            emit(&pkt);
+                        }
+                    }
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert!(fifo.is_empty());
+            let leaked = first_wake.iter().filter(|s| s.abs() > 1e-6).count();
+            let peak = first_wake.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+
+            fifo.push_back(fresh_480.clone());
+            let mut second_wake = Vec::new();
+            drain_single_stream_guarded(
+                &mut guard,
+                Some(&epoch_flag),
+                |_| 480,
+                |samples| second_wake.extend_from_slice(samples),
+                |admit_epoch, emit| -> Result<bool, ()> {
+                    let Some(pkt) = fifo.pop_front() else {
+                        return Ok(false);
+                    };
+                    if let Some(expected) = admit_epoch {
+                        if load_capture_epoch(Some(&epoch_flag)) == expected {
+                            emit(&pkt);
+                        }
+                    }
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            let fresh_peak = second_wake.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+            single_results.push((stream_name, leaked, peak, fresh_peak));
+        }
+
+        // Standalone CLI mode (`None`) must initialize `last_epoch == 1` so packets flow immediately.
+        assert_eq!(EpochQueueGuard::new_for_stream(None).last_epoch(), 1);
+
+        eprintln!(
+            "[H2 stream guard init] AllSystemAudio: leaked={all_sys_leaked} peak={all_sys_peak:.6} fresh_peak={all_sys_fresh_peak:.2} | \
+             {}: leaked={} peak={:.6} fresh_peak={:.2} | {}: leaked={} peak={:.6} fresh_peak={:.2}",
+            single_results[0].0,
+            single_results[0].1,
+            single_results[0].2,
+            single_results[0].3,
+            single_results[1].0,
+            single_results[1].1,
+            single_results[1].2,
+            single_results[1].3,
+        );
+
+        assert_eq!(all_sys_leaked, 0);
+        assert_eq!(all_sys_peak, 0.0);
+        assert!((all_sys_fresh_peak - 0.35).abs() < 1e-6);
+        for (name, leaked, peak, fresh_peak) in single_results {
+            assert_eq!(leaked, 0, "{name}: 0 paused samples may leak on first wake");
+            assert_eq!(peak, 0.0, "{name}: peak must be exact 0.0");
+            assert!(
+                (fresh_peak - 0.35).abs() < 1e-6,
+                "{name}: fresh post-resume packet must be admitted"
+            );
+        }
+    }
+
+    #[test]
+    fn epoch_clock_and_transition_silence_math_are_lock_free_and_bounded() {
+        let clock = EpochClock::new();
+        assert_eq!(clock.load_epoch(), 0);
+        assert!(clock.snapshot().is_none());
+        assert!(clock.origin_for_epoch(1).is_none());
+
+        let t1 = Instant::now();
+        clock.activate(1, t1);
+        assert_eq!(clock.load_epoch(), 1);
+        assert!(clock.origin_for_epoch(1).is_some());
+        assert!(clock.origin_for_epoch(2).is_none());
+        assert_eq!(clock.snapshot().map(|(e, _)| e), Some(1));
+
+        clock.deactivate();
+        assert_eq!(clock.load_epoch(), 0);
+        assert!(clock.snapshot().is_none());
+        assert!(clock.origin_for_epoch(1).is_none());
+
+        assert_eq!(
+            transition_silence_samples_for_elapsed(Duration::from_millis(10), 48_000),
+            480
+        );
+        assert_eq!(
+            transition_silence_samples_for_elapsed(Duration::from_millis(20), 48_000),
+            960
+        );
+        assert_eq!(
+            transition_silence_samples_for_elapsed(Duration::from_millis(4), 48_000),
+            192
+        );
+        assert_eq!(
+            transition_silence_samples_for_elapsed(Duration::from_millis(7), 48_000),
+            336
+        );
+        assert_eq!(
+            transition_silence_samples_for_elapsed(Duration::from_millis(10), 16_000),
+            160
+        );
+        assert_eq!(
+            transition_silence_samples_for_elapsed(Duration::from_millis(10), 44_100),
+            441
+        );
+        // Capped cleanly at 100 ms (4,800 samples at 48 kHz) even after a multi-second OS stall.
+        assert_eq!(
+            transition_silence_samples_for_elapsed(Duration::from_secs(60), 48_000),
+            4_800
         );
     }
 
