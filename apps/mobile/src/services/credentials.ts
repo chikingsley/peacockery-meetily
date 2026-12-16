@@ -17,6 +17,7 @@ import {
 import { getLocalDevSeed } from "../config/local-seed";
 import { getSetting, setSetting, setSettingsAtomic } from "../db/database";
 import {
+  bootstrapWorkspaceSeedWithDeps,
   clearWorkspaceTokenInStore,
   disconnectWorkspaceCredentialsWithDeps,
   readWorkspaceTokenFromStore,
@@ -210,6 +211,7 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
     storedNamespace,
     storedWorkspaceUrl,
     storedWorkspaceLabel,
+    workspaceSeedBootstrapped,
   ] = await Promise.all([
     getSetting("base_url"),
     getSetting("recipient"),
@@ -223,6 +225,7 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
     getSetting("voiceprint_namespace"),
     getSetting("workspace_url"),
     getSetting("workspace_label"),
+    getSetting("workspace_seed_bootstrapped"),
   ]);
 
   const seedRecipient = seed.recipient?.trim() || null;
@@ -251,7 +254,31 @@ export async function loadMobileSettings(): Promise<MobileSettings> {
       validWorkspaceUrl = null;
     }
   }
-  const cleanWorkspaceLabel = storedWorkspaceLabel?.trim() || null;
+  let cleanWorkspaceLabel = storedWorkspaceLabel?.trim() || null;
+
+  if (
+    !validWorkspaceUrl &&
+    workspaceSeedBootstrapped !== "1" &&
+    seed.workspace
+  ) {
+    try {
+      const seeded = await bootstrapWorkspaceSeedWithDeps({
+        seed: seed.workspace,
+        alreadyBootstrapped: false,
+        existingUrl: null,
+        storeToken: (token, workspaceUrl) =>
+          storeWorkspaceToken(token, workspaceUrl),
+        clearToken: clearWorkspaceCredentials,
+        saveAtomic: setSettingsAtomic,
+      });
+      if (seeded.bootstrapped) {
+        validWorkspaceUrl = seeded.workspaceUrl;
+        cleanWorkspaceLabel = seeded.workspaceLabel;
+      }
+    } catch {
+      // Ignore optional local sideload Workspace seed bootstrap errors.
+    }
+  }
 
   return {
     baseUrl: baseUrl || seed.baseUrl || DEFAULT_MOBILE_SETTINGS.baseUrl,

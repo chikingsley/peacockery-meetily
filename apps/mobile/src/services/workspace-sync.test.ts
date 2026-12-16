@@ -14,6 +14,7 @@ import {
   type SqliteDatabaseLike,
 } from "../db/schema-sql";
 import {
+  bootstrapWorkspaceSeedWithDeps,
   canReuseSavedWorkspaceToken,
   clearWorkspaceTokenInStore,
   decodeBoundWorkspaceTokenForUrl,
@@ -998,5 +999,73 @@ describe("mobile WorkspaceSyncCoordinator & helpers", () => {
     expect(urlRow?.value).toBe("https://portal-a.example.test");
     expect(labelRow?.value).toBe("Portal A");
     rawDb.close();
+  });
+
+  test("bootstraps optional local sideload workspace seed once without re-connecting after disconnect", async () => {
+    const key = "peacockery_meetily_workspace_token";
+    const backing = new Map<string, string>();
+    const secureStore = {
+      getItemAsync: async (k: string) => backing.get(k) ?? null,
+      setItemAsync: async (k: string, v: string) => {
+        backing.set(k, v);
+      },
+      deleteItemAsync: async (k: string) => {
+        backing.delete(k);
+      },
+    };
+    const settings = new Map<string, string>();
+    const saveAtomic = async (entries: readonly (readonly [string, string])[]) => {
+      for (const [k, v] of entries) {
+        settings.set(k, v);
+      }
+    };
+
+    const first = await bootstrapWorkspaceSeedWithDeps({
+      seed: {
+        url: "HTTPS://PORTAL-A.EXAMPLE.TEST/",
+        label: "Acme Portal",
+        token: "ws_seed_token_123456",
+      },
+      alreadyBootstrapped: settings.get("workspace_seed_bootstrapped") === "1",
+      existingUrl: settings.get("workspace_url") || null,
+      storeToken: (tok, url) =>
+        storeWorkspaceTokenInStore(secureStore, key, tok, url),
+      clearToken: () => clearWorkspaceTokenInStore(secureStore, key),
+      saveAtomic,
+    });
+    expect(first).toEqual({
+      workspaceUrl: "https://portal-a.example.test",
+      workspaceLabel: "Acme Portal",
+      bootstrapped: true,
+    });
+    expect(settings.get("workspace_seed_bootstrapped")).toBe("1");
+    expect(
+      await readWorkspaceTokenFromStore(
+        secureStore,
+        key,
+        "https://portal-a.example.test"
+      )
+    ).toBe("ws_seed_token_123456");
+
+    // Simulate user disconnecting: url, label, and token are cleared while bootstrapped marker remains.
+    await clearWorkspaceTokenInStore(secureStore, key);
+    settings.set("workspace_url", "");
+    settings.set("workspace_label", "");
+
+    const afterDisconnect = await bootstrapWorkspaceSeedWithDeps({
+      seed: {
+        url: "https://portal-a.example.test",
+        label: "Acme Portal",
+        token: "ws_seed_token_123456",
+      },
+      alreadyBootstrapped: settings.get("workspace_seed_bootstrapped") === "1",
+      existingUrl: settings.get("workspace_url") || null,
+      storeToken: (tok, url) =>
+        storeWorkspaceTokenInStore(secureStore, key, tok, url),
+      clearToken: () => clearWorkspaceTokenInStore(secureStore, key),
+      saveAtomic,
+    });
+    expect(afterDisconnect.bootstrapped).toBe(false);
+    expect(backing.has(key)).toBe(false);
   });
 });

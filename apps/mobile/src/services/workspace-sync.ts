@@ -567,6 +567,61 @@ export async function disconnectWorkspaceCredentialsWithDeps<TSettings>(params: 
   return params.clearSettings();
 }
 
+/**
+ * One-time bootstrap of an optional local sideload Workspace Sync seed on first launch.
+ * Never runs after `alreadyBootstrapped` is true (so disconnecting stays disconnected)
+ * and never overwrites an already-configured workspace URL.
+ */
+export async function bootstrapWorkspaceSeedWithDeps(params: {
+  seed:
+    | { url?: string | null; label?: string | null; token?: string | null }
+    | null
+    | undefined;
+  alreadyBootstrapped: boolean;
+  existingUrl: string | null;
+  storeToken: (token: string, workspaceUrl: string) => Promise<void>;
+  clearToken: () => Promise<void>;
+  saveAtomic: (entries: readonly (readonly [string, string])[]) => Promise<void>;
+}): Promise<{
+  workspaceUrl: string | null;
+  workspaceLabel: string | null;
+  bootstrapped: boolean;
+}> {
+  if (params.alreadyBootstrapped || params.existingUrl) {
+    return {
+      workspaceUrl: params.existingUrl,
+      workspaceLabel: null,
+      bootstrapped: false,
+    };
+  }
+  const normalizedUrl = tryNormalizeWorkspaceUrl(params.seed?.url);
+  const cleanToken = params.seed?.token?.trim() ?? "";
+  if (!normalizedUrl || !cleanToken) {
+    return {
+      workspaceUrl: null,
+      workspaceLabel: null,
+      bootstrapped: false,
+    };
+  }
+  const cleanLabel = params.seed?.label?.trim() ?? "";
+  await params.storeToken(cleanToken, normalizedUrl);
+  try {
+    await params.saveAtomic([
+      ["workspace_url", normalizedUrl],
+      ["workspace_label", cleanLabel],
+      ["workspace_seed_bootstrapped", "1"],
+    ]);
+  } catch (error) {
+    await params.clearToken().catch(() => {});
+    throw error;
+  }
+  return {
+    workspaceUrl: normalizedUrl,
+    workspaceLabel: cleanLabel || null,
+    bootstrapped: true,
+  };
+}
+
 export async function executeTestWorkspaceConnection(params: {
   savedUrl: string | null | undefined;
   draft?: { url?: string; token?: string };
