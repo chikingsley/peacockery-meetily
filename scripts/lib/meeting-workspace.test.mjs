@@ -960,3 +960,174 @@ test("receiveAgenda executes atomic CAS in Node child and fails non-zero on SQLi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("syncVoiceprintGallery fails closed when legacy SSH cursor unlink fails with non-ENOENT", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "meetily-vp-cursor-fail-"));
+  try {
+    const stateFile = join(dir, "meetily-vp-sync.json");
+    const envPath = join(dir, "service.env");
+    const cloudCursorFile = join(dir, "cloud-voiceprints-cursor.json");
+    writeFileSync(envPath, "VOICEPRINTS_API_KEY=local-key\n", "utf8");
+    writeFileSync(cloudCursorFile, JSON.stringify({ cursor: "2026-12-16T17:00:00Z" }), "utf8");
+
+    const fakeSpawn = (cmd, args) => {
+      if (cmd === "ssh" && args.includes("cica")) {
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            table_exists: true,
+            count: 5,
+            max_updated_at: "2026-12-16T17:00:00Z",
+            synced_exists: true,
+          }),
+        };
+      }
+      return { status: 0, stdout: JSON.stringify({ cica_sync: { ok: true } }) };
+    };
+    const fakeFetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        model: "wespeaker-samresnet100-vb2",
+        updated_at: "2026-12-16T17:00:00Z",
+        speaker_count: 2,
+        sample_count: 5,
+        samples: [],
+      }),
+    });
+
+    // Inject EACCES unlink failure -> MUST reject and NOT mark stateFile synced!
+    const failingUnlink = async () => {
+      const err = new Error("permission denied");
+      err.code = "EACCES";
+      throw err;
+    };
+    await assert.rejects(
+      () =>
+        syncVoiceprintGallery("cica", {
+          force: true,
+          legacySsh: true,
+          spawnFn: fakeSpawn,
+          fetchFn: fakeFetch,
+          stateFile,
+          envPath,
+          cloudCursorFile,
+          unlinkFn: failingUnlink,
+        }),
+      /Failed to clear cloud voiceprints cursor/
+    );
+    assert.equal(existsSync(stateFile), false);
+    assert.equal(existsSync(cloudCursorFile), true);
+
+    // Real filesystem non-ENOENT error (cursor path is a directory) ALSO rejects!
+    const cursorDir = join(dir, "cursor-is-dir");
+    mkdirSync(cursorDir);
+    await assert.rejects(
+      () =>
+        syncVoiceprintGallery("cica", {
+          force: true,
+          legacySsh: true,
+          spawnFn: fakeSpawn,
+          fetchFn: fakeFetch,
+          stateFile,
+          envPath,
+          cloudCursorFile: cursorDir,
+        }),
+      /Failed to clear cloud voiceprints cursor/
+    );
+    assert.equal(existsSync(stateFile), false);
+
+    // Missing cursor file (ENOENT) succeeds cleanly!
+    const missingCursor = join(dir, "does-not-exist-cursor.json");
+    const okRes = await syncVoiceprintGallery("cica", {
+      force: true,
+      legacySsh: true,
+      spawnFn: fakeSpawn,
+      fetchFn: fakeFetch,
+      stateFile,
+      envPath,
+      cloudCursorFile: missingCursor,
+    });
+    assert.equal(okRes.meetily_to_gmk.status, "synced");
+    assert.equal(existsSync(stateFile), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("augmentEventInvitees binds one dated forward to at most one closest meeting when two same-UID meetings are 6h apart", () => {
+  const sharedUid = "same-day-uid-6h";
+  const morning = {
+    id: "evt-morning",
+    title: "Supplier Review",
+    start: "2026-12-16T15:00:00+00:00",
+    end: "2026-12-16T15:30:00+00:00",
+    iCalUId: sharedUid,
+    organizer: { name: "Chi Ejimofor", email: "chi.ejimofor.00018@cicahuntek.us" },
+    invitees: [{ name: "Base Contact", email: "base@vendor.com" }],
+  };
+  const afternoon = {
+    ...morning,
+    id: "evt-afternoon",
+    start: "2026-12-16T21:00:00+00:00",
+    end: "2026-12-16T21:30:00+00:00",
+  };
+  const peerEvents = [morning, afternoon];
+
+  const forwards = [
+    {
+      docId: "fwd-afternoon",
+      subject: "FW: Supplier Review",
+      normalizedSubject: "supplier review",
+      mailTs: Date.parse("2026-12-15T20:00:00Z") / 1000,
+      uids: [sharedUid],
+      occurrenceTs: Date.parse("2026-12-16T21:00:00Z") / 1000,
+      occurrenceDate: null,
+      recipients: [{ name: "Afternoon Guest", email: "afternoon@vendor.com" }],
+    },
+    {
+      docId: "fwd-morning",
+      subject: "FW: Supplier Review",
+      normalizedSubject: "supplier review",
+      mailTs: Date.parse("2026-12-15T20:05:00Z") / 1000,
+      uids: [sharedUid],
+      occurrenceTs: Date.parse("2026-12-16T15:00:00Z") / 1000,
+      occurrenceDate: null,
+      recipients: [{ name: "Morning Guest", email: "morning@vendor.com" }],
+    },
+    {
+      docId: "fwd-midpoint",
+      subject: "FW: Supplier Review",
+      normalizedSubject: "supplier review",
+      mailTs: Date.parse("2026-12-15T20:10:00Z") / 1000,
+      uids: [sharedUid],
+      occurrenceTs: Date.parse("2026-12-16T18:00:00Z") / 1000,
+      occurrenceDate: null,
+      recipients: [{ name: "Midpoint Guest", email: "midpoint@vendor.com" }],
+    },
+    {
+      docId: "fwd-date-only",
+      subject: "FW: Supplier Review",
+      normalizedSubject: "supplier review",
+      mailTs: Date.parse("2026-12-15T20:15:00Z") / 1000,
+      uids: [sharedUid],
+      occurrenceTs: null,
+      occurrenceDate: "2026-12-16",
+      recipients: [{ name: "DateOnly Guest", email: "dateonly@vendor.com" }],
+    },
+  ];
+
+  const morningEmails = augmentEventInvitees(morning, forwards, { peerEvents }).map((p) => p.email);
+  const afternoonEmails = augmentEventInvitees(afternoon, forwards, { peerEvents }).map((p) => p.email);
+
+  assert.deepEqual(morningEmails, [
+    "base@vendor.com",
+    "morning@vendor.com",
+    "midpoint@vendor.com",
+    "dateonly@vendor.com",
+  ]);
+  assert.deepEqual(afternoonEmails, [
+    "base@vendor.com",
+    "afternoon@vendor.com",
+  ]);
+});

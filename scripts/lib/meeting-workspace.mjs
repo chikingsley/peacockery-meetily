@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -824,62 +824,129 @@ function formatDateInTimeZone(dateMs, timeZone) {
   }).format(new Date(dateMs));
 }
 
-function forwardMatchesOccurrence(
+function compareOccurrenceRank(a, b) {
+  if (a.tzPenalty !== b.tzPenalty) return a.tzPenalty - b.tzPenalty;
+  if (a.distanceSec !== b.distanceSec) return a.distanceSec - b.distanceSec;
+  if (a.startSec !== b.startSec) return a.startSec - b.startSec;
+  if (a.id < b.id) return -1;
+  if (a.id > b.id) return 1;
+  return 0;
+}
+
+function forwardOccurrenceRank(
   fwd,
-  { event, startMs, startSec, endSec, normTitle, eventUids, windowDays, peerEvents }
+  { startMs, startSec, endSec, normTitle, eventUids, id, windowDays }
 ) {
   const mailTs = Number(fwd?.mailTs ?? NaN);
   const windowStartSec = startSec - windowDays * 86400;
   const windowEndSec = Math.max(endSec, startSec + 3600);
   if (!Number.isFinite(mailTs) || mailTs < windowStartSec || mailTs > windowEndSec) {
-    return false;
+    return null;
   }
   if (!forwardMatchesSubjectOrUid(fwd, normTitle, eventUids)) {
-    return false;
+    return null;
   }
 
   if (typeof fwd?.occurrenceDate === "string" && fwd.occurrenceDate.trim()) {
     const targetDate = fwd.occurrenceDate.trim();
     const azDate = formatDateInTimeZone(startMs, "America/Phoenix");
     const utcDate = formatDateInTimeZone(startMs, "UTC");
-    return targetDate === azDate || targetDate === utcDate;
+    if (targetDate !== azDate && targetDate !== utcDate) {
+      return null;
+    }
+    return {
+      tzPenalty: azDate === targetDate ? 0 : 1,
+      distanceSec: Math.abs(startSec - mailTs),
+      startSec,
+      id,
+    };
   }
 
-  if (fwd?.occurrenceTs !== null && fwd?.occurrenceTs !== undefined && Number.isFinite(Number(fwd.occurrenceTs))) {
-    return Math.abs(startSec - Number(fwd.occurrenceTs)) <= VCAL_OCCURRENCE_TOLERANCE_SEC;
+  if (
+    fwd?.occurrenceTs !== null &&
+    fwd?.occurrenceTs !== undefined &&
+    Number.isFinite(Number(fwd.occurrenceTs))
+  ) {
+    const delta = Math.abs(startSec - Number(fwd.occurrenceTs));
+    if (delta > VCAL_OCCURRENCE_TOLERANCE_SEC) {
+      return null;
+    }
+    return {
+      tzPenalty: 0,
+      distanceSec: delta,
+      startSec,
+      id,
+    };
   }
 
-  // No parseable DTSTART/RECURRENCE-ID: attach ONLY to the single nearest upcoming occurrence
-  // (event.start >= forward.sent_at - 1h) among matching subject/UID occurrences.
+  // No parseable DTSTART/RECURRENCE-ID: eligible only for upcoming occurrences
+  // (event.start >= forward.sent_at - 1h).
   if (startSec < mailTs - 3600) {
+    return null;
+  }
+  return {
+    tzPenalty: 0,
+    distanceSec: Math.abs(startSec - mailTs),
+    startSec,
+    id,
+  };
+}
+
+function forwardMatchesOccurrence(
+  fwd,
+  { event, startMs, startSec, endSec, normTitle, eventUids, windowDays, peerEvents }
+) {
+  const currentId = String(event?.id ?? event?.provider_id ?? "");
+  const currentRank = forwardOccurrenceRank(fwd, {
+    startMs,
+    startSec,
+    endSec,
+    normTitle,
+    eventUids,
+    id: currentId,
+    windowDays,
+  });
+  if (!currentRank) {
     return false;
   }
   if (!Array.isArray(peerEvents) || peerEvents.length === 0) {
     return true;
   }
 
-  const currentId = String(event?.id ?? event?.provider_id ?? "");
+  // Bind each forward (dated or undated) to AT MOST ONE single best-matching peer event
+  // (smallest distance to target start within tolerance, deterministic tie-breaker).
   let best = null;
+  let sawCurrent = false;
   for (const peer of peerEvents) {
     const pStartMs = Date.parse(String(peer?.start ?? ""));
     if (!Number.isFinite(pStartMs)) continue;
     const pEndMs = Date.parse(String(peer?.end ?? ""));
     const pStartSec = pStartMs / 1000;
     const pEndSec = Number.isFinite(pEndMs) ? pEndMs / 1000 : pStartSec;
-    if (pStartSec < mailTs - 3600) continue;
-    if (mailTs < pStartSec - windowDays * 86400) continue;
-    if (mailTs > Math.max(pEndSec, pStartSec + 3600)) continue;
-    const pTitle = normalizeMeetingSubject(peer?.title ?? "");
-    const pUids = extractEventUidSet(peer);
-    if (!forwardMatchesSubjectOrUid(fwd, pTitle, pUids)) continue;
     const pId = String(peer?.id ?? peer?.provider_id ?? "");
     if (
-      !best ||
-      pStartSec < best.startSec ||
-      (pStartSec === best.startSec && pId < best.id)
+      (currentId && pId === currentId) ||
+      (!currentId && Math.abs(pStartSec - startSec) < 1)
     ) {
-      best = { startSec: pStartSec, id: pId };
+      sawCurrent = true;
     }
+    const pTitle = normalizeMeetingSubject(peer?.title ?? "");
+    const pUids = extractEventUidSet(peer);
+    const rank = forwardOccurrenceRank(fwd, {
+      startMs: pStartMs,
+      startSec: pStartSec,
+      endSec: pEndSec,
+      normTitle: pTitle,
+      eventUids: pUids,
+      id: pId,
+      windowDays,
+    });
+    if (rank && (!best || compareOccurrenceRank(rank, best) < 0)) {
+      best = rank;
+    }
+  }
+  if (!sawCurrent && (!best || compareOccurrenceRank(currentRank, best) < 0)) {
+    best = currentRank;
   }
   if (!best) return true;
   if (currentId && best.id) return currentId === best.id;
@@ -1871,6 +1938,7 @@ export async function syncVoiceprintGallery(
     stateFile = join(homedir(), ".cache/cica-portal/meetily-vp-sync.json"),
     envPath = join(homedir(), ".config/voiceprints/service.env"),
     cloudCursorFile = join(homedir(), ".cache/cica-portal/cloud-voiceprints-cursor.json"),
+    unlinkFn = unlink,
   } = {}
 ) {
   const enableLegacySsh =
@@ -1969,10 +2037,19 @@ console.log(JSON.stringify({table_exists:true,count:Number(row.count)||0,max_upd
       }
     );
     if (syncRun.status === 0) {
+      try {
+        await unlinkFn(cloudCursorFile);
+      } catch (error) {
+        if (error?.code !== "ENOENT") {
+          throw Error(
+            "Failed to clear cloud voiceprints cursor after legacy SSH sync: " +
+              (error?.message || String(error))
+          );
+        }
+      }
       state.cica_count = cicaState.count;
       state.cica_max_updated_at = cicaState.max_updated_at;
       await writeJsonAtomic(stateFile, state);
-      await rm(cloudCursorFile, { force: true }).catch(() => {});
       let syncDetails = null;
       try {
         syncDetails = JSON.parse(syncRun.stdout.trim());
