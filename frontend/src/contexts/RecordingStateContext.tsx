@@ -13,6 +13,7 @@ import { toast } from "sonner";
 
 import {
   applyRecordingStoppedEvent,
+  applySystemDeviceChangedEvent,
   DISCARDING_MESSAGE,
   INITIAL_RECORDING_STATE,
   reconcileRecordingStateFromBackend,
@@ -24,6 +25,7 @@ import { voiceService } from "@/services/voiceService";
 
 export {
   applyRecordingStoppedEvent,
+  applySystemDeviceChangedEvent,
   DISCARDING_MESSAGE,
   reconcileRecordingStateFromBackend,
   RecordingStatus,
@@ -159,12 +161,14 @@ export function RecordingStateProvider({
                   ...prev,
                   activeDuration: null,
                   activeMicName: null,
+                  activeSystemName: null,
                   meetingId: null,
                   micUnavailable: false,
                   progress: undefined,
                   recordingDuration: null,
                   status: RecordingStatus.STARTING,
                   statusMessage: "Starting recording...",
+                  systemUnavailable: false,
                 }
           );
         })
@@ -247,6 +251,11 @@ export function RecordingStateProvider({
             `Microphone switched to ${device_name} for this meeting.`,
             { duration: 6000 }
           );
+        })
+      );
+      keep(
+        await voiceService.onSystemDeviceChanged((payload) => {
+          setState((prev) => applySystemDeviceChangedEvent(prev, payload));
         })
       );
       keep(

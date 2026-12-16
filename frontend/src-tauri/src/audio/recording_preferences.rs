@@ -151,6 +151,29 @@ where
     apply_live(witness).await
 }
 
+/// Acquires `lifecycle_lock`, loads the latest committed `RecordingPreferences`, updates ONLY
+/// `preferred_mic_device` and `preferred_system_device` (preserving `save_folder`,
+/// `mic_isolation`, and any other fields untouched), persists the merged preferences, and returns
+/// them.
+pub(crate) async fn merge_preferred_audio_devices_serialized<LoadFn, PersistFn>(
+    lifecycle_lock: &tokio::sync::Mutex<()>,
+    preferred_mic_device: Option<String>,
+    preferred_system_device: Option<String>,
+    load_latest: LoadFn,
+    persist: PersistFn,
+) -> Result<RecordingPreferences, String>
+where
+    LoadFn: FnOnce() -> RecordingPreferences,
+    PersistFn: FnOnce(&RecordingPreferences) -> Result<(), String>,
+{
+    let _lifecycle = lifecycle_lock.lock().await;
+    let mut prefs = load_latest();
+    prefs.preferred_mic_device = preferred_mic_device;
+    prefs.preferred_system_device = preferred_system_device;
+    persist(&prefs)?;
+    Ok(prefs)
+}
+
 #[tauri::command]
 pub async fn set_recording_preferences<R: Runtime>(
     app: AppHandle<R>,
@@ -166,6 +189,22 @@ pub async fn set_recording_preferences<R: Runtime>(
                 witness,
             )
         },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn set_preferred_audio_devices<R: Runtime>(
+    app: AppHandle<R>,
+    preferred_mic_device: Option<String>,
+    preferred_system_device: Option<String>,
+) -> Result<RecordingPreferences, String> {
+    merge_preferred_audio_devices_serialized(
+        &super::recording_commands::LIFECYCLE_LOCK,
+        preferred_mic_device,
+        preferred_system_device,
+        || load_recording_preferences(&app),
+        |prefs| persist_recording_preferences(&app, prefs),
     )
     .await
 }
@@ -292,5 +331,84 @@ mod tests {
         eprintln!(
             "[Preference serialization] verified {total_pairs}/20 concurrent save pairs: 0 reorderings, 100% persisted==live_applied"
         );
+    }
+
+    #[tokio::test]
+    async fn merge_preferred_audio_devices_preserves_newer_mic_isolation_under_lifecycle_lock() {
+        // Finding 6 (MEDIUM) regression test:
+        // Persist `mic_isolation: On` under `LIFECYCLE_LOCK` (with an async live-apply step),
+        // concurrently run `merge_preferred_audio_devices_serialized` updating mic/system devices ->
+        // verify the atomic merge reads the latest committed preferences under `LIFECYCLE_LOCK`,
+        // preserves `mic_isolation: On` and `save_folder`, and updates ONLY the device fields!
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let disk = Arc::new(Mutex::new(RecordingPreferences {
+            save_folder: PathBuf::from("/recordings/cica"),
+            preferred_mic_device: Some("Old Mic (input)".to_string()),
+            preferred_system_device: None,
+            mic_isolation: MicIsolationPreference::Auto,
+        }));
+
+        let (iso_persisted_tx, iso_persisted_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let lock_iso = Arc::clone(&lock);
+        let disk_iso = Arc::clone(&disk);
+        let iso_task = tokio::spawn(async move {
+            save_and_apply_preferences_serialized(
+                &lock_iso,
+                || {
+                    let mut d = disk_iso.lock().unwrap();
+                    d.mic_isolation = MicIsolationPreference::On;
+                    let _ = iso_persisted_tx.send(());
+                    Ok(())
+                },
+                |_witness| async {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    Ok(())
+                },
+            )
+            .await
+        });
+
+        // Wait until `mic_isolation: On` is persisted (while `LIFECYCLE_LOCK` is still held by
+        // its live-apply step), then invoke device-only merge concurrently.
+        iso_persisted_rx.await.unwrap();
+        let merged = merge_preferred_audio_devices_serialized(
+            &lock,
+            Some("Headset (Jabra) (input)".to_string()),
+            Some("app:chrome (output)".to_string()),
+            || disk.lock().unwrap().clone(),
+            |prefs| {
+                *disk.lock().unwrap() = prefs.clone();
+                Ok(())
+            },
+        )
+        .await
+        .expect("device merge must succeed");
+
+        iso_task.await.unwrap().unwrap();
+        let final_disk = disk.lock().unwrap().clone();
+
+        eprintln!(
+            "[Atomic device merge] mic={:?} system={:?} mic_isolation={:?} save_folder={:?}",
+            final_disk.preferred_mic_device,
+            final_disk.preferred_system_device,
+            final_disk.mic_isolation,
+            final_disk.save_folder
+        );
+        assert_eq!(merged, final_disk);
+        assert_eq!(
+            final_disk.mic_isolation,
+            MicIsolationPreference::On,
+            "device-only merge MUST preserve newer mic_isolation: On"
+        );
+        assert_eq!(
+            final_disk.preferred_mic_device.as_deref(),
+            Some("Headset (Jabra) (input)")
+        );
+        assert_eq!(
+            final_disk.preferred_system_device.as_deref(),
+            Some("app:chrome (output)")
+        );
+        assert_eq!(final_disk.save_folder, PathBuf::from("/recordings/cica"));
     }
 }

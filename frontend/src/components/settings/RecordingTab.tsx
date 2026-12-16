@@ -67,16 +67,17 @@ export function RecordingTab() {
       return;
     }
 
-    setPreferences({
-      ...preferences,
-      preferred_mic_device: devices.micDevice,
-      preferred_system_device: devices.systemDevice,
-    });
-
-    const saved = await switchAudioDevices(devices, available, preferences);
+    const saved = await switchAudioDevices(devices, available);
 
     if (saved) {
       setPreferences(saved);
+    } else {
+      voiceService
+        .getRecordingPreferences()
+        .then(setPreferences)
+        .catch(() => {
+          // Keep current preferences if re-reading fails.
+        });
     }
   };
 

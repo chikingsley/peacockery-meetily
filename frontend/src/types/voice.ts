@@ -110,6 +110,8 @@ export interface RecordingState {
   meeting_id: string | null;
   /** Currently active OS microphone device name while recording; null when unavailable. */
   active_mic_name?: string | null;
+  /** Currently active system audio source while recording (`app:system`, `app:chrome`, or endpoint name); null when unavailable. */
+  active_system_name?: string | null;
   /** Whether close-mic voice isolation (WebRTC NS + lookahead gate + Windows Comms) is active. */
   mic_isolation_active?: boolean;
   /** Per-recording manual override; null means following the saved preference (Auto/On/Off). */
@@ -368,6 +370,10 @@ export interface FinalTranscriptStatus {
 
 export interface MicDeviceSwitchedEvent {
   device_name: string;
+}
+
+export interface SystemDeviceChangedEvent {
+  device_name: string | null;
 }
 
 export interface MicSwapFailedEvent {

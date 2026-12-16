@@ -38,6 +38,7 @@ fn record(exe_name: &str, seconds: f64, out_path: &str) -> Result<(), String> {
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
     let capture = AppLoopbackCapture::start(
         pid,
+        None,
         move |samples| {
             let _ = tx.send(samples.to_vec());
         },

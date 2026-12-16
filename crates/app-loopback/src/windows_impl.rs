@@ -4,7 +4,7 @@
 //!   WASAPI `AUDCLNT_STREAMFLAGS_LOOPBACK` mixed on a 20 ms clock with hot-plug recovery.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -29,7 +29,8 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::{
-    decode_to_mono_f32, decode_to_mono_f32_limited, downmix_stereo_f32le, resample_linear,
+    decode_to_mono_f32, decode_to_mono_f32_limited, downmix_stereo_f32le,
+    drain_single_stream_guarded, load_capture_epoch, resample_linear, run_guarded_mixer_tick,
     signal_topology_change, AppLoopbackError, EpochQueueGuard, MicStreamInfo, PcmFormat,
     ProcessEntry, SAMPLE_RATE,
 };
@@ -105,10 +106,11 @@ pub(crate) struct Capture {
 impl Capture {
     pub(crate) fn start(
         pid: u32,
+        active_capture_epoch: Option<Arc<AtomicU32>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
-        Self::start_process(pid, on_samples, on_error)
+        Self::start_process(pid, active_capture_epoch, on_samples, on_error)
     }
 
     pub(crate) fn start_system_excluding(
@@ -129,6 +131,7 @@ impl Capture {
     pub(crate) fn start_microphone(
         device_name: Option<String>,
         communications_mode: bool,
+        active_capture_epoch: Option<Arc<AtomicU32>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<(Capture, MicStreamInfo), AppLoopbackError> {
@@ -145,6 +148,7 @@ impl Capture {
                 microphone_thread(
                     device_name,
                     communications_mode,
+                    active_capture_epoch,
                     thread_stop,
                     ready_tx,
                     on_samples,
@@ -177,6 +181,7 @@ impl Capture {
 
     fn start_process(
         pid: u32,
+        active_capture_epoch: Option<Arc<AtomicU32>>,
         on_samples: impl FnMut(&[f32]) + Send + 'static,
         on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
@@ -197,7 +202,15 @@ impl Capture {
         let thread = thread::Builder::new()
             .name(format!("app-loopback-{pid}"))
             .spawn(move || {
-                capture_thread(pid, process, thread_stop, ready_tx, on_samples, on_error)
+                capture_thread(
+                    pid,
+                    process,
+                    active_capture_epoch,
+                    thread_stop,
+                    ready_tx,
+                    on_samples,
+                    on_error,
+                )
             })
             .map_err(|e| AppLoopbackError::Thread(e.to_string()))?;
 
@@ -285,6 +298,7 @@ impl Drop for Capture {
 fn capture_thread(
     pid: u32,
     process: OwnedHandle,
+    active_capture_epoch: Option<Arc<AtomicU32>>,
     stop_event: Arc<OwnedHandle>,
     ready_tx: mpsc::SyncSender<Result<(), AppLoopbackError>>,
     mut on_samples: impl FnMut(&[f32]),
@@ -302,8 +316,14 @@ fn capture_thread(
         }
         Ok(stream) => {
             if ready_tx.send(Ok(())).is_ok() {
-                if let Err(message) = run_loop(pid, &stream, &process, &stop_event, &mut on_samples)
-                {
+                if let Err(message) = run_loop(
+                    pid,
+                    &stream,
+                    &process,
+                    &stop_event,
+                    active_capture_epoch.as_ref(),
+                    &mut on_samples,
+                ) {
                     on_error(message);
                 }
             }
@@ -347,6 +367,7 @@ fn run_loop(
     stream: &Stream,
     process: &OwnedHandle,
     stop_event: &OwnedHandle,
+    active_capture_epoch: Option<&Arc<AtomicU32>>,
     on_samples: &mut impl FnMut(&[f32]),
 ) -> Result<(), String> {
     const STOP: WAIT_EVENT = WAIT_OBJECT_0;
@@ -356,18 +377,31 @@ fn run_loop(
     let handles = [stop_event.0, process.0, stream.event.as_handle()];
     let mut bytes: Vec<u8> = Vec::new();
     let mut mono: Vec<f32> = Vec::new();
+    let mut epoch_guard = EpochQueueGuard::new(load_capture_epoch(active_capture_epoch));
     loop {
         // SAFETY: all handles in `handles` stay open for the duration of the wait.
         let woke = unsafe { WaitForMultipleObjects(&handles, false, IDLE_WAIT_MS) };
         match woke {
             STOP => return Ok(()),
             TARGET_EXIT => {
-                drain(&stream.capture, &mut bytes, &mut mono, on_samples)?;
+                drain(
+                    &stream.capture,
+                    &mut epoch_guard,
+                    active_capture_epoch,
+                    &mut bytes,
+                    &mut mono,
+                    on_samples,
+                )?;
                 return Err(format!("process {pid} exited"));
             }
-            w if w == PACKET_READY || w == WAIT_TIMEOUT => {
-                drain(&stream.capture, &mut bytes, &mut mono, on_samples)?
-            }
+            w if w == PACKET_READY || w == WAIT_TIMEOUT => drain(
+                &stream.capture,
+                &mut epoch_guard,
+                active_capture_epoch,
+                &mut bytes,
+                &mut mono,
+                on_samples,
+            )?,
             other => {
                 // SAFETY: reads the calling thread's last-error value.
                 let error = unsafe { GetLastError() };
@@ -626,8 +660,7 @@ fn run_all_endpoints_loop(
     let mut mono = Vec::new();
     let mut resampled = Vec::new();
     let mut mixed = Vec::new();
-    let mut epoch_guard =
-        EpochQueueGuard::new(active_capture_epoch.map_or(1, |flag| flag.load(Ordering::Acquire)));
+    let mut epoch_guard = EpochQueueGuard::new(load_capture_epoch(active_capture_epoch));
 
     loop {
         // SAFETY: `stop_event` stays valid for the lifetime of this thread.
@@ -653,67 +686,71 @@ fn run_all_endpoints_loop(
             next_scan = now + SCAN_INTERVAL;
         }
 
-        let epoch_before = active_capture_epoch.map_or(1, |flag| flag.load(Ordering::Acquire));
-        let admit_samples = {
-            let mut queues: Vec<&mut VecDeque<f32>> =
-                active.values_mut().map(|ep| &mut ep.queue).collect();
-            epoch_guard.prepare_for_ingest(epoch_before, &mut queues)
-        };
-
-        let mut failed_ids = Vec::new();
-        for (id, ep) in active.iter_mut() {
-            if let Err(err) =
-                drain_endpoint(ep, &mut bytes, &mut mono, &mut resampled, admit_samples)
-            {
-                log::warn!(
-                    "[AllSystem] Render endpoint '{}' disconnected or reconfigured ({}); scheduling reconnect",
-                    ep.name,
-                    err
-                );
-                failed_ids.push(id.clone());
-            }
-        }
-        if !failed_ids.is_empty() {
-            for id in failed_ids {
-                if let Some(ep) = active.remove(&id) {
-                    let _ = ep.client.stop_stream();
-                }
-            }
-            signal_topology_change(on_topology_change);
-            next_scan = next_scan.min(now + RECONNECT_DELAY);
-        }
-
-        let epoch_after = active_capture_epoch.map_or(1, |flag| flag.load(Ordering::Acquire));
         let target = (now.duration_since(start).as_secs_f64() * SAMPLE_RATE as f64) as u64;
         let need = target.saturating_sub(emitted).min(4_800) as usize;
-        if need > 0 {
-            let mut queues: Vec<&mut VecDeque<f32>> =
-                active.values_mut().map(|ep| &mut ep.queue).collect();
-            epoch_guard.mix_for_epoch(epoch_after, &mut queues, need, &mut mixed);
-            on_samples(&mixed);
-            emitted += need as u64;
-        } else if epoch_after == 0 || epoch_after != epoch_guard.last_epoch() {
-            let mut queues: Vec<&mut VecDeque<f32>> =
-                active.values_mut().map(|ep| &mut ep.queue).collect();
-            epoch_guard.prepare_for_ingest(epoch_after, &mut queues);
-        }
+        let mut failed_ids = Vec::new();
+        let mut emitted_now = 0u64;
+        let _ = run_guarded_mixer_tick(
+            active,
+            &mut epoch_guard,
+            active_capture_epoch,
+            need,
+            &mut mixed,
+            |endpoints, f| {
+                let mut queues: Vec<&mut VecDeque<f32>> =
+                    endpoints.values_mut().map(|ep| &mut ep.queue).collect();
+                f(&mut queues);
+            },
+            |endpoints, admit_samples| -> Result<(), ()> {
+                for (id, ep) in endpoints.iter_mut() {
+                    if let Err(err) =
+                        drain_endpoint(ep, &mut bytes, &mut mono, &mut resampled, admit_samples)
+                    {
+                        log::warn!(
+                            "[AllSystem] Render endpoint '{}' disconnected or reconfigured ({}); scheduling reconnect",
+                            ep.name,
+                            err
+                        );
+                        failed_ids.push(id.clone());
+                    }
+                }
+                if !failed_ids.is_empty() {
+                    for id in failed_ids.drain(..) {
+                        if let Some(ep) = endpoints.remove(&id) {
+                            let _ = ep.client.stop_stream();
+                        }
+                    }
+                    signal_topology_change(on_topology_change);
+                    next_scan = next_scan.min(now + RECONNECT_DELAY);
+                }
+                Ok(())
+            },
+            |samples| {
+                on_samples(samples);
+                emitted_now = samples.len() as u64;
+            },
+        );
+        emitted += emitted_now;
     }
 }
 
-/// Reads every pending packet and hands each one to `on_samples` as mono.
+/// Reads every pending packet and hands each one to `on_samples` as mono when admitted by
+/// `epoch_guard` (draining and discarding pre-resume/paused hardware FIFO packets otherwise).
 fn drain(
     capture: &AudioCaptureClient,
+    epoch_guard: &mut EpochQueueGuard,
+    active_capture_epoch: Option<&Arc<AtomicU32>>,
     bytes: &mut Vec<u8>,
     mono: &mut Vec<f32>,
     on_samples: &mut impl FnMut(&[f32]),
 ) -> Result<(), String> {
-    loop {
+    drain_single_stream_guarded(epoch_guard, active_capture_epoch, |admit_epoch| {
         let frames = capture
             .get_next_packet_size()
             .map_err(|e| format!("GetNextPacketSize: {e}"))?
             .unwrap_or(0) as usize;
         if frames == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if bytes.len() < frames * BLOCK_ALIGN {
             bytes.resize(frames * BLOCK_ALIGN, 0);
@@ -722,12 +759,19 @@ fn drain(
             .read_from_device(bytes)
             .map_err(|e| format!("capture read: {e}"))?;
         if read == 0 {
-            return Ok(());
+            return Ok(false);
+        }
+        let Some(expected_epoch) = admit_epoch else {
+            return Ok(true);
+        };
+        if load_capture_epoch(active_capture_epoch) != expected_epoch {
+            return Ok(true);
         }
         mono.clear();
         downmix_stereo_f32le(&bytes[..read as usize * BLOCK_ALIGN], mono);
         on_samples(mono);
-    }
+        Ok(true)
+    })
 }
 
 struct MicStream {
@@ -845,6 +889,7 @@ fn open_microphone_stream(
 fn microphone_thread(
     device_name: Option<String>,
     communications_mode: bool,
+    active_capture_epoch: Option<Arc<AtomicU32>>,
     stop_event: Arc<OwnedHandle>,
     ready_tx: mpsc::SyncSender<Result<MicStreamInfo, AppLoopbackError>>,
     mut on_samples: impl FnMut(&[f32]),
@@ -863,7 +908,12 @@ fn microphone_thread(
         Ok(stream) => {
             let info = stream.info.clone();
             if ready_tx.send(Ok(info)).is_ok() {
-                if let Err(message) = run_microphone_loop(&stream, &stop_event, &mut on_samples) {
+                if let Err(message) = run_microphone_loop(
+                    &stream,
+                    &stop_event,
+                    active_capture_epoch.as_ref(),
+                    &mut on_samples,
+                ) {
                     on_error(message);
                 }
             }
@@ -877,6 +927,7 @@ fn microphone_thread(
 fn run_microphone_loop(
     stream: &MicStream,
     stop_event: &OwnedHandle,
+    active_capture_epoch: Option<&Arc<AtomicU32>>,
     on_samples: &mut impl FnMut(&[f32]),
 ) -> Result<(), String> {
     const STOP: WAIT_EVENT = WAIT_OBJECT_0;
@@ -885,14 +936,20 @@ fn run_microphone_loop(
     let handles = [stop_event.0, stream.event.as_handle()];
     let mut bytes: Vec<u8> = Vec::new();
     let mut mono: Vec<f32> = Vec::new();
+    let mut epoch_guard = EpochQueueGuard::new(load_capture_epoch(active_capture_epoch));
     loop {
         // SAFETY: both handles stay open for the duration of the wait.
         let woke = unsafe { WaitForMultipleObjects(&handles, false, IDLE_WAIT_MS) };
         match woke {
             STOP => return Ok(()),
-            w if w == PACKET_READY || w == WAIT_TIMEOUT => {
-                drain_mic(stream, &mut bytes, &mut mono, on_samples)?
-            }
+            w if w == PACKET_READY || w == WAIT_TIMEOUT => drain_mic(
+                stream,
+                &mut epoch_guard,
+                active_capture_epoch,
+                &mut bytes,
+                &mut mono,
+                on_samples,
+            )?,
             other => {
                 // SAFETY: reads the calling thread's last-error value.
                 let error = unsafe { GetLastError() };
@@ -907,6 +964,8 @@ fn run_microphone_loop(
 
 fn drain_mic(
     stream: &MicStream,
+    epoch_guard: &mut EpochQueueGuard,
+    active_capture_epoch: Option<&Arc<AtomicU32>>,
     bytes: &mut Vec<u8>,
     mono: &mut Vec<f32>,
     on_samples: &mut impl FnMut(&[f32]),
@@ -914,14 +973,14 @@ fn drain_mic(
     if stream.block_align == 0 {
         return Ok(());
     }
-    loop {
+    drain_single_stream_guarded(epoch_guard, active_capture_epoch, |admit_epoch| {
         let frames = stream
             .capture
             .get_next_packet_size()
             .map_err(|e| format!("GetNextPacketSize: {e}"))?
             .unwrap_or(0) as usize;
         if frames == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let needed = frames * stream.block_align;
         if bytes.len() < needed {
@@ -932,7 +991,13 @@ fn drain_mic(
             .read_from_device(&mut bytes[..needed])
             .map_err(|e| format!("microphone read: {e}"))?;
         if read == 0 {
-            return Ok(());
+            return Ok(false);
+        }
+        let Some(expected_epoch) = admit_epoch else {
+            return Ok(true);
+        };
+        if load_capture_epoch(active_capture_epoch) != expected_epoch {
+            return Ok(true);
         }
         if info.flags.silent {
             // Keep the mic master clock advancing with explicit digital silence.
@@ -950,5 +1015,6 @@ fn drain_mic(
             );
         }
         on_samples(mono);
-    }
+        Ok(true)
+    })
 }

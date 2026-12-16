@@ -73,13 +73,90 @@ fn lock_manager() -> std::sync::MutexGuard<'static, Option<RecordingManager>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Recording is live AND the global manager is still the session `s` belongs to.
-/// Never call while holding `RECORDING_MANAGER` (non-reentrant).
+/// Recording is live AND the global manager is still the session `s` belongs to (and neither
+/// stopping nor discarding). Never call while holding `RECORDING_MANAGER` (non-reentrant).
 fn session_live(s: &Arc<super::RecordingState>) -> bool {
     recording_live()
+        && s.is_recording()
+        && !s.is_stopping()
+        && !s.is_discarding()
         && lock_manager()
             .as_ref()
             .is_some_and(|m| Arc::ptr_eq(m.get_state(), s))
+}
+
+/// Same liveness predicate when the caller already holds `lock_manager()`.
+fn manager_session_live(manager: &RecordingManager, session: &Arc<super::RecordingState>) -> bool {
+    recording_live()
+        && manager.is_recording()
+        && !manager.is_stopping()
+        && !session.is_discarding()
+        && Arc::ptr_eq(manager.get_state(), session)
+}
+
+async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&stopped| stopped).await;
+}
+
+fn emit_system_device_changed<R: Runtime>(app: &AppHandle<R>, device_name: Option<String>) {
+    let _ = app.emit(
+        "system-device-changed",
+        serde_json::json!({ "device_name": device_name }),
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreLockStopAction {
+    Save,
+    Discard,
+}
+
+/// Immediately freezes capture admission (and active duration snapshot on Save), signals recovery
+/// shutdown, and cancels pending recovery ownership tokens on `session`. Returns `false` if the
+/// session was already stopping or discarding.
+fn freeze_session_for_stop(
+    session: &super::RecordingState,
+    action: PreLockStopAction,
+    cancel_recoveries: impl FnOnce(),
+) -> bool {
+    if session.is_stopping() || session.is_discarding() {
+        return false;
+    }
+    match action {
+        PreLockStopAction::Save => session.begin_stopping_save(),
+        PreLockStopAction::Discard => session.begin_discarding(),
+    }
+    cancel_recoveries();
+    true
+}
+
+enum PreLockFreezeResult {
+    Frozen {
+        session: Arc<super::RecordingState>,
+        meeting_id: String,
+    },
+    AlreadyStopping,
+    NoActiveManager,
+}
+
+/// Briefly acquires the sync `RECORDING_MANAGER` mutex (never held across awaits/I/O) BEFORE
+/// waiting on `LIFECYCLE_LOCK` so Stop/Discard immediately stops admitting audio, freezes saved
+/// duration, and cancels in-flight recoveries.
+fn freeze_recording_before_lifecycle_lock(action: PreLockStopAction) -> PreLockFreezeResult {
+    let mut guard = lock_manager();
+    let Some(manager) = guard.as_mut() else {
+        return PreLockFreezeResult::NoActiveManager;
+    };
+    let session = manager.get_state().clone();
+    let meeting_id = manager.target().meeting_id.clone();
+    if freeze_session_for_stop(&session, action, || manager.cancel_pending_recoveries()) {
+        PreLockFreezeResult::Frozen {
+            session,
+            meeting_id,
+        }
+    } else {
+        PreLockFreezeResult::AlreadyStopping
+    }
 }
 
 /// Clears `IS_RECORDING_STOPPING` on every exit path of the stop tail.
@@ -456,9 +533,11 @@ async fn start_recording(
         override_enabled: manager.mic_isolation_override(),
         expected_active: manager.expected_mic_isolation_active(mic_isolation_pref),
     };
+    let initial_system_name = manager.active_system_name();
     *lock_manager() = Some(manager);
     IS_RECORDING.store(true, Ordering::SeqCst);
     let _ = app.emit("mic-isolation-changed", &initial_isolation);
+    emit_system_device_changed(app, initial_system_name);
     crate::meeting_focus::changed(app);
     session.expect_system_audio(mode.expects_system_audio());
     if let Some(end) = context
@@ -560,17 +639,67 @@ fn remove_folder_with_retry(folder: &Path) {
 /// when quit or an update follows Stop immediately.
 #[tauri::command]
 pub async fn stop_recording(app: AppHandle) -> Result<RecordingStopped, String> {
-    let _lifecycle = LIFECYCLE_LOCK.lock().await;
-    let Some(mut manager) = lock_manager().take() else {
+    // Freeze capture admission, snapshot active duration, cancel pending recoveries, and update
+    // stopping state/UI BEFORE waiting on `LIFECYCLE_LOCK` so an in-flight recovery open cannot
+    // admit post-stop audio or inflate saved duration.
+    let (target_session, stopping, _lifecycle) =
+        match freeze_recording_before_lifecycle_lock(PreLockStopAction::Save) {
+            PreLockFreezeResult::Frozen {
+                session,
+                meeting_id,
+            } => {
+                let stopping = StoppingGuard::new();
+                info!("Stopping recording");
+                let _ = app.emit(
+                    "recording-stopping",
+                    serde_json::json!({ "meeting_id": meeting_id }),
+                );
+                crate::tray::set_tray_state(&app, crate::tray::RecordingState::Stopping);
+                let lifecycle = LIFECYCLE_LOCK.lock().await;
+                (session, stopping, lifecycle)
+            }
+            PreLockFreezeResult::AlreadyStopping => {
+                return Err("Recording is already stopping".to_string());
+            }
+            PreLockFreezeResult::NoActiveManager => {
+                if is_recording_stopping() {
+                    return Err("No recording in progress".to_string());
+                }
+                let lifecycle = LIFECYCLE_LOCK.lock().await;
+                match freeze_recording_before_lifecycle_lock(PreLockStopAction::Save) {
+                    PreLockFreezeResult::Frozen {
+                        session,
+                        meeting_id,
+                    } => {
+                        let stopping = StoppingGuard::new();
+                        info!("Stopping recording");
+                        let _ = app.emit(
+                            "recording-stopping",
+                            serde_json::json!({ "meeting_id": meeting_id }),
+                        );
+                        crate::tray::set_tray_state(&app, crate::tray::RecordingState::Stopping);
+                        (session, stopping, lifecycle)
+                    }
+                    PreLockFreezeResult::AlreadyStopping | PreLockFreezeResult::NoActiveManager => {
+                        return Err("No recording in progress".to_string());
+                    }
+                }
+            }
+        };
+
+    let Some(mut manager) = ({
+        let mut guard = lock_manager();
+        if guard
+            .as_ref()
+            .is_some_and(|m| Arc::ptr_eq(m.get_state(), &target_session))
+        {
+            guard.take()
+        } else {
+            None
+        }
+    }) else {
         return Err("No recording in progress".to_string());
     };
-    let stopping = StoppingGuard::new();
-    info!("Stopping recording");
-    let _ = app.emit(
-        "recording-stopping",
-        serde_json::json!({ "meeting_id": manager.target().meeting_id }),
-    );
-    crate::tray::set_tray_state(&app, crate::tray::RecordingState::Stopping);
 
     // Only capture and the local journal need to finish in the recorder lifecycle lock.
     let stopped = manager.stop_and_save().await;
@@ -667,22 +796,74 @@ pub async fn stop_recording(app: AppHandle) -> Result<RecordingStopped, String> 
 /// and removes its folder on disk. No audio encode, final transcript or upload is queued.
 #[tauri::command]
 pub async fn discard_recording(app: AppHandle) -> Result<RecordingDiscarded, String> {
-    let _lifecycle = LIFECYCLE_LOCK.lock().await;
-    let Some(mut manager) = lock_manager().take() else {
+    // Freeze capture admission, close capture channel (`begin_discarding()`), and cancel pending
+    // recoveries BEFORE waiting on `LIFECYCLE_LOCK`.
+    let (target_session, stopping, _lifecycle) =
+        match freeze_recording_before_lifecycle_lock(PreLockStopAction::Discard) {
+            PreLockFreezeResult::Frozen {
+                session,
+                meeting_id,
+            } => {
+                let stopping = StoppingGuard::new();
+                info!("Discarding recording for meeting {}", meeting_id);
+                let _ = app.emit(
+                    "recording-stopping",
+                    serde_json::json!({
+                        "meeting_id": meeting_id,
+                        "discarding": true,
+                    }),
+                );
+                crate::tray::set_tray_state(&app, crate::tray::RecordingState::Stopping);
+                let lifecycle = LIFECYCLE_LOCK.lock().await;
+                (session, stopping, lifecycle)
+            }
+            PreLockFreezeResult::AlreadyStopping => {
+                return Err("Recording is already stopping".to_string());
+            }
+            PreLockFreezeResult::NoActiveManager => {
+                if is_recording_stopping() {
+                    return Err("No recording in progress".to_string());
+                }
+                let lifecycle = LIFECYCLE_LOCK.lock().await;
+                match freeze_recording_before_lifecycle_lock(PreLockStopAction::Discard) {
+                    PreLockFreezeResult::Frozen {
+                        session,
+                        meeting_id,
+                    } => {
+                        let stopping = StoppingGuard::new();
+                        info!("Discarding recording for meeting {}", meeting_id);
+                        let _ = app.emit(
+                            "recording-stopping",
+                            serde_json::json!({
+                                "meeting_id": meeting_id,
+                                "discarding": true,
+                            }),
+                        );
+                        crate::tray::set_tray_state(&app, crate::tray::RecordingState::Stopping);
+                        (session, stopping, lifecycle)
+                    }
+                    PreLockFreezeResult::AlreadyStopping | PreLockFreezeResult::NoActiveManager => {
+                        return Err("No recording in progress".to_string());
+                    }
+                }
+            }
+        };
+
+    let Some(mut manager) = ({
+        let mut guard = lock_manager();
+        if guard
+            .as_ref()
+            .is_some_and(|m| Arc::ptr_eq(m.get_state(), &target_session))
+        {
+            guard.take()
+        } else {
+            None
+        }
+    }) else {
         return Err("No recording in progress".to_string());
     };
-    let stopping = StoppingGuard::new();
     let target = manager.target().clone();
     let brief_key = RecordingContext::load(&target.folder).and_then(|c| c.brief_key);
-    info!("Discarding recording for meeting {}", target.meeting_id);
-    let _ = app.emit(
-        "recording-stopping",
-        serde_json::json!({
-            "meeting_id": target.meeting_id,
-            "discarding": true,
-        }),
-    );
-    crate::tray::set_tray_state(&app, crate::tray::RecordingState::Stopping);
 
     manager.stop_and_discard().await;
     drop(manager);
@@ -763,11 +944,12 @@ pub async fn resume_recording(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn get_recording_state(app: AppHandle) -> serde_json::Value {
     let is_recording = is_recording_active();
-    let is_stopping = is_recording_stopping();
+    let global_stopping = is_recording_stopping();
     let saved_pref = super::recording_preferences::load_recording_preferences(&app).mic_isolation;
     match lock_manager().as_ref() {
         Some(manager) => {
             let expected_active = manager.expected_mic_isolation_active(saved_pref);
+            let is_stopping = global_stopping || manager.is_stopping();
             serde_json::json!({
                 "is_recording": is_recording,
                 "is_stopping": is_stopping,
@@ -775,6 +957,7 @@ pub async fn get_recording_state(app: AppHandle) -> serde_json::Value {
                 "is_active": manager.is_active(),
                 "meeting_id": manager.target().meeting_id,
                 "active_mic_name": manager.active_mic_name(),
+                "active_system_name": manager.active_system_name(),
                 "mic_isolation_active": manager.mic_isolation_active(),
                 "mic_isolation_override": manager.mic_isolation_override(),
                 "mic_isolation_expected_active": expected_active,
@@ -788,11 +971,12 @@ pub async fn get_recording_state(app: AppHandle) -> serde_json::Value {
         // Also the stop tail: the manager is taken while the recording is being finished.
         None => serde_json::json!({
             "is_recording": is_recording,
-            "is_stopping": is_stopping,
+            "is_stopping": global_stopping,
             "is_paused": false,
             "is_active": false,
             "meeting_id": null,
             "active_mic_name": null,
+            "active_system_name": null,
             "mic_isolation_active": false,
             "mic_isolation_override": null,
             "mic_isolation_expected_active": false,
@@ -998,12 +1182,39 @@ async fn run_mic_recovery_attempt<H: MicRecoveryHost>(
 
 /// Runs backoff recovery with sleeps OUTSIDE `lifecycle_lock` and each swap attempt + final
 /// exhaustion fallback serialized UNDER `lifecycle_lock` with `recovery_token` ownership validation.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn run_mic_recovery<H, C, CFut>(
     lifecycle_lock: &tokio::sync::Mutex<()>,
     host: &mut H,
     recovery_token: u64,
     waits_ms: &[u64],
     previous_name: Option<String>,
+    gather_candidates: C,
+) -> MicRecoveryOutcome
+where
+    H: MicRecoveryHost,
+    C: FnMut() -> CFut,
+    CFut: std::future::Future<Output = Vec<String>>,
+{
+    run_mic_recovery_with_shutdown(
+        lifecycle_lock,
+        host,
+        recovery_token,
+        waits_ms,
+        previous_name,
+        None,
+        gather_candidates,
+    )
+    .await
+}
+
+async fn run_mic_recovery_with_shutdown<H, C, CFut>(
+    lifecycle_lock: &tokio::sync::Mutex<()>,
+    host: &mut H,
+    recovery_token: u64,
+    waits_ms: &[u64],
+    previous_name: Option<String>,
+    mut shutdown_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
     mut gather_candidates: C,
 ) -> MicRecoveryOutcome
 where
@@ -1013,8 +1224,21 @@ where
 {
     let mut last_error = String::new();
     for (idx, wait_ms) in waits_ms.iter().enumerate() {
+        if let Some(rx) = shutdown_rx.as_deref() {
+            if *rx.borrow() {
+                return MicRecoveryOutcome::Superseded;
+            }
+        }
         if *wait_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(*wait_ms)).await;
+            if let Some(rx) = shutdown_rx.as_deref_mut() {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(rx) => return MicRecoveryOutcome::Superseded,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(*wait_ms)) => {}
+                }
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(*wait_ms)).await;
+            }
         }
         if !host.is_valid(recovery_token) {
             return MicRecoveryOutcome::Superseded;
@@ -1077,12 +1301,9 @@ impl<R: Runtime> MicRecoveryHost for LiveMicRecoveryHost<'_, R> {
     type Stream = super::stream::AudioStream;
 
     fn is_valid(&self, recovery_token: u64) -> bool {
-        recording_live()
-            && lock_manager().as_ref().is_some_and(|m| {
-                m.is_recording()
-                    && Arc::ptr_eq(m.get_state(), &self.session)
-                    && m.mic_recovery_token() == Some(recovery_token)
-            })
+        lock_manager().as_ref().is_some_and(|m| {
+            manager_session_live(m, &self.session) && m.mic_recovery_token() == Some(recovery_token)
+        })
     }
 
     fn prepare_swap(
@@ -1090,16 +1311,14 @@ impl<R: Runtime> MicRecoveryHost for LiveMicRecoveryHost<'_, R> {
         recovery_token: u64,
         candidate: &str,
     ) -> Option<(Option<Self::Stream>, bool)> {
-        if !recording_live() {
+        if !session_live(&self.session) {
             return None;
         }
         self.pref =
             super::recording_preferences::load_recording_preferences(self.app).mic_isolation;
         let mut guard = lock_manager();
         let manager = guard.as_mut().filter(|m| {
-            m.is_recording()
-                && Arc::ptr_eq(m.get_state(), &self.session)
-                && m.mic_recovery_token() == Some(recovery_token)
+            manager_session_live(m, &self.session) && m.mic_recovery_token() == Some(recovery_token)
         })?;
         let target_isolated = manager.resolve_mic_isolation_for(
             self.pref,
@@ -1158,8 +1377,7 @@ impl<R: Runtime> MicRecoveryHost for LiveMicRecoveryHost<'_, R> {
             let mut guard = lock_manager();
             match guard.as_mut() {
                 Some(manager)
-                    if manager.is_recording()
-                        && Arc::ptr_eq(manager.get_state(), &self.session)
+                    if manager_session_live(manager, &self.session)
                         && manager.mic_recovery_token() == Some(recovery_token) =>
                 {
                     let active = manager.refresh_mic_isolation(self.pref, Some(candidate));
@@ -1195,14 +1413,13 @@ impl<R: Runtime> MicRecoveryHost for LiveMicRecoveryHost<'_, R> {
     }
 
     fn finalize_unavailable(&mut self, recovery_token: u64, previous_name: Option<&str>) -> bool {
-        if !recording_live() {
+        if !session_live(&self.session) {
             return false;
         }
         let (dead_mic, notify_unavailable) = {
             let mut guard = lock_manager();
             let Some(manager) = guard.as_mut().filter(|m| {
-                m.is_recording()
-                    && Arc::ptr_eq(m.get_state(), &self.session)
+                manager_session_live(m, &self.session)
                     && m.mic_recovery_token() == Some(recovery_token)
             }) else {
                 return false;
@@ -1229,6 +1446,7 @@ async fn recover_mic_automatically<R: Runtime>(
     recovery_token: u64,
     preferred_name: Option<String>,
     previous_name: Option<String>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> MicRecoveryOutcome {
     let waits_ms = [250u64, 500, 1000, 1500];
     let pref = super::recording_preferences::load_recording_preferences(app).mic_isolation;
@@ -1239,12 +1457,13 @@ async fn recover_mic_automatically<R: Runtime>(
         pref,
     };
     let prev_for_candidates = previous_name.clone();
-    run_mic_recovery(
+    run_mic_recovery_with_shutdown(
         &LIFECYCLE_LOCK,
         &mut host,
         recovery_token,
         &waits_ms,
         previous_name,
+        Some(shutdown_rx),
         move || {
             let preferred_name = preferred_name.clone();
             let prev_for_candidates = prev_for_candidates.clone();
@@ -1286,12 +1505,18 @@ fn spawn_device_event_processor<R: Runtime>(
     session: Arc<super::RecordingState>,
 ) {
     tokio::spawn(async move {
+        let mut shutdown_rx = session.subscribe_shutdown();
         let mut pending_errors: VecDeque<StreamErrorEvent> = VecDeque::new();
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
             let maybe_error = if let Some(ev) = pending_errors.pop_front() {
                 Some(ev)
             } else {
                 tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
                     maybe_err = error_rx.recv() => {
                         let Some(ev) = maybe_err else {
                             break;
@@ -1310,7 +1535,7 @@ fn spawn_device_event_processor<R: Runtime>(
                             let (claim, old_mic) = {
                                 let mut guard = lock_manager();
                                 let Some(manager) = guard.as_mut().filter(|m| {
-                                    m.is_recording() && Arc::ptr_eq(m.get_state(), &session)
+                                    manager_session_live(m, &session)
                                 }) else {
                                     break;
                                 };
@@ -1362,14 +1587,16 @@ fn spawn_device_event_processor<R: Runtime>(
                                 token,
                                 preferred,
                                 previous,
+                                &mut shutdown_rx,
                             )
                             .await;
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
                             if let Some(gen) = old_gen {
                                 let installed_gen = lock_manager()
                                     .as_ref()
-                                    .filter(|m| {
-                                        m.is_recording() && Arc::ptr_eq(m.get_state(), &session)
-                                    })
+                                    .filter(|m| manager_session_live(m, &session))
                                     .and_then(RecordingManager::active_mic_generation);
                                 if should_coalesce_stream_generation_errors(
                                     gen,
@@ -1400,9 +1627,8 @@ fn spawn_device_event_processor<R: Runtime>(
                 let _lifecycle = LIFECYCLE_LOCK.lock().await;
                 let (claim, old_mic) = {
                     let mut guard = lock_manager();
-                    let Some(manager) = guard
-                        .as_mut()
-                        .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+                    let Some(manager) =
+                        guard.as_mut().filter(|m| manager_session_live(m, &session))
                     else {
                         break;
                     };
@@ -1440,13 +1666,17 @@ fn spawn_device_event_processor<R: Runtime>(
                     recovery_token,
                     None,
                     current_mic,
+                    &mut shutdown_rx,
                 )
                 .await;
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 let allow_coalesce = match event.provenance {
                     ErrorProvenance::StreamGeneration(gen) => {
                         let installed_gen = lock_manager()
                             .as_ref()
-                            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+                            .filter(|m| manager_session_live(m, &session))
                             .and_then(RecordingManager::active_mic_generation);
                         should_coalesce_stream_generation_errors(gen, &outcome, installed_gen)
                     }
@@ -1570,13 +1800,25 @@ async fn process_system_error_events<H: SystemRecoveryHost>(
     lifecycle_lock: &tokio::sync::Mutex<()>,
     host: &mut H,
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<StreamErrorEvent>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
     waits_ms: &[u64],
 ) -> Vec<SystemRecoveryOutcome> {
     let mut outcomes = Vec::new();
     let mut pending_errors: VecDeque<StreamErrorEvent> = VecDeque::new();
-    while let Some(event) = recv_next_stream_error(&mut pending_errors, receiver).await {
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let maybe_event = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown_rx) => break,
+            ev = recv_next_stream_error(&mut pending_errors, receiver) => ev,
+        };
+        let Some(event) = maybe_event else {
+            break;
+        };
         coalesce_generation_errors(event.provenance, receiver, &mut pending_errors);
-        if !host.is_session_live() {
+        if *shutdown_rx.borrow() || !host.is_session_live() {
             break;
         }
 
@@ -1608,10 +1850,17 @@ async fn process_system_error_events<H: SystemRecoveryHost>(
         let mut recovered: Option<SystemSource> = None;
         let mut superseded = false;
         for (idx, &wait_ms) in waits_ms.iter().enumerate() {
-            if wait_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+            if *shutdown_rx.borrow() {
+                return outcomes;
             }
-            if !host.is_session_live() {
+            if wait_ms > 0 {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(shutdown_rx) => return outcomes,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+                }
+            }
+            if *shutdown_rx.borrow() || !host.is_session_live() {
                 return outcomes;
             }
             if !host.is_recovery_valid(recovery_token) {
@@ -1622,7 +1871,7 @@ async fn process_system_error_events<H: SystemRecoveryHost>(
             let candidates = host.candidates_for(recovery_scope.as_ref());
             for candidate in candidates {
                 let _lifecycle = lifecycle_lock.lock().await;
-                if !host.is_recovery_valid(recovery_token) {
+                if *shutdown_rx.borrow() || !host.is_recovery_valid(recovery_token) {
                     superseded = true;
                     break;
                 }
@@ -1687,7 +1936,7 @@ impl<R: Runtime> SystemRecoveryHost for LiveSystemRecoveryHost<R> {
         let mut guard = lock_manager();
         let Some(manager) = guard
             .as_mut()
-            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))
+            .filter(|m| manager_session_live(m, &self.session))
         else {
             return SystemRecoveryClaim::SessionEnded;
         };
@@ -1719,12 +1968,10 @@ impl<R: Runtime> SystemRecoveryHost for LiveSystemRecoveryHost<R> {
     }
 
     fn is_recovery_valid(&self, recovery_token: u64) -> bool {
-        recording_live()
-            && lock_manager().as_ref().is_some_and(|m| {
-                m.is_recording()
-                    && Arc::ptr_eq(m.get_state(), &self.session)
-                    && m.system_recovery_token() == Some(recovery_token)
-            })
+        lock_manager().as_ref().is_some_and(|m| {
+            manager_session_live(m, &self.session)
+                && m.system_recovery_token() == Some(recovery_token)
+        })
     }
 
     fn candidates_for(&self, scope: Option<&SystemSource>) -> Vec<SystemSource> {
@@ -1755,17 +2002,24 @@ impl<R: Runtime> SystemRecoveryHost for LiveSystemRecoveryHost<R> {
         candidate: SystemSource,
         stream: Self::Stream,
     ) -> bool {
-        let mut guard = lock_manager();
-        if let Some(manager) = guard.as_mut().filter(|m| {
-            m.is_recording()
-                && Arc::ptr_eq(m.get_state(), &self.session)
-                && m.system_recovery_token() == Some(recovery_token)
-        }) {
-            manager.set_system_stream_after_swap(stream, Some(candidate));
+        let active_name = {
+            let mut guard = lock_manager();
+            if let Some(manager) = guard.as_mut().filter(|m| {
+                manager_session_live(m, &self.session)
+                    && m.system_recovery_token() == Some(recovery_token)
+            }) {
+                manager.set_system_stream_after_swap(stream, Some(candidate));
+                Some(manager.active_system_name())
+            } else {
+                drop(guard);
+                let _ = stream.stop();
+                None
+            }
+        };
+        if let Some(device_name) = active_name {
+            emit_system_device_changed(&self.app, device_name);
             true
         } else {
-            drop(guard);
-            let _ = stream.stop();
             false
         }
     }
@@ -1778,9 +2032,7 @@ impl<R: Runtime> SystemRecoveryHost for LiveSystemRecoveryHost<R> {
         let finalized = {
             let mut guard = lock_manager();
             if let Some(manager) = guard.as_mut().filter(|m| {
-                recording_live()
-                    && m.is_recording()
-                    && Arc::ptr_eq(m.get_state(), &self.session)
+                manager_session_live(m, &self.session)
                     && m.system_recovery_token() == Some(recovery_token)
             }) {
                 manager.clear_system_recovery_token(recovery_token);
@@ -1796,6 +2048,7 @@ impl<R: Runtime> SystemRecoveryHost for LiveSystemRecoveryHost<R> {
                 "System audio recovery failed after 5 attempts (scope={:?}): {}",
                 scope, message
             );
+            emit_system_device_changed(&self.app, None);
             let _ = self
                 .app
                 .emit("recording-error", serde_json::json!({ "message": message }));
@@ -1816,14 +2069,21 @@ fn spawn_system_recovery_processor<R: Runtime>(
     session: Arc<super::RecordingState>,
 ) {
     tokio::spawn(async move {
+        let mut shutdown_rx = session.subscribe_shutdown();
         let waits_ms = [600u64, 1000, 1000, 1000, 1000];
         let mut host = LiveSystemRecoveryHost {
             app,
             session,
             system_error_sender,
         };
-        let _ =
-            process_system_error_events(&LIFECYCLE_LOCK, &mut host, &mut receiver, &waits_ms).await;
+        let _ = process_system_error_events(
+            &LIFECYCLE_LOCK,
+            &mut host,
+            &mut receiver,
+            &mut shutdown_rx,
+            &waits_ms,
+        )
+        .await;
     });
 }
 
@@ -1840,7 +2100,10 @@ pub async fn switch_recording_devices(
     }
     let (session, mic_error_sender, system_error_sender) = {
         let guard = lock_manager();
-        let Some(manager) = guard.as_ref().filter(|m| m.is_recording()) else {
+        let Some(manager) = guard
+            .as_ref()
+            .filter(|m| manager_session_live(m, m.get_state()))
+        else {
             return Ok(());
         };
         (
@@ -1858,7 +2121,7 @@ pub async fn switch_recording_devices(
     let (old_mic, prev_mic_name, prev_isolated) = {
         let mut guard = lock_manager();
         match guard.as_mut() {
-            Some(manager) if Arc::ptr_eq(manager.get_state(), &session) => (
+            Some(manager) if manager_session_live(manager, &session) => (
                 manager.take_mic_stream_for_swap(),
                 manager.active_mic_name(),
                 session.is_mic_isolation_active(),
@@ -1875,15 +2138,12 @@ pub async fn switch_recording_devices(
         let target_isolated = {
             let guard = lock_manager();
             match guard.as_ref() {
-                Some(manager)
-                    if manager.is_recording() && Arc::ptr_eq(manager.get_state(), &session) =>
-                {
-                    manager.resolve_mic_isolation_for(
+                Some(manager) if manager_session_live(manager, &session) => manager
+                    .resolve_mic_isolation_for(
                         pref,
                         Some(&device.name),
                         manager.mic_isolation_override(),
-                    )
-                }
+                    ),
                 _ => return Ok(()),
             }
         };
@@ -1901,9 +2161,7 @@ pub async fn switch_recording_devices(
         match open_result {
             Ok(Ok(new_mic)) => {
                 let mut guard = lock_manager();
-                if let Some(manager) = guard
-                    .as_mut()
-                    .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+                if let Some(manager) = guard.as_mut().filter(|m| manager_session_live(m, &session))
                 {
                     let active = manager.refresh_mic_isolation(pref, Some(&device.name));
                     manager.set_mic_stream_after_swap(new_mic, device, Some(follow_default_mic));
@@ -1921,6 +2179,9 @@ pub async fn switch_recording_devices(
                 }
             }
             open_err => {
+                if !session_live(&session) {
+                    return Ok(());
+                }
                 let err_msg = match open_err {
                     Ok(Err(e)) => format!("Failed to open microphone '{}': {}", device.name, e),
                     Err(_) => format!("Timed out opening microphone '{}'", device.name),
@@ -1945,9 +2206,8 @@ pub async fn switch_recording_devices(
                     .await
                     {
                         let mut guard = lock_manager();
-                        if let Some(manager) = guard
-                            .as_mut()
-                            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+                        if let Some(manager) =
+                            guard.as_mut().filter(|m| manager_session_live(m, &session))
                         {
                             let override_enabled = manager.mic_isolation_override();
                             let active = manager
@@ -1964,15 +2224,16 @@ pub async fn switch_recording_devices(
                         } else {
                             drop(guard);
                             let _ = prev_stream.stop();
+                            return Ok(());
                         }
                     }
                 }
-                if !restored {
+                if !restored && session_live(&session) {
                     let cleared_state = {
                         let mut guard = lock_manager();
                         guard
                             .as_mut()
-                            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+                            .filter(|m| manager_session_live(m, &session))
                             .map(|manager| {
                                 manager.clear_mic_in_monitor(Some(follow_default_mic));
                                 let active = manager.refresh_mic_isolation(pref, None);
@@ -1997,7 +2258,7 @@ pub async fn switch_recording_devices(
             let mut guard = lock_manager();
             guard
                 .as_mut()
-                .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &session))
+                .filter(|m| manager_session_live(m, &session))
                 .map(|manager| {
                     manager.clear_mic_in_monitor(Some(follow_default_mic));
                     let active = manager.refresh_mic_isolation(pref, None);
@@ -2013,8 +2274,24 @@ pub async fn switch_recording_devices(
         }
     }
 
-    let sys_target = resolve_system_or_default(system_device_name.as_deref())?;
+    if !session_live(&session) {
+        return Ok(());
+    }
+    let sys_target = match resolve_system_or_default(system_device_name.as_deref()) {
+        Ok(target) => target,
+        Err(err) => {
+            let actual = lock_manager()
+                .as_ref()
+                .filter(|m| manager_session_live(m, &session))
+                .map(RecordingManager::active_system_name);
+            if let Some(actual_name) = actual {
+                emit_system_device_changed(&app, actual_name);
+            }
+            return Err(err);
+        }
+    };
     let mut sys_host = LiveSystemSwitchHost {
+        app: &app,
         session: session.clone(),
         system_error_sender: system_error_sender.clone(),
     };
@@ -2052,6 +2329,9 @@ trait SystemSwitchHost {
     type Stream;
     type Source: Clone;
 
+    fn is_session_live(&self) -> bool {
+        true
+    }
     fn take_system_stream_and_source(
         &mut self,
     ) -> Option<TakenSystemStream<Self::Stream, Self::Source>>;
@@ -2096,6 +2376,9 @@ where
             Ok(())
         }
         Err(open_err) => {
+            if !host.is_session_live() {
+                return Ok(());
+            }
             if let Some(prev) = prev_source {
                 warn!(
                     "[LIVE_SWAP] Failed to open replacement system source ({}); restoring previous system audio source",
@@ -2110,6 +2393,9 @@ where
                         ));
                     }
                     Err(restore_err) => {
+                        if !host.is_session_live() {
+                            return Ok(());
+                        }
                         error!(
                             "[LIVE_SWAP] Failed to restore previous system audio source ({}); scheduling automatic recovery",
                             restore_err
@@ -2131,14 +2417,19 @@ where
     }
 }
 
-struct LiveSystemSwitchHost {
+struct LiveSystemSwitchHost<'a, R: Runtime> {
+    app: &'a AppHandle<R>,
     session: Arc<super::RecordingState>,
     system_error_sender: tokio::sync::mpsc::UnboundedSender<StreamErrorEvent>,
 }
 
-impl SystemSwitchHost for LiveSystemSwitchHost {
+impl<R: Runtime> SystemSwitchHost for LiveSystemSwitchHost<'_, R> {
     type Stream = SystemStream;
     type Source = SystemSource;
+
+    fn is_session_live(&self) -> bool {
+        session_live(&self.session)
+    }
 
     fn take_system_stream_and_source(
         &mut self,
@@ -2146,7 +2437,7 @@ impl SystemSwitchHost for LiveSystemSwitchHost {
         let mut guard = lock_manager();
         let manager = guard
             .as_mut()
-            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))?;
+            .filter(|m| manager_session_live(m, &self.session))?;
         let previous_source = manager
             .active_system_source()
             .or_else(|| manager.desired_system_source());
@@ -2164,37 +2455,61 @@ impl SystemSwitchHost for LiveSystemSwitchHost {
     }
 
     fn install_system_stream(&mut self, stream: Self::Stream, source: Self::Source) -> bool {
-        let mut guard = lock_manager();
-        if let Some(manager) = guard
-            .as_mut()
-            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))
-        {
-            manager.set_system_stream_after_swap(stream, Some(source));
+        let active_name = {
+            let mut guard = lock_manager();
+            if let Some(manager) = guard
+                .as_mut()
+                .filter(|m| manager_session_live(m, &self.session))
+            {
+                manager.set_system_stream_after_swap(stream, Some(source));
+                Some(manager.active_system_name())
+            } else {
+                drop(guard);
+                let _ = stream.stop();
+                None
+            }
+        };
+        if let Some(device_name) = active_name {
+            emit_system_device_changed(self.app, device_name);
             true
         } else {
-            drop(guard);
-            let _ = stream.stop();
             false
         }
     }
 
     fn clear_system_source(&mut self) {
-        let mut guard = lock_manager();
-        if let Some(manager) = guard
-            .as_mut()
-            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))
-        {
-            manager.clear_system_source();
+        let cleared = {
+            let mut guard = lock_manager();
+            if let Some(manager) = guard
+                .as_mut()
+                .filter(|m| manager_session_live(m, &self.session))
+            {
+                manager.clear_system_source();
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            emit_system_device_changed(self.app, None);
         }
     }
 
     fn clear_system_source_for_recovery(&mut self, desired_scope: Option<Self::Source>) {
-        let mut guard = lock_manager();
-        if let Some(manager) = guard
-            .as_mut()
-            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))
-        {
-            manager.clear_system_source_for_recovery(desired_scope);
+        let cleared = {
+            let mut guard = lock_manager();
+            if let Some(manager) = guard
+                .as_mut()
+                .filter(|m| manager_session_live(m, &self.session))
+            {
+                manager.clear_system_source_for_recovery(desired_scope);
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            emit_system_device_changed(self.app, None);
         }
     }
 
@@ -2378,7 +2693,7 @@ impl<R: Runtime> IsolationReopenHost for LiveIsolationReopenHost<'_, R> {
     fn take_mic_stream(&mut self) -> Option<Self::Stream> {
         lock_manager()
             .as_mut()
-            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))
+            .filter(|m| manager_session_live(m, &self.session))
             .and_then(|m| m.take_mic_stream_for_swap())
     }
 
@@ -2400,7 +2715,7 @@ impl<R: Runtime> IsolationReopenHost for LiveIsolationReopenHost<'_, R> {
         let mut guard = lock_manager();
         let manager = guard
             .as_mut()
-            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))?;
+            .filter(|m| manager_session_live(m, &self.session))?;
         let active = manager.restore_mic_isolation_state(override_enabled, active);
         Some(MicIsolationState {
             active,
@@ -2414,7 +2729,7 @@ impl<R: Runtime> IsolationReopenHost for LiveIsolationReopenHost<'_, R> {
         let mut guard = lock_manager();
         if let Some(manager) = guard
             .as_mut()
-            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))
+            .filter(|m| manager_session_live(m, &self.session))
         {
             manager.set_mic_stream_after_swap(stream, device, None);
             true
@@ -2433,7 +2748,7 @@ impl<R: Runtime> IsolationReopenHost for LiveIsolationReopenHost<'_, R> {
         let mut guard = lock_manager();
         let manager = guard
             .as_mut()
-            .filter(|m| m.is_recording() && Arc::ptr_eq(m.get_state(), &self.session))?;
+            .filter(|m| manager_session_live(m, &self.session))?;
         manager.clear_mic_in_monitor(None);
         let active = manager.set_mic_isolation_override(override_enabled, pref);
         Some(MicIsolationState {
@@ -2497,7 +2812,10 @@ pub async fn set_recording_mic_isolation(
     let pref = super::recording_preferences::load_recording_preferences(&app).mic_isolation;
     let snapshot = {
         let guard = lock_manager();
-        let Some(manager) = guard.as_ref().filter(|m| m.is_recording()) else {
+        let Some(manager) = guard
+            .as_ref()
+            .filter(|m| manager_session_live(m, m.get_state()))
+        else {
             return Ok(MicIsolationState {
                 active: false,
                 override_enabled: None,
@@ -2568,13 +2886,12 @@ pub async fn set_recording_mic_isolation(
         prev_override,
         next_active,
         reopen_mic,
-        session,
         mic_error_sender,
     );
 
     let state = {
         let mut guard = lock_manager();
-        let Some(manager) = guard.as_mut().filter(|m| m.is_recording()) else {
+        let Some(manager) = guard.as_mut().filter(|m| manager_session_live(m, &session)) else {
             return Ok(MicIsolationState {
                 active: false,
                 override_enabled: None,
@@ -2608,7 +2925,10 @@ pub(crate) async fn apply_saved_mic_isolation_preference_locked<R: Runtime>(
 ) -> Result<(), String> {
     let snapshot = {
         let guard = lock_manager();
-        let Some(manager) = guard.as_ref().filter(|m| m.is_recording()) else {
+        let Some(manager) = guard
+            .as_ref()
+            .filter(|m| manager_session_live(m, m.get_state()))
+        else {
             return Ok(());
         };
         if manager.mic_isolation_override().is_some() {
@@ -2656,17 +2976,11 @@ pub(crate) async fn apply_saved_mic_isolation_preference_locked<R: Runtime>(
     }
 
     #[cfg(not(windows))]
-    let _ = (
-        prev_active,
-        next_active,
-        reopen_mic,
-        session,
-        mic_error_sender,
-    );
+    let _ = (prev_active, next_active, reopen_mic, mic_error_sender);
 
     let state = {
         let mut guard = lock_manager();
-        let Some(manager) = guard.as_mut().filter(|m| m.is_recording()) else {
+        let Some(manager) = guard.as_mut().filter(|m| manager_session_live(m, &session)) else {
             return Ok(());
         };
         if manager.mic_isolation_override().is_some() {
@@ -4196,12 +4510,19 @@ mod recovery_concurrency_tests {
         }
 
         let lock = tokio::sync::Mutex::new(());
+        let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let mut recovery_host = RecoveryAdapter {
             shared: Arc::clone(&shared),
             default_output: speakers,
         };
-        let outcomes =
-            process_system_error_events(&lock, &mut recovery_host, &mut err_rx, &[0, 0]).await;
+        let outcomes = process_system_error_events(
+            &lock,
+            &mut recovery_host,
+            &mut err_rx,
+            &mut shutdown_rx,
+            &[0, 0],
+        )
+        .await;
 
         let s = shared.lock().unwrap();
         let expected_msg =
@@ -4357,12 +4678,14 @@ mod recovery_concurrency_tests {
 
         let lock_task = Arc::clone(&lock);
         let shared_task = Arc::clone(&shared);
+        let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let processor = tokio::spawn(async move {
             let mut host = SecondSwitchHost {
                 shared: shared_task,
                 claimed_tx: Some(claimed_tx),
             };
-            process_system_error_events(&lock_task, &mut host, &mut err_rx, &[40]).await
+            process_system_error_events(&lock_task, &mut host, &mut err_rx, &mut shutdown_rx, &[40])
+                .await
         });
 
         // Wait until first recovery claims token 1 and enters its 40 ms backoff sleep.
@@ -4585,6 +4908,472 @@ mod recovery_concurrency_tests {
             "[Monitor event validation] stale_default_pinned=rejected stale_default_following=rejected \
              fresh_default_pinned=rejected fresh_default_following=accepted stale_disconnect=rejected \
              fresh_disconnect=accepted"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_pre_lock_freeze_blocks_capture_and_rejects_inflight_recovery_open() {
+        // Finding 3 (HIGH) regression test — exact `gpt-6.3-astra` probe:
+        // Hold `LIFECYCLE_LOCK` inside a 3-second recovery stream open, invoke the pre-lock Stop
+        // freeze, feed 3.00 s (144,000 samples) of mic audio during the 3-second wait, and assert:
+        //   1. 0 post-stop samples admitted (vs 141,600 previously),
+        //   2. frozen active duration stays pinned to the exact Stop instant (0.000000 s drift),
+        //   3. recovery commit is rejected (`Superseded`) and drops the new stream without installing,
+        //   4. Stop completes cleanly once `LIFECYCLE_LOCK` is released!
+        let session = RecordingState::new();
+        let (audio_tx, mut audio_rx) = tokio::sync::mpsc::unbounded_channel();
+        session.start_recording().unwrap();
+        session.set_audio_sender(audio_tx);
+
+        let device = Arc::new(AudioDevice::new(
+            "Headset (Jabra)".to_string(),
+            HardwareDeviceType::Input,
+        ));
+        let mut capture = AudioCapture::new_with_isolation_and_generation(
+            device,
+            Arc::clone(&session),
+            48_000,
+            1,
+            StreamDeviceType::Microphone,
+            Arc::new(AtomicBool::new(true)),
+            1,
+        );
+
+        // Pre-stop: feed 1.00 s (100 * 480 = 48,000 samples) of active audio.
+        let active_pkt = vec![0.25f32; 480];
+        for _ in 0..100 {
+            capture.process_mono_mic_packet(&active_pkt);
+        }
+        let mut pre_stop_samples = 0usize;
+        while let Ok(chunk) = audio_rx.try_recv() {
+            pre_stop_samples += chunk.data.len();
+        }
+        assert_eq!(pre_stop_samples, 48_000);
+
+        struct StopRaceHost {
+            session: Arc<RecordingState>,
+            shared: Arc<Mutex<SharedRecorderState>>,
+            open_entered_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+
+        impl MicRecoveryHost for StopRaceHost {
+            type Stream = FakeStream;
+
+            fn is_valid(&self, recovery_token: u64) -> bool {
+                let s = self.shared.lock().unwrap();
+                s.recording
+                    && self.session.is_recording()
+                    && !self.session.is_stopping()
+                    && !self.session.is_discarding()
+                    && s.mic_recovery_token == Some(recovery_token)
+            }
+
+            fn prepare_swap(
+                &mut self,
+                recovery_token: u64,
+                candidate: &str,
+            ) -> Option<(Option<Self::Stream>, bool)> {
+                let mut s = self.shared.lock().unwrap();
+                if !s.recording
+                    || !self.session.is_recording()
+                    || self.session.is_stopping()
+                    || self.session.is_discarding()
+                    || s.mic_recovery_token != Some(recovery_token)
+                {
+                    return None;
+                }
+                let iso = resolve_mic_isolation(
+                    s.pref,
+                    Some(candidate),
+                    RecordingMode::Online,
+                    s.override_enabled,
+                );
+                Some((s.active_mic.take(), iso))
+            }
+
+            fn stop_stream(&mut self, stream: Self::Stream) {
+                self.shared
+                    .lock()
+                    .unwrap()
+                    .stopped_streams
+                    .push(stream.name);
+            }
+
+            fn settle_delay(&self) -> std::time::Duration {
+                std::time::Duration::ZERO
+            }
+
+            fn open_stream(
+                &mut self,
+                candidate: String,
+                isolated: bool,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Self::Stream, String>> + Send>,
+            > {
+                if let Some(tx) = self.open_entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    Ok(FakeStream {
+                        name: candidate,
+                        generation: 2,
+                        isolated: Arc::new(AtomicBool::new(isolated)),
+                    })
+                })
+            }
+
+            fn commit_swap(
+                &mut self,
+                recovery_token: u64,
+                _candidate: &str,
+                stream: Self::Stream,
+            ) -> bool {
+                let mut s = self.shared.lock().unwrap();
+                if !s.recording
+                    || !self.session.is_recording()
+                    || self.session.is_stopping()
+                    || self.session.is_discarding()
+                    || s.mic_recovery_token != Some(recovery_token)
+                {
+                    s.stopped_streams.push(stream.name);
+                    return false;
+                }
+                s.active_mic = Some(stream);
+                s.mic_recovery_token = None;
+                true
+            }
+
+            fn emit_switched(&mut self, _device_name: &str) {}
+            fn finalize_unavailable(
+                &mut self,
+                _recovery_token: u64,
+                _previous_name: Option<&str>,
+            ) -> bool {
+                false
+            }
+        }
+
+        let lifecycle_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let shared = Arc::new(Mutex::new(SharedRecorderState {
+            recording: true,
+            next_gen: 2,
+            mic_recovery_token: Some(7),
+            active_mic: None,
+            active_mic_name: Some("Headset (Jabra)".into()),
+            isolated_summary: true,
+            override_enabled: None,
+            pref: MicIsolationPreference::Auto,
+            stopped_streams: Vec::new(),
+            switched_events: Vec::new(),
+            unavailable_events: 0,
+            emitted_isolation: Vec::new(),
+            open_delay_ms: 3_000,
+            fail_next_opens: 0,
+            open_attempts: 0,
+        }));
+
+        let (open_entered_tx, open_entered_rx) = tokio::sync::oneshot::channel();
+        let rec_lock = Arc::clone(&lifecycle_lock);
+        let rec_session = Arc::clone(&session);
+        let rec_shared = Arc::clone(&shared);
+        let recovery_task = tokio::spawn(async move {
+            let mut host = StopRaceHost {
+                session: rec_session,
+                shared: rec_shared,
+                open_entered_tx: Some(open_entered_tx),
+            };
+            run_mic_recovery_attempt(&rec_lock, &mut host, 7, "Replacement USB Mic").await
+        });
+
+        // Wait until recovery holds `lifecycle_lock` inside its 3-second `open_stream`.
+        open_entered_rx.await.unwrap();
+        assert!(
+            lifecycle_lock.try_lock().is_err(),
+            "recovery must hold lifecycle_lock during slow 3 s open"
+        );
+
+        // Invoke pre-lock Stop freeze BEFORE awaiting `lifecycle_lock`.
+        let froze = freeze_session_for_stop(&session, PreLockStopAction::Save, || {
+            shared.lock().unwrap().mic_recovery_token = None;
+        });
+        assert!(froze);
+        assert!(
+            !freeze_session_for_stop(&session, PreLockStopAction::Save, || {}),
+            "duplicate Stop freeze must be rejected cleanly"
+        );
+        let frozen_duration_at_stop = session.get_active_recording_duration().unwrap();
+        assert!(session.is_stopping());
+        assert!(!session.is_admitting_capture());
+        assert_eq!(
+            session.active_capture_epoch_flag().load(Ordering::Acquire),
+            0
+        );
+
+        // Spawn Stop task waiting on `lifecycle_lock`.
+        let stop_lock = Arc::clone(&lifecycle_lock);
+        let stop_session = Arc::clone(&session);
+        let stop_capture = capture.clone();
+        let stop_task = tokio::spawn(async move {
+            let _guard = stop_lock.lock().await;
+            let saved_duration = stop_session.get_active_recording_duration().unwrap();
+            stop_capture.flush();
+            stop_session.stop_recording();
+            saved_duration
+        });
+
+        // Prove wall-clock passage does not drift frozen duration AND feed 3.00 s (144,000 samples)
+        // of post-stop mic audio across virtual time while recovery holds `lifecycle_lock`.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let post_stop_pkt = vec![0.88f32; 480];
+        for _ in 0..300 {
+            capture.process_mono_mic_packet(&post_stop_pkt);
+            tokio::time::advance(std::time::Duration::from_millis(10)).await;
+        }
+
+        let recovery_outcome = recovery_task.await.unwrap();
+        let saved_duration = stop_task.await.unwrap();
+
+        let mut post_stop_samples = 0usize;
+        while let Ok(chunk) = audio_rx.try_recv() {
+            post_stop_samples += chunk.data.len();
+        }
+        let duration_drift_s = (saved_duration - frozen_duration_at_stop).abs();
+        let s = shared.lock().unwrap();
+        eprintln!(
+            "[Stop pre-lock freeze] pre_stop_samples={pre_stop_samples} post_stop_samples={post_stop_samples} \
+             duration_drift_s={duration_drift_s:.6} recovery_outcome={recovery_outcome:?} \
+             installed_after_stop={} dropped_streams={:?}",
+            s.active_mic.is_some(),
+            s.stopped_streams
+        );
+        assert_eq!(
+            post_stop_samples, 0,
+            "0 post-stop samples may be admitted while Stop waits behind 3 s recovery"
+        );
+        assert_eq!(
+            duration_drift_s, 0.0,
+            "saved active duration must match frozen Stop instant with 0.000000 s drift"
+        );
+        assert_eq!(recovery_outcome, MicSwapOutcome::Superseded);
+        assert!(
+            s.active_mic.is_none(),
+            "superseded recovery must not install replacement stream after Stop"
+        );
+        assert_eq!(s.stopped_streams, vec!["Replacement USB Mic".to_string()]);
+
+        // Also verify pre-lock Discard freeze closes capture immediately (0 tail samples flushed).
+        let discard_session = RecordingState::new();
+        let (d_tx, d_rx) = tokio::sync::mpsc::unbounded_channel();
+        discard_session.start_recording().unwrap();
+        discard_session.set_audio_sender(d_tx);
+        let mut discard_cancelled = false;
+        assert!(freeze_session_for_stop(
+            &discard_session,
+            PreLockStopAction::Discard,
+            || {
+                discard_cancelled = true;
+            }
+        ));
+        assert!(discard_cancelled);
+        assert!(discard_session.is_stopping());
+        assert!(discard_session.is_discarding());
+        assert!(d_rx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn recovery_tasks_exit_immediately_on_session_shutdown_even_when_retaining_own_sender() {
+        // Finding 5 (LOW) regression test:
+        // Spawn `process_system_error_events` retaining a clone of its own `UnboundedSender`,
+        // drop all external senders, and call `state.stop_recording()` (plus test mid-backoff
+        // `begin_discarding()` and mic recovery backoff `begin_stopping_save()`). Every task MUST
+        // resolve immediately (< 100 ms, NOT hanging on `recv().await` or backoff sleep).
+        struct SelfRetainingSystemHost {
+            session: Arc<RecordingState>,
+            _retained_sender: tokio::sync::mpsc::UnboundedSender<StreamErrorEvent>,
+            claimed_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+
+        impl SystemRecoveryHost for SelfRetainingSystemHost {
+            type Stream = u64;
+
+            fn is_session_live(&self) -> bool {
+                self.session.is_recording()
+                    && !self.session.is_stopping()
+                    && !self.session.is_discarding()
+            }
+
+            fn try_claim_recovery(
+                &mut self,
+                _event: &StreamErrorEvent,
+            ) -> SystemRecoveryClaim<Self::Stream> {
+                if let Some(tx) = self.claimed_tx.take() {
+                    let _ = tx.send(());
+                }
+                SystemRecoveryClaim::Claimed {
+                    token: 1,
+                    scope: Some(SystemSource::AllSystemAudio),
+                    old_stream: None,
+                }
+            }
+
+            fn stop_stream(&mut self, _stream: Self::Stream) {}
+            fn is_recovery_valid(&self, _recovery_token: u64) -> bool {
+                self.is_session_live()
+            }
+            fn candidates_for(&self, _scope: Option<&SystemSource>) -> Vec<SystemSource> {
+                vec![SystemSource::AllSystemAudio]
+            }
+            fn open_stream(
+                &mut self,
+                _candidate: SystemSource,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Self::Stream, String>> + Send>,
+            > {
+                Box::pin(async { Err("offline".into()) })
+            }
+            fn commit_recovery(
+                &mut self,
+                _recovery_token: u64,
+                _candidate: SystemSource,
+                _stream: Self::Stream,
+            ) -> bool {
+                false
+            }
+            fn finalize_exhausted(
+                &mut self,
+                _recovery_token: u64,
+                _scope: Option<&SystemSource>,
+            ) -> Option<String> {
+                None
+            }
+        }
+
+        // Part A: `process_system_error_events` idle on `recv().await` holding its own sender clone.
+        let state_a = RecordingState::new();
+        state_a.start_recording().unwrap();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let mut shutdown_a = state_a.subscribe_shutdown();
+        let lock_a = Arc::new(tokio::sync::Mutex::new(()));
+        let task_a = tokio::spawn({
+            let state = Arc::clone(&state_a);
+            let retained = tx_a.clone();
+            let lock = Arc::clone(&lock_a);
+            async move {
+                let mut host = SelfRetainingSystemHost {
+                    session: state,
+                    _retained_sender: retained,
+                    claimed_tx: None,
+                };
+                process_system_error_events(&lock, &mut host, &mut rx_a, &mut shutdown_a, &[1_000])
+                    .await
+            }
+        });
+        drop(tx_a);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(
+            !task_a.is_finished(),
+            "task holding its own sender stays pending before shutdown"
+        );
+        let t0_a = std::time::Instant::now();
+        state_a.stop_recording();
+        let outcomes_a = tokio::time::timeout(std::time::Duration::from_millis(100), task_a)
+            .await
+            .expect("system recovery task must resolve within 100 ms on stop_recording()")
+            .unwrap();
+        let elapsed_a_ms = t0_a.elapsed().as_secs_f64() * 1000.0;
+        assert!(outcomes_a.is_empty());
+
+        // Part B: `process_system_error_events` sleeping in 60 s backoff -> `begin_discarding()`.
+        let state_b = RecordingState::new();
+        state_b.start_recording().unwrap();
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel();
+        let mut shutdown_b = state_b.subscribe_shutdown();
+        let lock_b = Arc::new(tokio::sync::Mutex::new(()));
+        let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel();
+        let task_b = tokio::spawn({
+            let state = Arc::clone(&state_b);
+            let retained = tx_b.clone();
+            let lock = Arc::clone(&lock_b);
+            async move {
+                let mut host = SelfRetainingSystemHost {
+                    session: state,
+                    _retained_sender: retained,
+                    claimed_tx: Some(claimed_tx),
+                };
+                process_system_error_events(&lock, &mut host, &mut rx_b, &mut shutdown_b, &[60_000])
+                    .await
+            }
+        });
+        tx_b.send(StreamErrorEvent::empty_slot("trigger backoff"))
+            .unwrap();
+        drop(tx_b);
+        claimed_rx.await.unwrap();
+        let t0_b = std::time::Instant::now();
+        state_b.begin_discarding();
+        let outcomes_b = tokio::time::timeout(std::time::Duration::from_millis(100), task_b)
+            .await
+            .expect("system recovery backoff must resolve within 100 ms on begin_discarding()")
+            .unwrap();
+        let elapsed_b_ms = t0_b.elapsed().as_secs_f64() * 1000.0;
+        assert!(outcomes_b.is_empty());
+
+        // Part C: `run_mic_recovery_with_shutdown` sleeping in 60 s backoff -> `begin_stopping_save()`.
+        let state_c = RecordingState::new();
+        state_c.start_recording().unwrap();
+        let mut shutdown_c = state_c.subscribe_shutdown();
+        let lock_c = Arc::new(tokio::sync::Mutex::new(()));
+        let shared_c = Arc::new(Mutex::new(SharedRecorderState {
+            recording: true,
+            next_gen: 1,
+            mic_recovery_token: Some(1),
+            active_mic: None,
+            active_mic_name: None,
+            isolated_summary: false,
+            override_enabled: None,
+            pref: MicIsolationPreference::Auto,
+            stopped_streams: Vec::new(),
+            switched_events: Vec::new(),
+            unavailable_events: 0,
+            emitted_isolation: Vec::new(),
+            open_delay_ms: 0,
+            fail_next_opens: 0,
+            open_attempts: 0,
+        }));
+        let task_c = tokio::spawn({
+            let lock = Arc::clone(&lock_c);
+            let shared = Arc::clone(&shared_c);
+            async move {
+                let mut host = MockRecoveryHost {
+                    shared,
+                    open_entered_tx: None,
+                    attempt_failed_tx: None,
+                };
+                run_mic_recovery_with_shutdown(
+                    &lock,
+                    &mut host,
+                    1,
+                    &[60_000],
+                    None,
+                    Some(&mut shutdown_c),
+                    || async { vec!["USB".to_string()] },
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let t0_c = std::time::Instant::now();
+        state_c.begin_stopping_save();
+        let outcome_c = tokio::time::timeout(std::time::Duration::from_millis(100), task_c)
+            .await
+            .expect("mic recovery backoff must resolve within 100 ms on begin_stopping_save()")
+            .unwrap();
+        let elapsed_c_ms = t0_c.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(outcome_c, MicRecoveryOutcome::Superseded);
+
+        eprintln!(
+            "[Recovery task shutdown] idle_sys_exit_ms={elapsed_a_ms:.2} \
+             backoff_sys_exit_ms={elapsed_b_ms:.2} backoff_mic_exit_ms={elapsed_c_ms:.2}"
         );
     }
 }

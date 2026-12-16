@@ -83,10 +83,45 @@ impl MonitoredMic {
     }
 }
 
-/// Optional update pushed into the monitor loop:
-/// `(new_mic_name, monitored_generation, optional_follow_default)`.
-type MicUpdate = (Option<String>, Option<u64>, Option<bool>);
-type MicUpdateMailbox = Arc<std::sync::Mutex<Option<MicUpdate>>>;
+/// Concrete update pushed into the monitor loop:
+/// `(new_mic_name, monitored_generation, follow_default)`.
+type MicUpdate = (Option<String>, Option<u64>, bool);
+
+#[derive(Default)]
+struct MailboxState {
+    seq: u64,
+    pending: Option<MicUpdate>,
+}
+
+impl MailboxState {
+    fn push(&mut self, update: MicUpdate) {
+        self.seq = self.seq.wrapping_add(1);
+        self.pending = Some(update);
+    }
+
+    fn take_and_seq(&mut self) -> (Option<MicUpdate>, u64) {
+        (self.pending.take(), self.seq)
+    }
+}
+
+type MicUpdateMailbox = Arc<std::sync::Mutex<MailboxState>>;
+
+fn apply_mailbox_update(
+    (next_mic, next_gen, next_follow): MicUpdate,
+    mic: &mut Option<MonitoredMic>,
+    follow_default: &mut bool,
+    last_target: &mut Option<String>,
+) {
+    *follow_default = next_follow;
+    *mic = next_mic.map(|name| MonitoredMic::new(name, next_gen));
+    *last_target = None;
+    info!(
+        "[DEVICE_MONITOR] Updated tracked mic: {:?} (gen={:?}, follow_default={})",
+        mic.as_ref().map(|m| &m.name),
+        mic.as_ref().and_then(|m| m.generation),
+        *follow_default
+    );
+}
 
 /// Polls input devices and tracks disconnects, Windows default switches, and returning mics.
 pub struct AudioDeviceMonitor {
@@ -109,15 +144,20 @@ impl AudioDeviceMonitor {
     }
 
     /// Notify the monitor after a live mic swap, recovery, or loss of all mics.
+    ///
+    /// Takes the manager's concrete resolved `follow_default` boolean so consecutive mailbox
+    /// updates before a poll can never clobber a pending `follow_default` transition.
     pub fn notify_mic_swapped(
         &self,
         new_mic_name: Option<String>,
         monitored_generation: Option<u64>,
-        follow_default: Option<bool>,
+        follow_default: bool,
     ) {
-        if let Ok(mut mailbox) = self.mic_update_mailbox.lock() {
-            *mailbox = Some((new_mic_name, monitored_generation, follow_default));
-        }
+        let mut mailbox = self
+            .mic_update_mailbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        mailbox.push((new_mic_name, monitored_generation, follow_default));
     }
 
     pub fn start_monitoring(
@@ -181,6 +221,20 @@ impl AudioDeviceMonitor {
         loop {
             tokio::time::sleep(interval).await;
 
+            // Consume any pending mic update BEFORE starting device enumeration and snapshot the
+            // mailbox sequence number so a discovery list captured prior to a concurrent mic swap
+            // can never be evaluated against the newer mic or generation.
+            let seq_before = {
+                let mut guard = mailbox
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (pending, seq) = guard.take_and_seq();
+                if let Some(update) = pending {
+                    apply_mailbox_update(update, &mut mic, &mut follow_default, &mut last_target);
+                }
+                seq
+            };
+
             let current_devices = match list_devices().await {
                 Ok(devices) => devices,
                 Err(e) => {
@@ -189,20 +243,31 @@ impl AudioDeviceMonitor {
                 }
             };
 
-            if let Some((next_mic, next_gen, next_follow)) =
-                mailbox.lock().ok().and_then(|mut m| m.take())
-            {
-                if let Some(follow) = next_follow {
-                    follow_default = follow;
+            // If the microphone changed while discovery was in flight, consume the newer update
+            // immediately and discard the stale `current_devices` snapshot completely.
+            let discovery_stale = {
+                let mut guard = mailbox
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.seq != seq_before {
+                    if let Some(update) = guard.pending.take() {
+                        apply_mailbox_update(
+                            update,
+                            &mut mic,
+                            &mut follow_default,
+                            &mut last_target,
+                        );
+                    }
+                    true
+                } else {
+                    false
                 }
-                mic = next_mic.map(|name| MonitoredMic::new(name, next_gen));
-                last_target = None;
-                info!(
-                    "[DEVICE_MONITOR] Updated tracked mic: {:?} (gen={:?}, follow_default={})",
-                    mic.as_ref().map(|m| &m.name),
-                    mic.as_ref().and_then(|m| m.generation),
-                    follow_default
+            };
+            if discovery_stale {
+                debug!(
+                    "[DEVICE_MONITOR] Discarding stale discovery snapshot after concurrent mic update"
                 );
+                continue;
             }
 
             let Some(active) = mic.as_mut() else {
@@ -464,7 +529,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(rx.try_recv().is_err());
 
-        *mailbox_writer.lock().unwrap() = Some((Some("Headset".into()), Some(2), Some(true)));
+        mailbox_writer
+            .lock()
+            .unwrap()
+            .push((Some("Headset".into()), Some(2), true));
         let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
             .unwrap()
@@ -478,5 +546,167 @@ mod tests {
             }
         );
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_discovery_snapshot_never_emits_disconnect_for_newly_selected_mic() {
+        // Finding 2 (HIGH) regression test:
+        // Suspend `list_devices()` with a pre-swap snapshot lacking `"USB"`. While discovery is in
+        // flight, call `notify_mic_swapped(Some("USB"), Some(2), false)` and then release the old
+        // snapshot. The monitor MUST discard the stale snapshot (0 `Disconnected` events emitted)
+        // and stay healthy once the next poll observes `"USB"`.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (monitor, mut rx) = AudioDeviceMonitor::new();
+        let old_list = vec![AudioDevice::new("Built-in Mic".into(), DeviceType::Input)];
+        let new_list = vec![
+            AudioDevice::new("Built-in Mic".into(), DeviceType::Input),
+            AudioDevice::new("USB".into(), DeviceType::Input),
+        ];
+
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let (poll1_started_tx, poll1_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (poll1_release_tx, poll1_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (poll2_done_tx, poll2_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (poll3_started_tx, poll3_started_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let poll1_started = Arc::new(std::sync::Mutex::new(Some(poll1_started_tx)));
+        let poll1_release = Arc::new(tokio::sync::Mutex::new(Some(poll1_release_rx)));
+        let poll2_done = Arc::new(std::sync::Mutex::new(Some(poll2_done_tx)));
+        let poll3_started = Arc::new(std::sync::Mutex::new(Some(poll3_started_tx)));
+
+        let handle = tokio::spawn({
+            let poll_count = Arc::clone(&poll_count);
+            let old_list = old_list.clone();
+            let new_list = new_list.clone();
+            let event_sender = monitor.event_sender.clone();
+            let mailbox = monitor.mic_update_mailbox.clone();
+            AudioDeviceMonitor::monitor_loop(
+                Some(MonitoredMic::new("Built-in Mic".into(), Some(1))),
+                true,
+                event_sender,
+                mailbox,
+                Duration::from_millis(5),
+                move || {
+                    let n = poll_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let old_list = old_list.clone();
+                    let new_list = new_list.clone();
+                    let poll1_started = Arc::clone(&poll1_started);
+                    let poll1_release = Arc::clone(&poll1_release);
+                    let poll2_done = Arc::clone(&poll2_done);
+                    let poll3_started = Arc::clone(&poll3_started);
+                    async move {
+                        if n == 1 {
+                            if let Some(tx) = poll1_started.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = poll1_release.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            Ok(old_list)
+                        } else if n == 2 {
+                            if let Some(tx) = poll2_done.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            Ok(new_list)
+                        } else {
+                            if let Some(tx) = poll3_started.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            Ok(new_list)
+                        }
+                    }
+                },
+                || Ok(AudioDevice::new("Built-in Mic".into(), DeviceType::Input)),
+            )
+        });
+
+        // Poll 1 is now suspended inside `list_devices()` with a stale snapshot lacking `"USB"`.
+        poll1_started_rx.await.unwrap();
+        monitor.notify_mic_swapped(Some("USB".into()), Some(2), false);
+        poll1_release_tx.send(()).unwrap();
+
+        // Wait through poll 2 (sees `"USB"`) and start of poll 3 so any false event would arrive.
+        poll2_done_rx.await.unwrap();
+        poll3_started_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let mut emitted = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            emitted.push(ev);
+        }
+        handle.abort();
+
+        eprintln!(
+            "[Monitor stale discovery] polls_run={} emitted_events={}",
+            poll_count.load(Ordering::SeqCst),
+            emitted.len()
+        );
+        assert!(
+            emitted.is_empty(),
+            "stale pre-swap discovery snapshot MUST emit 0 Disconnected events, got {:?}",
+            emitted
+        );
+    }
+
+    #[tokio::test]
+    async fn consecutive_mailbox_updates_preserve_follow_default_before_next_poll() {
+        // Finding 5 (MEDIUM) regression test:
+        // Start pinned (`follow_default = false`). Before the next poll fires, send two back-to-back
+        // mailbox updates (simulating switch-to-default followed immediately by an isolation reopen
+        // passing the manager's resolved `follow_default_mic = true`). `DefaultChanged` MUST still
+        // fire with the latest generation (`Some(3)`).
+        let (monitor, mut rx) = AudioDeviceMonitor::new();
+        let dev_headset = AudioDevice::new("Headset".into(), DeviceType::Input);
+        let dev_webcam = AudioDevice::new("Webcam".into(), DeviceType::Input);
+        let list = vec![dev_headset.clone(), dev_webcam.clone()];
+
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let gate = Arc::new(tokio::sync::Mutex::new(Some(gate_rx)));
+
+        // Enqueue both consecutive updates BEFORE the monitor loop even starts polling.
+        monitor.notify_mic_swapped(Some("Headset".into()), Some(2), true);
+        monitor.notify_mic_swapped(Some("Headset".into()), Some(3), true);
+
+        let handle = tokio::spawn({
+            let event_sender = monitor.event_sender.clone();
+            let mailbox = monitor.mic_update_mailbox.clone();
+            let dev_webcam = dev_webcam.clone();
+            AudioDeviceMonitor::monitor_loop(
+                Some(MonitoredMic::new("Headset".into(), Some(1))),
+                false,
+                event_sender,
+                mailbox,
+                Duration::from_millis(5),
+                move || {
+                    let list = list.clone();
+                    let gate = Arc::clone(&gate);
+                    async move {
+                        if let Some(rx) = gate.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        Ok(list)
+                    }
+                },
+                move || Ok(dev_webcam.clone()),
+            )
+        });
+        gate_tx.send(()).unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("DefaultChanged must be emitted after consecutive mailbox updates")
+            .unwrap();
+        handle.abort();
+
+        eprintln!("[Consecutive mailbox updates] emitted={event:?}");
+        assert_eq!(
+            event,
+            MicEvent::DefaultChanged {
+                from: "Headset".into(),
+                to: "Webcam".into(),
+                monitored_generation: Some(3),
+            }
+        );
     }
 }

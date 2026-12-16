@@ -23,6 +23,8 @@ export interface RecordingStateSnapshot {
   meetingId: string | null;
   /** Resolved active OS microphone name while recording; null if unavailable or unknown. */
   activeMicName: string | null;
+  /** Authoritative active system audio source while recording (`app:system`, `app:chrome`, endpoint name, or null if unavailable). */
+  activeSystemName: string | null;
   /** True when close-mic voice isolation is currently active on the live mic stream. */
   micIsolationActive: boolean;
   /** Expected voice isolation state computed by the backend for the saved preference + active mic + override. */
@@ -31,6 +33,8 @@ export interface RecordingStateSnapshot {
   micIsolationOverride: boolean | null;
   /** True when capture has no working microphone and is waiting for one to reconnect. */
   micUnavailable: boolean;
+  /** True when the backend reported no active system audio source during a live recording. */
+  systemUnavailable: boolean;
   status: RecordingStatus;
   statusMessage?: string;
 }
@@ -44,6 +48,7 @@ export const DISCARDING_MESSAGE = "Discarding recording…";
 export const INITIAL_RECORDING_STATE: RecordingStateSnapshot = {
   activeDuration: null,
   activeMicName: null,
+  activeSystemName: null,
   isActive: false,
   isPaused: false,
   isRecording: false,
@@ -55,6 +60,7 @@ export const INITIAL_RECORDING_STATE: RecordingStateSnapshot = {
   recordingDuration: null,
   status: RecordingStatus.IDLE,
   statusMessage: undefined,
+  systemUnavailable: false,
 };
 
 function sameProgress(
@@ -85,6 +91,7 @@ function isSameSnapshot(
   return (
     prev.activeDuration === next.activeDuration &&
     prev.activeMicName === next.activeMicName &&
+    prev.activeSystemName === next.activeSystemName &&
     prev.recordingDuration === next.recordingDuration &&
     prev.isActive === next.isActive &&
     prev.isPaused === next.isPaused &&
@@ -94,6 +101,7 @@ function isSameSnapshot(
     prev.micIsolationExpectedActive === next.micIsolationExpectedActive &&
     prev.micIsolationOverride === next.micIsolationOverride &&
     prev.micUnavailable === next.micUnavailable &&
+    prev.systemUnavailable === next.systemUnavailable &&
     prev.status === next.status &&
     prev.statusMessage === next.statusMessage &&
     sameProgress(prev.progress, next.progress)
@@ -144,6 +152,21 @@ export function reconcileRecordingStateFromBackend(
         ? prev.micUnavailable
         : false;
 
+  const hasBackendSystem = backend.active_system_name !== undefined;
+
+  const nextActiveSystemName = backend.is_recording
+    ? hasBackendSystem
+      ? (backend.active_system_name ?? null)
+      : prev.activeSystemName
+    : null;
+
+  const nextSystemUnavailable =
+    backend.is_recording && hasBackendSystem
+      ? backend.active_system_name === null
+      : backend.is_recording
+        ? prev.systemUnavailable
+        : false;
+
   const nextMicIsolationActive = backend.is_recording
     ? (backend.mic_isolation_active ?? prev.micIsolationActive)
     : false;
@@ -165,6 +188,7 @@ export function reconcileRecordingStateFromBackend(
     progress: backend.local_progress,
     activeDuration: backend.active_duration,
     activeMicName: nextActiveMicName,
+    activeSystemName: nextActiveSystemName,
     isActive: backend.is_active,
     isPaused: backend.is_paused,
     isRecording: backend.is_recording,
@@ -176,9 +200,35 @@ export function reconcileRecordingStateFromBackend(
     recordingDuration: backend.recording_duration,
     status,
     statusMessage,
+    systemUnavailable: nextSystemUnavailable,
   };
 
   return isSameSnapshot(prev, next) ? prev : next;
+}
+
+/**
+ * Applies a live `system-device-changed` event from Rust (`app:system`, `app:chrome`, endpoint
+ * name, or `null` when system capture is unavailable).
+ */
+export function applySystemDeviceChangedEvent(
+  prev: RecordingStateSnapshot,
+  payload: { device_name: string | null }
+): RecordingStateSnapshot {
+  const nextActiveSystemName = payload.device_name;
+  const nextSystemUnavailable = payload.device_name === null;
+
+  if (
+    prev.activeSystemName === nextActiveSystemName &&
+    prev.systemUnavailable === nextSystemUnavailable
+  ) {
+    return prev;
+  }
+
+  return {
+    ...prev,
+    activeSystemName: nextActiveSystemName,
+    systemUnavailable: nextSystemUnavailable,
+  };
 }
 
 /**
@@ -206,6 +256,7 @@ export function applyRecordingStoppedEvent(
     progress: undefined,
     activeDuration: null,
     activeMicName: null,
+    activeSystemName: null,
     isActive: false,
     isPaused: false,
     isRecording: false,
@@ -217,6 +268,7 @@ export function applyRecordingStoppedEvent(
     recordingDuration: null,
     status: RecordingStatus.IDLE,
     statusMessage: undefined,
+    systemUnavailable: false,
   };
 }
 

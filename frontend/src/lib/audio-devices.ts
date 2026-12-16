@@ -26,9 +26,50 @@ export function selectionLabel(
 
   const device = devices.find((d) => deviceValue(d) === value);
 
-  return device
-    ? deviceLabel(device)
-    : value.replace(/ \((input|output)\)$/, "");
+  if (device) {
+    return deviceLabel(device);
+  }
+
+  if (value === ALL_SYSTEM_SELECTION || value === ALL_SYSTEM_DEVICE) {
+    return "All computer audio (recommended)";
+  }
+
+  if (value === CHROME_APP_SELECTION || value === CHROME_APP_DEVICE) {
+    return "Google Chrome app audio (Google Voice)";
+  }
+
+  return value.replace(/ \((input|output)\)$/, "");
+}
+
+/** Converts an authoritative backend system device name (`app:system`, `app:chrome`, or endpoint name) to a selection value (`<name> (output)`). */
+export function systemSourceSelection(
+  activeSystemName: string | null | undefined
+): string | null {
+  if (!activeSystemName?.trim()) {
+    return null;
+  }
+
+  if (activeSystemName.endsWith(" (output)")) {
+    return activeSystemName;
+  }
+
+  return `${activeSystemName} (output)`;
+}
+
+/** Human-readable label for a system audio selection or authoritative backend system source name. */
+export function systemSourceLabel(
+  value: string | null | undefined,
+  devices: AudioDevice[]
+): string {
+  if (!value || value === ALL_SYSTEM_DEVICE || value === ALL_SYSTEM_SELECTION) {
+    return "All computer audio (recommended)";
+  }
+
+  if (value === CHROME_APP_DEVICE || value === CHROME_APP_SELECTION) {
+    return "Google Chrome app audio (Google Voice)";
+  }
+
+  return selectionLabel(systemSourceSelection(value), devices);
 }
 
 const WINDOWS_ENDPOINT_PREFIX =
@@ -52,22 +93,26 @@ export function compactDeviceLabel(
   value: string | null,
   devices: AudioDevice[],
   kind: "mic" | "system",
-  activeMicName?: string | null
+  activeName?: string | null
 ): string {
   if (kind === "system") {
-    if (!value || value === ALL_SYSTEM_SELECTION) {
+    const effective = activeName?.trim()
+      ? systemSourceSelection(activeName)
+      : value;
+
+    if (!effective || effective === ALL_SYSTEM_SELECTION) {
       return "All audio";
     }
 
-    if (value === CHROME_APP_SELECTION) {
+    if (effective === CHROME_APP_SELECTION) {
       return "Chrome audio";
     }
 
-    return shortHardwareName(selectionLabel(value, devices));
+    return shortHardwareName(selectionLabel(effective, devices));
   }
 
-  if (activeMicName?.trim()) {
-    return shortHardwareName(activeMicName);
+  if (activeName?.trim()) {
+    return shortHardwareName(activeName);
   }
 
   if (!value) {

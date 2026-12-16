@@ -19,6 +19,7 @@ pub(crate) enum Capture {}
 impl Capture {
     pub(crate) fn start(
         _pid: u32,
+        _active_capture_epoch: Option<Arc<AtomicU32>>,
         _on_samples: impl FnMut(&[f32]) + Send + 'static,
         _on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<Capture, AppLoopbackError> {
@@ -38,6 +39,7 @@ impl Capture {
     pub(crate) fn start_microphone(
         _device_name: Option<String>,
         _communications_mode: bool,
+        _active_capture_epoch: Option<Arc<AtomicU32>>,
         _on_samples: impl FnMut(&[f32]) + Send + 'static,
         _on_error: impl FnMut(String) + Send + 'static,
     ) -> Result<(Capture, MicStreamInfo), AppLoopbackError> {

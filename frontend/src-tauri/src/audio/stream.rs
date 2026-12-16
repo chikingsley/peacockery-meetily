@@ -83,9 +83,11 @@ impl AudioStream {
                 let error_device_name = device_for_open.name.clone();
                 let error_state = state_for_open.clone();
                 let error_sender = error_tx_for_open.clone();
+                let active_epoch_flag = state_for_open.active_capture_epoch_flag();
                 let mic = app_loopback::WasapiMicCapture::start(
                     Some(device_for_open.name.clone()),
                     communications_mode,
+                    Some(active_epoch_flag),
                     move |samples| {
                         if capture_slot.is_none() {
                             capture_slot = sample_rx.recv().ok();
@@ -352,6 +354,16 @@ impl SystemSource {
         }
     }
 
+    /// Canonical device identifier exposed to the frontend (`app:system`, `app:chrome`, or the
+    /// endpoint device name).
+    pub fn device_name(&self) -> String {
+        match self {
+            SystemSource::AllSystemAudio => ALL_SYSTEM_DEVICE.to_string(),
+            SystemSource::ChromeApp => CHROME_APP_DEVICE.to_string(),
+            SystemSource::Endpoint(device) => device.name.clone(),
+        }
+    }
+
     /// Fails early when the source cannot be opened (Chrome not running / unsupported OS).
     pub fn check(&self) -> Result<()> {
         match self {
@@ -458,6 +470,7 @@ impl SystemStream {
                     CHROME_APP_DEVICE.to_string(),
                     super::devices::DeviceType::Output,
                 ));
+                let active_epoch_flag = state.active_capture_epoch_flag();
                 let mut capture = AudioCapture::new(
                     device,
                     state,
@@ -474,6 +487,7 @@ impl SystemStream {
                 let started = tokio::task::spawn_blocking(move || {
                     app_loopback::AppLoopbackCapture::start(
                         pid,
+                        Some(active_epoch_flag),
                         move |samples| capture.process_audio_data(samples),
                         move |message| on_error.report_source_ended(&message),
                     )

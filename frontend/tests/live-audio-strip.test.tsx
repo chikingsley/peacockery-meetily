@@ -100,10 +100,12 @@ let micIsolationPref: MicIsolationPreference = "auto";
 
 const recordingState = {
   activeMicName: "Headset Microphone (Jabra Evolve2 65)" as string | null,
+  activeSystemName: "app:system" as string | null,
   micIsolationActive: true,
   micIsolationExpectedActive: true,
   micIsolationOverride: null as boolean | null,
   micUnavailable: false,
+  systemUnavailable: false,
 };
 
 const selectedDevices = {
@@ -221,10 +223,12 @@ beforeEach(() => {
   popoverOpenProp = false;
   popoverOnOpenChange = undefined;
   recordingState.activeMicName = "Headset Microphone (Jabra Evolve2 65)";
+  recordingState.activeSystemName = "app:system";
   recordingState.micIsolationActive = true;
   recordingState.micIsolationExpectedActive = true;
   recordingState.micIsolationOverride = null;
   recordingState.micUnavailable = false;
+  recordingState.systemUnavailable = false;
   micIsolationPref = "auto";
   selectedDevices.micDevice = null;
   selectedDevices.systemDevice = null;
@@ -392,5 +396,108 @@ describe("LiveAudioStrip (Concept B)", () => {
     });
 
     expect(saveMicIsolationPrefMock).toHaveBeenCalledWith("off");
+  });
+
+  test("renders authoritative live activeSystemName after failed Chrome switch rollback and unavailable state when null", async () => {
+    // HIGH 4 regression test:
+    // Start recording on `app:system`, attempt switch to Chrome that fails and rolls back to
+    // `app:system` (even if `selectedDevices.systemDevice` held a stale `app:chrome` selection).
+    // LiveAudioStrip MUST display "All computer audio (recommended)" / "All audio" (NEVER "Chrome")!
+    recordingState.activeSystemName = "app:system";
+    recordingState.systemUnavailable = false;
+    selectedDevices.systemDevice = "app:chrome (output)";
+
+    switchAudioDevicesMock.mockImplementationOnce(async () => {
+      // Simulate backend rollback emitting `system-device-changed` with `"app:system"` on failure.
+      recordingState.activeSystemName = "app:system";
+      recordingState.systemUnavailable = false;
+
+      return null;
+    });
+
+    await act(async () => {
+      renderer = create(<LiveAudioStrip isRecording isPaused={false} />);
+    });
+
+    await act(async () => {
+      popoverOnOpenChange?.(true);
+    });
+
+    const content = renderer!.root.findByProps({
+      "data-testid": "popover-content",
+    });
+
+    const chromeBtn = content
+      .findAllByType("button")
+      .find((b) => textOf(b).includes("Google Chrome app audio"));
+
+    expect(chromeBtn).toBeDefined();
+
+    await act(async () => {
+      await chromeBtn!.props.onClick();
+    });
+
+    await act(async () => {
+      renderer!.update(<LiveAudioStrip isRecording isPaused={false} />);
+    });
+
+    const trigger = renderer!.root.findByProps({
+      "data-testid": "popover-trigger",
+    });
+
+    expect(textOf(trigger)).toContain("All audio");
+    expect(textOf(trigger)).not.toContain("Chrome");
+
+    const systemSpan = trigger
+      .findAllByType("span")
+      .find((s) => String(s.props.title ?? "").startsWith("System audio:"));
+
+    expect(systemSpan?.props.title).toContain(
+      "All computer audio (recommended)"
+    );
+    expect(systemSpan?.props.title).not.toContain("Chrome");
+
+    const updatedContent = renderer!.root.findByProps({
+      "data-testid": "popover-content",
+    });
+
+    const allSystemBtn = updatedContent
+      .findAllByType("button")
+      .find((b) => textOf(b).includes("All computer audio (recommended)"));
+
+    const updatedChromeBtn = updatedContent
+      .findAllByType("button")
+      .find((b) => textOf(b).includes("Google Chrome app audio"));
+
+    expect(allSystemBtn?.props["aria-pressed"]).toBe(true);
+    expect(updatedChromeBtn?.props["aria-pressed"]).toBe(false);
+
+    // Now simulate system audio unavailable (`activeSystemName = null`, e.g. double failure / exhaustion).
+    recordingState.activeSystemName = null;
+    recordingState.systemUnavailable = true;
+
+    await act(async () => {
+      renderer!.update(<LiveAudioStrip isRecording isPaused={false} />);
+    });
+
+    expect(textOf(trigger)).toContain("No system audio");
+    expect(textOf(trigger)).not.toContain("Chrome");
+
+    const unavailableContent = renderer!.root.findByProps({
+      "data-testid": "popover-content",
+    });
+
+    expect(textOf(unavailableContent)).toContain("System audio unavailable");
+
+    const unavailableAllBtn = unavailableContent
+      .findAllByType("button")
+      .find((b) => textOf(b).includes("All computer audio (recommended)"));
+
+    const unavailableChromeBtn = unavailableContent
+      .findAllByType("button")
+      .find((b) => textOf(b).includes("Google Chrome app audio"));
+
+    expect(unavailableAllBtn?.props["aria-pressed"]).toBe(false);
+    expect(unavailableChromeBtn?.props["aria-pressed"]).toBe(false);
   });
 });

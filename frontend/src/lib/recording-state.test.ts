@@ -4,6 +4,7 @@ import type { RecordingState as BackendRecordingState } from "@/types/voice";
 
 import {
   applyRecordingStoppedEvent,
+  applySystemDeviceChangedEvent,
   formatElapsedDuration,
   INITIAL_RECORDING_STATE,
   reconcileRecordingStateFromBackend,
@@ -14,6 +15,7 @@ import {
 const IDLE_BACKEND: BackendRecordingState = {
   active_duration: null,
   active_mic_name: null,
+  active_system_name: null,
   is_active: false,
   is_paused: false,
   is_recording: false,
@@ -156,6 +158,56 @@ describe("reconcileRecordingStateFromBackend", () => {
     expect(next).toBe(stoppingPrev);
     expect(next.status).toBe(RecordingStatus.STOPPING);
     expect(next.meetingId).toBe("meeting-ending-1");
+  });
+
+  test("reconciles authoritative active_system_name, live system-device-changed rollbacks, and unavailable state", () => {
+    const liveBackend: BackendRecordingState = {
+      active_duration: 12,
+      active_mic_name: "Jabra",
+      active_system_name: "app:system",
+      is_active: true,
+      is_paused: false,
+      is_recording: true,
+      is_stopping: false,
+      meeting_id: "meeting-sys-1",
+      recording_duration: 12,
+    };
+
+    const live = reconcileRecordingStateFromBackend(
+      INITIAL_RECORDING_STATE,
+      liveBackend
+    );
+
+    expect(live.activeSystemName).toBe("app:system");
+    expect(live.systemUnavailable).toBe(false);
+
+    const switchedToChrome = applySystemDeviceChangedEvent(live, {
+      device_name: "app:chrome",
+    });
+
+    expect(switchedToChrome.activeSystemName).toBe("app:chrome");
+    expect(switchedToChrome.systemUnavailable).toBe(false);
+
+    const rolledBack = applySystemDeviceChangedEvent(switchedToChrome, {
+      device_name: "app:system",
+    });
+
+    expect(rolledBack.activeSystemName).toBe("app:system");
+    expect(rolledBack.systemUnavailable).toBe(false);
+
+    const unavailable = applySystemDeviceChangedEvent(rolledBack, {
+      device_name: null,
+    });
+
+    expect(unavailable.activeSystemName).toBeNull();
+    expect(unavailable.systemUnavailable).toBe(true);
+
+    const stopped = applyRecordingStoppedEvent(unavailable, {
+      meeting_id: "meeting-sys-1",
+    });
+
+    expect(stopped.activeSystemName).toBeNull();
+    expect(stopped.systemUnavailable).toBe(false);
   });
 });
 

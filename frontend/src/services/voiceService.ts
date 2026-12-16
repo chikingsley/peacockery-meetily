@@ -51,6 +51,7 @@ import type {
   StartRecordingResult,
   StopRecordingResult,
   SummaryTemplate,
+  SystemDeviceChangedEvent,
   TranscriptInterim,
   TranscriptSearchResult,
   TranscriptSourceQuery,
@@ -137,6 +138,14 @@ export const voiceService = {
     invoke<RecordingPreferences>("get_recording_preferences"),
   setRecordingPreferences: (preferences: RecordingPreferences) =>
     invoke<void>("set_recording_preferences", { preferences }),
+  setPreferredAudioDevices: (
+    preferredMicDevice: string | null,
+    preferredSystemDevice: string | null
+  ) =>
+    invoke<RecordingPreferences>("set_preferred_audio_devices", {
+      preferredMicDevice,
+      preferredSystemDevice,
+    }),
   getDefaultRecordingsFolderPath: () =>
     invoke<string>("get_default_recordings_folder_path"),
   openRecordingsFolder: () => invoke<void>("open_recordings_folder"),
@@ -381,6 +390,8 @@ export const voiceService = {
     on("final-transcript-status", cb),
   onMicDeviceSwitched: (cb: (p: MicDeviceSwitchedEvent) => void) =>
     on("mic-device-switched", cb),
+  onSystemDeviceChanged: (cb: (p: SystemDeviceChangedEvent) => void) =>
+    on("system-device-changed", cb),
   onMicIsolationChanged: (cb: (p: MicIsolationState) => void) =>
     on("mic-isolation-changed", cb),
   onMicUnavailable: (cb: () => void) => on<null>("mic-unavailable", () => cb()),

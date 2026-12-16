@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   TriangleAlert,
   Volume2,
+  VolumeX,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -42,6 +43,8 @@ import {
   selectionLabel,
   shortHardwareName,
   systemDevices as systemsOf,
+  systemSourceLabel,
+  systemSourceSelection,
 } from "@/lib/audio-devices";
 import { errorMessage, voiceService } from "@/services/voiceService";
 import { ALL_SYSTEM_DEVICE, CHROME_APP_DEVICE } from "@/types/voice";
@@ -305,6 +308,7 @@ function VoiceIsolationPopoverRow({
 
 function AudioSourcesPopoverBody({
   activeMicName,
+  activeSystemName,
   devices,
   isRecording,
   isolationBusy,
@@ -319,6 +323,7 @@ function AudioSourcesPopoverBody({
   refreshing,
   selectedDevices,
   switching,
+  systemError,
   systemSilentSeconds,
   systemWarning,
   onRefresh,
@@ -329,6 +334,7 @@ function AudioSourcesPopoverBody({
   onToggleLiveIsolation,
 }: {
   activeMicName: string | null;
+  activeSystemName: string | null | undefined;
   devices: AudioDevice[];
   isRecording: boolean;
   isolationBusy: boolean;
@@ -343,6 +349,7 @@ function AudioSourcesPopoverBody({
   refreshing: boolean;
   selectedDevices: SelectedDevices;
   switching: boolean;
+  systemError: boolean;
   systemSilentSeconds: number;
   systemWarning: boolean;
   onRefresh: () => void;
@@ -375,12 +382,21 @@ function AudioSourcesPopoverBody({
     (d) => d.name === CHROME_APP_DEVICE
   );
 
+  const effectiveSystemSelection = isRecording
+    ? systemError
+      ? null
+      : activeSystemName === undefined
+        ? selectedDevices.systemDevice
+        : systemSourceSelection(activeSystemName)
+    : selectedDevices.systemDevice;
+
   const isAllSystemSelected =
-    selectedDevices.systemDevice === null ||
-    selectedDevices.systemDevice === ALL_SYSTEM_SELECTION;
+    !systemError &&
+    (effectiveSystemSelection === null ||
+      effectiveSystemSelection === ALL_SYSTEM_SELECTION);
 
   const isChromeSelected =
-    selectedDevices.systemDevice === CHROME_APP_SELECTION;
+    !systemError && effectiveSystemSelection === CHROME_APP_SELECTION;
 
   const micMissing =
     selectedDevices.micDevice !== null &&
@@ -388,10 +404,11 @@ function AudioSourcesPopoverBody({
     !inputDevices.some((d) => deviceValue(d) === selectedDevices.micDevice);
 
   const systemMissing =
-    selectedDevices.systemDevice !== null &&
+    !systemError &&
+    effectiveSystemSelection !== null &&
     !isAllSystemSelected &&
     devices.length > 0 &&
-    !outputDevices.some((d) => deviceValue(d) === selectedDevices.systemDevice);
+    !outputDevices.some((d) => deviceValue(d) === effectiveSystemSelection);
 
   return (
     <div className="space-y-3">
@@ -437,6 +454,18 @@ function AudioSourcesPopoverBody({
           <span>
             No microphone connected. Meetily will reconnect automatically, or
             pick a mic below.
+          </span>
+        </div>
+      )}
+
+      {systemError && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-xs text-destructive"
+        >
+          <VolumeX className="mt-0.5 size-3.5 shrink-0" />
+          <span>
+            System audio unavailable. Pick a source below to reconnect.
           </span>
         </div>
       )}
@@ -548,19 +577,19 @@ function AudioSourcesPopoverBody({
                 <DeviceOptionRow
                   key={value}
                   label={deviceLabel(device)}
-                  selected={selectedDevices.systemDevice === value}
+                  selected={!systemError && effectiveSystemSelection === value}
                   disabled={switching}
                   onSelect={() => onSelectSystem(value)}
                 />
               );
             })}
-          {systemMissing && selectedDevices.systemDevice && (
+          {systemMissing && effectiveSystemSelection && (
             <DeviceOptionRow
-              label={selectionLabel(selectedDevices.systemDevice, devices)}
+              label={selectionLabel(effectiveSystemSelection, devices)}
               detail="Not connected · using default"
               selected
               disabled={switching}
-              onSelect={() => onSelectSystem(selectedDevices.systemDevice)}
+              onSelect={() => onSelectSystem(effectiveSystemSelection)}
             />
           )}
           {endpointOutputs.length > 0 && (
@@ -575,7 +604,9 @@ function AudioSourcesPopoverBody({
                   <DeviceOptionRow
                     key={value}
                     label={deviceLabel(device)}
-                    selected={selectedDevices.systemDevice === value}
+                    selected={
+                      !systemError && effectiveSystemSelection === value
+                    }
                     disabled={switching}
                     onSelect={() => onSelectSystem(value)}
                   />
@@ -587,6 +618,91 @@ function AudioSourcesPopoverBody({
       </div>
     </div>
   );
+}
+
+function resolveLiveAudioDisplay({
+  activeMicName,
+  activeSystemName,
+  devices,
+  isPaused,
+  isRecording,
+  micIsolationActive,
+  micUnavailable,
+  selectedDevices,
+  systemSilentSeconds,
+  systemUnavailable,
+}: {
+  activeMicName: string | null;
+  activeSystemName: string | null | undefined;
+  devices: AudioDevice[];
+  isPaused: boolean;
+  isRecording: boolean;
+  micIsolationActive: boolean;
+  micUnavailable: boolean;
+  selectedDevices: SelectedDevices;
+  systemSilentSeconds: number;
+  systemUnavailable: boolean;
+}) {
+  const systemError =
+    isRecording && (systemUnavailable || activeSystemName === null);
+
+  const systemWarning =
+    isRecording && !isPaused && !systemError && systemSilentSeconds > 0;
+
+  const micError = isRecording && micUnavailable;
+
+  const micLabel = micError
+    ? "No mic"
+    : compactDeviceLabel(
+        selectedDevices.micDevice,
+        devices,
+        "mic",
+        activeMicName
+      );
+
+  const hasLiveSystem = isRecording && activeSystemName !== undefined;
+
+  const systemLabel = systemError
+    ? "No system audio"
+    : compactDeviceLabel(
+        hasLiveSystem ? null : selectedDevices.systemDevice,
+        devices,
+        "system",
+        hasLiveSystem ? activeSystemName : null
+      );
+
+  const micIsolationSuffix = isRecording
+    ? micIsolationActive
+      ? " · Voice isolation on"
+      : " · Open room"
+    : "";
+
+  const micTooltip = micError
+    ? "No microphone connected — click to choose a mic"
+    : `Microphone: ${activeMicName ?? selectionLabel(selectedDevices.micDevice, devices)}${micIsolationSuffix} — click to switch`;
+
+  const effectiveSystemFullLabel = systemError
+    ? "System audio unavailable"
+    : systemSourceLabel(
+        hasLiveSystem ? activeSystemName : selectedDevices.systemDevice,
+        devices
+      );
+
+  const systemTooltip = systemError
+    ? "System audio unavailable — click to switch"
+    : systemWarning
+      ? `No system audio for ${systemSilentSeconds}s (${effectiveSystemFullLabel}) — click to switch`
+      : `System audio: ${effectiveSystemFullLabel} — click to switch`;
+
+  return {
+    micError,
+    micLabel,
+    micTooltip,
+    systemError,
+    systemLabel,
+    systemTooltip,
+    systemWarning,
+  };
 }
 
 /**
@@ -607,10 +723,12 @@ export function LiveAudioStrip({
 
   const {
     activeMicName,
+    activeSystemName,
     micIsolationActive,
     micIsolationExpectedActive,
     micIsolationOverride,
     micUnavailable,
+    systemUnavailable,
   } = useRecordingState();
 
   const { switchAudioDevices, switching } = useSwitchAudioDevices();
@@ -712,23 +830,26 @@ export function LiveAudioStrip({
 
   useAudioLevelsCallback(isRecording && !isPaused, handleLevels, clearMeters);
 
-  const systemWarning = isRecording && !isPaused && systemSilentSeconds > 0;
-  const micError = isRecording && micUnavailable;
-
-  const micLabel = micError
-    ? "No mic"
-    : compactDeviceLabel(
-        selectedDevices.micDevice,
-        devices,
-        "mic",
-        activeMicName
-      );
-
-  const systemLabel = compactDeviceLabel(
-    selectedDevices.systemDevice,
+  const {
+    micError,
+    micLabel,
+    micTooltip,
+    systemError,
+    systemLabel,
+    systemTooltip,
+    systemWarning,
+  } = resolveLiveAudioDisplay({
+    activeMicName,
+    activeSystemName,
     devices,
-    "system"
-  );
+    isPaused,
+    isRecording,
+    micIsolationActive,
+    micUnavailable,
+    selectedDevices,
+    systemSilentSeconds,
+    systemUnavailable,
+  });
 
   const handleToggleLiveIsolation = useCallback(async (enabled: boolean) => {
     setIsolationBusy(true);
@@ -775,20 +896,6 @@ export function LiveAudioStrip({
     [saveMicIsolationPref]
   );
 
-  const micTooltip = micError
-    ? "No microphone connected — click to choose a mic"
-    : `Microphone: ${activeMicName ?? selectionLabel(selectedDevices.micDevice, devices)}${
-        isRecording
-          ? micIsolationActive
-            ? " · Voice isolation on"
-            : " · Open room"
-          : ""
-      } — click to switch`;
-
-  const systemTooltip = systemWarning
-    ? `No system audio for ${systemSilentSeconds}s (${selectionLabel(selectedDevices.systemDevice, devices)}) — click to switch`
-    : `System audio: ${selectedDevices.systemDevice ? selectionLabel(selectedDevices.systemDevice, devices) : "All computer audio (recommended)"} — click to switch`;
-
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
@@ -834,13 +941,17 @@ export function LiveAudioStrip({
           <span
             title={systemTooltip}
             className={`flex h-full w-36 flex-col justify-between px-2.5 py-1.5 transition-colors ${
-              systemWarning
-                ? "bg-warning/10 text-warning"
-                : "hover:bg-accent/50"
+              systemError
+                ? "bg-destructive/10 text-destructive"
+                : systemWarning
+                  ? "bg-warning/10 text-warning"
+                  : "hover:bg-accent/50"
             }`}
           >
             <span className="flex items-center gap-1.5">
-              {systemWarning ? (
+              {systemError ? (
+                <VolumeX className="size-3.5 shrink-0" />
+              ) : systemWarning ? (
                 <TriangleAlert className="size-3.5 shrink-0" />
               ) : (
                 <Volume2 className="size-3.5 shrink-0 text-muted-foreground" />
@@ -862,6 +973,7 @@ export function LiveAudioStrip({
       <PopoverContent side="top" align="start" className="w-80">
         <AudioSourcesPopoverBody
           activeMicName={activeMicName}
+          activeSystemName={activeSystemName}
           devices={devices}
           isRecording={isRecording}
           isolationBusy={isolationBusy}
@@ -876,13 +988,19 @@ export function LiveAudioStrip({
           refreshing={refreshing}
           selectedDevices={selectedDevices}
           switching={switching}
+          systemError={systemError}
           systemSilentSeconds={systemSilentSeconds}
           systemWarning={systemWarning}
           onRefresh={() => void fetchDevices()}
           onResetAutoIsolation={() => void handleResetAutoIsolation()}
           onSelectIsolationPref={(pref) => void handleSelectIsolationPref(pref)}
           onSelectMic={(micDevice) => {
-            void switchAudioDevices({ ...selectedDevices, micDevice }, devices);
+            const systemDevice =
+              isRecording && activeSystemName
+                ? systemSourceSelection(activeSystemName)
+                : selectedDevices.systemDevice;
+
+            void switchAudioDevices({ micDevice, systemDevice }, devices);
           }}
           onSelectSystem={(systemDevice) => {
             void switchAudioDevices(

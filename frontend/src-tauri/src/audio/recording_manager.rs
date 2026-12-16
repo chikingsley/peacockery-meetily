@@ -287,6 +287,10 @@ impl RecordingManager {
         self.state.is_recording()
     }
 
+    pub fn is_stopping(&self) -> bool {
+        self.state.is_stopping()
+    }
+
     pub fn pause_recording(&self) -> Result<()> {
         self.state.pause_recording()?;
         self.stream_manager.flush_active_tails_for_pause();
@@ -363,6 +367,17 @@ impl RecordingManager {
         self.active_system_source.clone()
     }
 
+    /// Canonical live system audio identifier (`"app:system"`, `"app:chrome"`, or endpoint name)
+    /// when a system stream is currently active, or `None` when unavailable.
+    pub fn active_system_name(&self) -> Option<String> {
+        if !self.has_system() {
+            return None;
+        }
+        self.active_system_source
+            .as_ref()
+            .map(SystemSource::device_name)
+    }
+
     pub fn desired_system_source(&self) -> Option<SystemSource> {
         self.desired_system_source.clone()
     }
@@ -401,6 +416,14 @@ impl RecordingManager {
         if self.system_recovery_token == Some(expected) {
             self.system_recovery_token = None;
         }
+    }
+
+    /// Cancels any pending automatic microphone or system recovery ownership tokens (invoked
+    /// before awaiting `LIFECYCLE_LOCK` during Stop or Discard so in-flight recoveries abort
+    /// cleanly instead of installing replacement streams).
+    pub fn cancel_pending_recoveries(&mut self) {
+        self.mic_recovery_token = None;
+        self.system_recovery_token = None;
     }
 
     pub fn recording_mode(&self) -> RecordingMode {
@@ -545,7 +568,7 @@ impl RecordingManager {
         self.device_monitor.notify_mic_swapped(
             Some(device.name.clone()),
             Some(generation),
-            follow_default,
+            self.follow_default_mic,
         );
     }
 
@@ -558,7 +581,7 @@ impl RecordingManager {
         self.state.set_active_mic_is_headset(false);
         self.mic_recovery_token = None;
         self.device_monitor
-            .notify_mic_swapped(None, None, follow_default);
+            .notify_mic_swapped(None, None, self.follow_default_mic);
     }
 
     /// Take the system stream out for recovery outside `RECORDING_MANAGER`.

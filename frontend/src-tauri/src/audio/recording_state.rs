@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Device type for audio chunks
 #[derive(Debug, Clone, PartialEq)]
@@ -127,9 +127,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Shared state of one recording session (capture callbacks, pipeline, commands).
-#[derive(Default)]
 pub struct RecordingState {
     is_recording: AtomicBool,
+    /// True once `begin_stopping_save()` or `begin_discarding()` begins (including before
+    /// `LIFECYCLE_LOCK` is acquired) so in-flight recoveries abort without installing streams.
+    is_stopping: AtomicBool,
     /// True while new capture callbacks are allowed to enter capture resamplers and the pipeline.
     /// Cleared immediately by `begin_stopping_save()` and `begin_discarding()` so teardown stalls
     /// on one stream can never admit post-stop audio from another stream.
@@ -154,6 +156,12 @@ pub struct RecordingState {
     recording_start: Mutex<Option<Instant>>,
     pause_start: Mutex<Option<Instant>>,
     total_pause_duration: Mutex<Duration>,
+    /// Active recording duration frozen at the instant `begin_stopping_save()` is invoked so
+    /// waiting behind a slow recovery open never inflates the saved duration.
+    frozen_stop_duration: Mutex<Option<f64>>,
+    /// Broadcast shutdown signal for background recovery tasks (which hold clones of their own
+    /// error senders and therefore cannot rely on channel closure alone to exit on teardown).
+    shutdown_tx: watch::Sender<bool>,
     /// Live lock-free toggle for close-mic voice isolation on the active microphone processor.
     mic_isolation: Arc<AtomicBool>,
     /// True when the active microphone looks like a personal headset (paired with `mic_isolation`
@@ -166,6 +174,38 @@ pub struct RecordingState {
     /// Monotonic per-source stream generation counters assigned when capture streams open.
     mic_generation: AtomicU64,
     system_generation: AtomicU64,
+}
+
+impl Default for RecordingState {
+    fn default() -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            is_recording: AtomicBool::new(false),
+            is_stopping: AtomicBool::new(false),
+            admitting_capture: AtomicBool::new(false),
+            is_discarding: AtomicBool::new(false),
+            capture_epoch: AtomicU32::new(0),
+            active_capture_epoch: Arc::new(AtomicU32::new(0)),
+            mic_gap_ms: AtomicU64::new(0),
+            system_expected: AtomicBool::new(false),
+            last_system_packet: Mutex::new(None),
+            is_paused: AtomicBool::new(false),
+            audio_sender: Mutex::new(None),
+            error_count: AtomicU32::new(0),
+            recoverable_error_count: AtomicU32::new(0),
+            error_callback: Mutex::new(None),
+            recording_start: Mutex::new(None),
+            pause_start: Mutex::new(None),
+            total_pause_duration: Mutex::new(Duration::ZERO),
+            frozen_stop_duration: Mutex::new(None),
+            shutdown_tx,
+            mic_isolation: Arc::new(AtomicBool::new(false)),
+            active_mic_is_headset: Arc::new(AtomicBool::new(false)),
+            aec_dsp_reset: Arc::new(AtomicBool::new(false)),
+            mic_generation: AtomicU64::new(0),
+            system_generation: AtomicU64::new(0),
+        }
+    }
 }
 
 impl RecordingState {
@@ -225,7 +265,27 @@ impl RecordingState {
         }
     }
 
+    /// Subscribe to session teardown shutdown notifications (transitions to `true` on stop,
+    /// discard, or cleanup so background recovery tasks exit immediately).
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    fn signal_shutdown(&self) {
+        self.shutdown_tx.send_if_modified(|stopped| {
+            if !*stopped {
+                *stopped = true;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     pub fn start_recording(&self) -> Result<()> {
+        let _ = self.shutdown_tx.send(false);
+        *lock(&self.frozen_stop_duration) = None;
+        self.is_stopping.store(false, Ordering::SeqCst);
         self.is_discarding.store(false, Ordering::SeqCst);
         self.is_recording.store(true, Ordering::SeqCst);
         self.admitting_capture.store(true, Ordering::SeqCst);
@@ -237,23 +297,35 @@ impl RecordingState {
         Ok(())
     }
 
-    /// Freeze ALL new capture callback admission across both mic and system simultaneously while
-    /// keeping `audio_sender` open solely for already-admitted pre-stop active-epoch tail flushes.
+    /// Freeze ALL new capture callback admission across both mic and system simultaneously,
+    /// snapshot the active recording duration at the exact Stop instant, and signal background
+    /// recovery tasks to shut down — while keeping `audio_sender` open solely for already-admitted
+    /// pre-stop active-epoch tail flushes.
     pub fn begin_stopping_save(&self) {
+        {
+            let mut frozen = lock(&self.frozen_stop_duration);
+            if frozen.is_none() {
+                *frozen = self.compute_active_recording_duration();
+            }
+        }
+        self.is_stopping.store(true, Ordering::SeqCst);
         self.admitting_capture.store(false, Ordering::SeqCst);
         self.active_capture_epoch.store(0, Ordering::SeqCst);
+        self.signal_shutdown();
     }
 
-    /// Mark the session as discarding, freeze new capture admission, and immediately close
-    /// `audio_sender` so teardown flushes zero samples.
+    /// Mark the session as discarding, freeze new capture admission, signal background recovery
+    /// shutdown, and immediately close `audio_sender` so teardown flushes zero samples.
     pub fn begin_discarding(&self) {
+        self.is_stopping.store(true, Ordering::SeqCst);
         self.is_discarding.store(true, Ordering::SeqCst);
         self.admitting_capture.store(false, Ordering::SeqCst);
         self.active_capture_epoch.store(0, Ordering::SeqCst);
         self.stop_recording();
     }
 
-    /// Stop accepting audio and close the pipeline channel (the pipeline then drains).
+    /// Stop accepting audio, signal recovery shutdown, and close the pipeline channel (the
+    /// pipeline then drains).
     pub fn stop_recording(&self) {
         self.admitting_capture.store(false, Ordering::SeqCst);
         self.is_recording.store(false, Ordering::SeqCst);
@@ -261,10 +333,11 @@ impl RecordingState {
         self.active_capture_epoch.store(0, Ordering::SeqCst);
         *lock(&self.pause_start) = None;
         *lock(&self.audio_sender) = None;
+        self.signal_shutdown();
     }
 
     pub fn pause_recording(&self) -> Result<()> {
-        if !self.is_recording() {
+        if !self.is_recording() || self.is_stopping() || self.is_discarding() {
             return Err(anyhow::anyhow!("Cannot pause when not recording"));
         }
         if self.is_paused() {
@@ -278,7 +351,7 @@ impl RecordingState {
     }
 
     pub fn resume_recording(&self) -> Result<()> {
-        if !self.is_recording() {
+        if !self.is_recording() || self.is_stopping() || self.is_discarding() {
             return Err(anyhow::anyhow!("Cannot resume when not recording"));
         }
         if !self.is_paused() {
@@ -304,18 +377,26 @@ impl RecordingState {
         self.is_recording.load(Ordering::SeqCst)
     }
 
+    pub fn is_stopping(&self) -> bool {
+        self.is_stopping.load(Ordering::SeqCst)
+    }
+
     pub fn is_paused(&self) -> bool {
         self.is_paused.load(Ordering::SeqCst)
     }
 
     pub fn is_active(&self) -> bool {
-        self.is_recording() && !self.is_paused()
+        self.is_recording() && !self.is_paused() && !self.is_stopping() && !self.is_discarding()
     }
 
     /// True only while recording is active (not paused, not stopping, not discarding) and new
     /// capture callbacks may admit audio into capture resamplers and the pipeline.
     pub fn is_admitting_capture(&self) -> bool {
-        self.is_recording() && !self.is_paused() && self.admitting_capture.load(Ordering::SeqCst)
+        self.is_recording()
+            && !self.is_paused()
+            && !self.is_stopping()
+            && !self.is_discarding()
+            && self.admitting_capture.load(Ordering::SeqCst)
     }
 
     pub fn is_discarding(&self) -> bool {
@@ -448,11 +529,22 @@ impl RecordingState {
         lock(&self.recording_start).map(|start| start.elapsed().as_secs_f64())
     }
 
-    /// Recorded time excluding pauses.
-    pub fn get_active_recording_duration(&self) -> Option<f64> {
+    fn compute_active_recording_duration(&self) -> Option<f64> {
         let start = (*lock(&self.recording_start))?;
         let current_pause = self.get_current_pause_duration().unwrap_or(0.0);
-        Some(start.elapsed().as_secs_f64() - self.get_total_pause_duration() - current_pause)
+        Some(
+            (start.elapsed().as_secs_f64() - self.get_total_pause_duration() - current_pause)
+                .max(0.0),
+        )
+    }
+
+    /// Recorded time excluding pauses (frozen at the exact `begin_stopping_save()` instant once
+    /// Stop begins so waiting behind an in-flight recovery open never inflates saved duration).
+    pub fn get_active_recording_duration(&self) -> Option<f64> {
+        if let Some(frozen) = *lock(&self.frozen_stop_duration) {
+            return Some(frozen);
+        }
+        self.compute_active_recording_duration()
     }
 
     pub fn get_total_pause_duration(&self) -> f64 {
@@ -470,7 +562,9 @@ impl RecordingState {
     /// Reset everything (end of session).
     pub fn cleanup(&self) {
         self.stop_recording();
+        self.is_stopping.store(false, Ordering::SeqCst);
         self.is_discarding.store(false, Ordering::SeqCst);
+        *lock(&self.frozen_stop_duration) = None;
         *lock(&self.error_callback) = None;
         *lock(&self.recording_start) = None;
         *lock(&self.total_pause_duration) = Duration::ZERO;

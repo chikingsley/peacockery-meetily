@@ -30,6 +30,7 @@ import { CHROME_APP_SELECTION } from "@/lib/audio-devices";
 import { byChannel } from "@/lib/live-transcript";
 import { calendarTimeLeft } from "@/lib/recording-context";
 import { voiceService } from "@/services/voiceService";
+import { CHROME_APP_DEVICE } from "@/types/voice";
 
 import { LiveTranscriptView } from "./LiveTranscriptView";
 
@@ -41,6 +42,7 @@ type LiveTab = "transcript" | "prep";
 /** Isolated alert so 10 Hz audio-level ticks never re-render TranscriptPanel or LiveTranscriptView. */
 function SystemSilenceAlert({ active }: { active: boolean }) {
   const silentSeconds = useSystemSilenceSeconds(active);
+  const { activeSystemName, isRecording } = useRecordingState();
   const { selectedDevices } = useConfig();
   const { switchAudioDevices, switching } = useSwitchAudioDevices();
 
@@ -48,7 +50,9 @@ function SystemSilenceAlert({ active }: { active: boolean }) {
     return null;
   }
 
-  const onChrome = selectedDevices.systemDevice === CHROME_APP_SELECTION;
+  const onChrome = isRecording
+    ? activeSystemName === CHROME_APP_DEVICE
+    : selectedDevices.systemDevice === CHROME_APP_SELECTION;
 
   const switchToChrome = async () => {
     const devices = await voiceService.getAudioDevices().catch(() => []);
