@@ -73,9 +73,9 @@ function SuggestionChips({
   const normalizedSelected = selectedName.trim().toLowerCase();
 
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 space-y-1.5">
       <p className="text-xs font-medium text-muted-foreground">{label}</p>
-      <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto py-0.5">
+      <div className="flex max-h-40 min-w-0 flex-wrap gap-1.5 overflow-x-hidden overflow-y-auto py-0.5">
         {items.map((item) => {
           const isSelected =
             normalizedSelected === item.name.trim().toLowerCase();
@@ -94,12 +94,14 @@ function SuggestionChips({
                   ? `${item.subtitle} (click to prefill, double-click to apply)`
                   : "Click to prefill, double-click to apply"
               }
-              className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors ${chipClassName(item, isSelected)}`}
+              className={`inline-flex max-w-full items-center rounded-full border px-2.5 py-0.5 text-xs transition-colors ${chipClassName(item, isSelected)}`}
             >
-              <span>{item.name}</span>
-              {showYou && <span className="ml-1 text-xs opacity-70">You</span>}
+              <span className="truncate">{item.name}</span>
+              {showYou && (
+                <span className="ml-1 shrink-0 text-xs opacity-70">You</span>
+              )}
               {item.badge && (
-                <span className="ml-1.5 rounded bg-info/15 px-1 py-px text-xs font-medium text-info">
+                <span className="ml-1.5 shrink-0 rounded bg-info/15 px-1 py-px text-xs font-medium text-info">
                   {item.badge}
                 </span>
               )}
@@ -158,14 +160,14 @@ function SuggestionRows({
   const normalizedSelected = selectedName.trim().toLowerCase();
 
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 space-y-1.5">
       <div className="flex items-center justify-between">
         <p className="text-xs font-medium text-muted-foreground">{label}</p>
         <span className="text-xs text-muted-foreground tabular-nums">
           {items.length}
         </span>
       </div>
-      <div className="max-h-44 divide-y overflow-y-auto rounded-md border">
+      <div className="max-h-44 min-w-0 divide-y overflow-x-hidden overflow-y-auto rounded-md border">
         {items.map((item, idx) => {
           const isSelected = item.contact
             ? isMatchingContact(item.contact, selectedContact)
@@ -184,7 +186,7 @@ function SuggestionRows({
               onClick={() => onPick(item)}
               onDoubleClick={() => onCommit(item)}
               title="Click to prefill, double-click to apply"
-              className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors ${
+              className={`flex w-full min-w-0 items-center justify-between gap-2 overflow-hidden px-2.5 py-1.5 text-left text-xs transition-colors ${
                 isSelected
                   ? "bg-info/15 font-medium text-foreground"
                   : "text-foreground hover:bg-muted/40"
@@ -399,7 +401,7 @@ export function SpeakerRenameDialog({
           </DialogDescription>
         </DialogHeader>
         <form
-          className="space-y-3"
+          className="min-w-0 space-y-3"
           onSubmit={(e) => {
             e.preventDefault();
             void submit(name);
@@ -423,7 +425,7 @@ export function SpeakerRenameDialog({
             placeholder="Type a name or filter speakers and contacts..."
             aria-label="Speaker name"
           />
-          <div className="max-h-[55vh] space-y-3 overflow-y-auto pr-1">
+          <div className="max-h-[55vh] min-w-0 space-y-3 overflow-x-hidden overflow-y-auto pr-1">
             <SuggestionChips
               label={peopleHeading}
               items={filtered.people}
