@@ -96,6 +96,7 @@ export interface LiveRecordingState {
   isStopping: boolean;
   meetingId: string | null;
   meetingTitle: string;
+  startedAt: string | null;
   audioPath: string | null;
   recordingSeconds: number;
   sessionStatus: LiveSessionStatus;
@@ -107,6 +108,7 @@ export interface LiveRecordingState {
   suggestions: SuggestedSpeakerMatch[];
   lastAutoNamedBanner: string | null;
   meetingParticipants: string[];
+  meetingParticipantEmails: string[];
   activeBriefKey: string | null;
 }
 
@@ -229,6 +231,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     isStopping: false,
     meetingId: null,
     meetingTitle: "",
+    startedAt: null,
     audioPath: null,
     recordingSeconds: 0,
     sessionStatus: "idle",
@@ -240,6 +243,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     suggestions: [],
     lastAutoNamedBanner: null,
     meetingParticipants: [],
+    meetingParticipantEmails: [],
     activeBriefKey: null,
   });
 
@@ -854,12 +858,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      const startedAt = new Date().toISOString();
       setRecording((prev) => ({
         isRecording: true,
         isPaused: false,
         isStopping: false,
         meetingId: started.meetingId,
         meetingTitle: title,
+        startedAt,
         audioPath: started.audioPath,
         recordingSeconds: 0,
         sessionStatus:
@@ -886,6 +892,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         suggestions: [],
         lastAutoNamedBanner: null,
         meetingParticipants: hints.participantNames,
+        meetingParticipantEmails: hints.participantEmails,
         activeBriefKey: activeEvent ? `event:${activeEvent.id}` : null,
       }));
     },
@@ -943,6 +950,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           isStopping: false,
           meetingId: null,
           meetingTitle: "",
+          startedAt: null,
           audioPath: null,
           recordingSeconds: 0,
           sessionStatus: "idle",
@@ -957,6 +965,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           suggestions: [],
           lastAutoNamedBanner: null,
           meetingParticipants: [],
+          meetingParticipantEmails: [],
           activeBriefKey: null,
         }));
       }
@@ -983,6 +992,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 isPaused: false,
                 meetingId: null,
                 meetingTitle: "",
+                startedAt: null,
                 audioPath: null,
                 recordingSeconds: 0,
                 sessionStatus: "idle" as const,
@@ -992,6 +1002,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 suggestions: [],
                 lastAutoNamedBanner: null,
                 meetingParticipants: [],
+                meetingParticipantEmails: [],
                 activeBriefKey: null,
               }),
           statusMessage: prev.statusMessage ?? opError ?? detail,
@@ -1041,6 +1052,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         isStopping: false,
         meetingId: null,
         meetingTitle: "",
+        startedAt: null,
         audioPath: null,
         recordingSeconds: 0,
         sessionStatus: "idle",
@@ -1055,6 +1067,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         suggestions: [],
         lastAutoNamedBanner: null,
         meetingParticipants: [],
+        meetingParticipantEmails: [],
         activeBriefKey: null,
       }));
     }

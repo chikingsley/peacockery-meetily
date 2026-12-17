@@ -8,6 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useCalendar } from "@/contexts/CalendarContext";
 import { useConfig } from "@/contexts/ConfigContext";
 import type { FinalTranscriptView } from "@/hooks/meeting-details/useFinalTranscript";
+import { useMeetingBrief } from "@/hooks/useMeetingBrief";
 import { useMeetingReview } from "@/hooks/useMeetingReview";
 import {
   buildVoiceAccountKey,
@@ -55,6 +56,27 @@ interface TranscriptPanelProps {
   onLoadMore: () => void;
 }
 
+interface AudioPathState {
+  audioSaving: boolean;
+  audioPath: string | null;
+}
+
+function resolveAudioPath(meeting: MeetingMetadata): AudioPathState {
+  const audioSaving = meeting.status !== "recording" && meeting.audio_saving;
+
+  const audioPath =
+    meeting.status === "recording" || audioSaving ? null : meeting.audio_path;
+
+  return { audioPath, audioSaving };
+}
+
+function resolvePrepNotes(brief: {
+  body: string;
+  saved: { notes: string } | null;
+}): string | null {
+  return brief.body || brief.saved?.notes || null;
+}
+
 export function TranscriptPanel({
   meeting,
   transcripts,
@@ -80,6 +102,13 @@ export function TranscriptPanel({
   const [playhead, setPlayhead] = useState<number | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
 
+  const effectiveBriefKey =
+    meeting.recording_context?.brief_key ?? review.brief_key ?? null;
+
+  const brief = useMeetingBrief(renaming ? effectiveBriefKey : null, {
+    showAttempts: false,
+  });
+
   const {
     directoryContacts,
     loading: loadingDirectory,
@@ -103,10 +132,7 @@ export function TranscriptPanel({
     [transcripts, playhead]
   );
 
-  const audioSaving = meeting.status !== "recording" && meeting.audio_saving;
-
-  const audioPath =
-    meeting.status === "recording" || audioSaving ? null : meeting.audio_path;
+  const { audioSaving, audioPath } = resolveAudioPath(meeting);
 
   const liveLabel = meeting.has_final
     ? "Live transcript"
@@ -115,9 +141,11 @@ export function TranscriptPanel({
         voiceModels ? [...voiceModels.live, ...voiceModels.final] : undefined
       );
 
+  const prepNotes = resolvePrepNotes(brief);
+
   const speakerSuggestions = useMemo(() => {
     const calendarEvents = calendarEventsForMeeting({
-      briefKey: meeting.recording_context?.brief_key ?? review.brief_key,
+      briefKey: effectiveBriefKey,
       calendarEvent:
         meeting.recording_context?.calendar_event ?? review.calendar_event,
       contactName: review.contact_name,
@@ -132,16 +160,19 @@ export function TranscriptPanel({
       directoryContacts,
       existingSpeakers: speakersOf(transcripts),
       meLabel: voiceSettings?.me_label,
+      meetingTitle: meeting.title,
+      prepNotes,
       selfEmail: snapshot?.account,
       themLabel: voiceSettings?.them_label,
       voiceprintSpeakers,
       voiceprintSuggestions: review.voiceprint_suggestions,
     });
   }, [
-    meeting.recording_context?.brief_key,
+    effectiveBriefKey,
     meeting.recording_context?.calendar_event,
     meeting.created_at,
-    review.brief_key,
+    meeting.title,
+    prepNotes,
     review.calendar_event,
     review.contact_name,
     review.voiceprint_suggestions,
@@ -269,6 +300,7 @@ export function TranscriptPanel({
 
       <SpeakerRenameDialog
         speaker={renaming}
+        themLabel={voiceSettings?.them_label}
         suggestions={speakerSuggestions}
         loadingDirectory={loadingDirectory || searchingContacts}
         onQueryChange={searchContacts}

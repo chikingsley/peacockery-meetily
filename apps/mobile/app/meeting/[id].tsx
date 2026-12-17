@@ -55,6 +55,10 @@ import {
   identifyMeetingSpeakers,
   type SuggestedSpeakerMatch,
 } from "../../src/services/voiceprints";
+import {
+  extractMeetingContextHints,
+  matchAgendaEventForMeeting,
+} from "../../src/services/workspace-sync";
 import { useApp } from "../../src/state/AppContext";
 import { useTheme } from "../../src/theme/tokens";
 
@@ -175,6 +179,24 @@ export default function MeetingDetailScreen() {
       .filter((s) => s.speaker === renameTarget)
       .map((s) => s.candidateName);
   }, [suggestions, renameTarget]);
+
+  const matchedAgendaEvent = useMemo(
+    () =>
+      meeting && workspace.agenda?.events?.length
+        ? matchAgendaEventForMeeting(meeting, workspace.agenda.events)
+        : null,
+    [meeting, workspace.agenda]
+  );
+
+  const matchedMeetingHints = useMemo(
+    () => extractMeetingContextHints(matchedAgendaEvent, settings.meLabel),
+    [matchedAgendaEvent, settings.meLabel]
+  );
+
+  const matchedPrepNotes = matchedAgendaEvent
+    ? workspace.briefsByKey[`event:${matchedAgendaEvent.id}`]?.notes?.trim() ||
+      null
+    : null;
 
   const handleSeekTo = async (seconds: number, autoPlay = true) => {
     if (!audioUri) return;
@@ -1089,7 +1111,12 @@ export default function MeetingDetailScreen() {
       <SpeakerRenameModal
         visible={renameTarget !== null}
         currentSpeaker={renameTarget}
+        meetingTitle={meeting?.title ?? null}
+        prepNotes={matchedPrepNotes}
         meetingSpeakers={meetingSpeakers}
+        meetingParticipants={matchedMeetingHints.participantNames}
+        meetingParticipantEmails={matchedMeetingHints.participantEmails}
+        selfEmail={workspace.agenda?.account ?? null}
         suggestedNames={suggestedForTarget}
         voiceprintSpeakers={voiceprints.speakers}
         workspaceContacts={workspace.contacts}

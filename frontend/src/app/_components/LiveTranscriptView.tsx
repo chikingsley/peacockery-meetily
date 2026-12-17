@@ -23,6 +23,8 @@ type MeetingReviewData = Awaited<ReturnType<typeof voiceService.meetingReview>>;
 
 interface LiveTranscriptViewProps {
   meetingId: string | null;
+  meetingTitle?: string | null;
+  prepNotes?: string | null;
   review: MeetingReviewData;
   refreshReview: () => Promise<void>;
   lines: LiveLine[];
@@ -70,6 +72,8 @@ const Line = memo(
 export const LiveTranscriptView = memo(
   ({
     meetingId,
+    meetingTitle,
+    prepNotes,
     review,
     refreshReview,
     lines,
@@ -137,6 +141,8 @@ export const LiveTranscriptView = memo(
           directoryContacts,
           existingSpeakers,
           meLabel: voiceSettings?.me_label,
+          meetingTitle,
+          prepNotes,
           selfEmail: snapshot?.account,
           themLabel: voiceSettings?.them_label,
           voiceprintSpeakers,
@@ -145,6 +151,8 @@ export const LiveTranscriptView = memo(
       [
         calendarEvents,
         directoryContacts,
+        meetingTitle,
+        prepNotes,
         review.contact_name,
         review.voiceprint_suggestions,
         renaming,
@@ -160,6 +168,7 @@ export const LiveTranscriptView = memo(
       <div>
         <SpeakerRenameDialog
           speaker={renaming}
+          themLabel={voiceSettings?.them_label}
           suggestions={speakerSuggestions}
           loadingDirectory={loadingDirectory || searchingContacts}
           onQueryChange={searchContacts}

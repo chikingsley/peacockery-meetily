@@ -15,6 +15,8 @@ import {
   type WorkspaceStatusResponse,
 } from "@peacockery-meetily/shared";
 
+import { rankSearchMatch } from "./search-rank";
+
 export interface WorkspaceSyncSnapshot {
   workspaceScope: string;
   agenda: WorkspaceAgendaResponse | null;
@@ -43,6 +45,7 @@ export interface MeetingContextHints {
   keyterms: string[];
   priorLabels: string[];
   participantNames: string[];
+  participantEmails: string[];
 }
 
 const TRAILING_PARENS_RE = /\s*[(\uFF08][^()\uFF08\uFF09]*[)\uFF09]\s*$/;
@@ -89,7 +92,12 @@ export function extractMeetingContextHints(
   meLabel?: string | null
 ): MeetingContextHints {
   if (!event) {
-    return { keyterms: [], priorLabels: [], participantNames: [] };
+    return {
+      keyterms: [],
+      priorLabels: [],
+      participantNames: [],
+      participantEmails: [],
+    };
   }
 
   const candidates = event.organizer
@@ -99,11 +107,22 @@ export function extractMeetingContextHints(
   const keyterms: string[] = [];
   const priorLabels: string[] = [];
   const participantNames: string[] = [];
+  const participantEmails: string[] = [];
   const seenKeyterms = new Set<string>();
   const seenPriors = new Set<string>();
   const seenParticipants = new Set<string>();
+  const seenEmails = new Set<string>();
 
   for (const person of candidates) {
+    const rawEmail = person.email?.trim();
+    if (rawEmail && rawEmail.includes("@")) {
+      const emailLow = rawEmail.toLowerCase();
+      if (!seenEmails.has(emailLow)) {
+        seenEmails.add(emailLow);
+        participantEmails.push(rawEmail);
+      }
+    }
+
     const cleaned = cleanAgendaPersonName(person.name);
     if (!cleaned) continue;
     const low = cleaned.toLowerCase();
@@ -128,7 +147,176 @@ export function extractMeetingContextHints(
     }
   }
 
-  return { keyterms, priorLabels, participantNames };
+  return { keyterms, priorLabels, participantNames, participantEmails };
+}
+
+const GENERIC_MEETING_TITLES = new Set([
+  "meeting",
+  "new recording",
+  "recording",
+  "untitled",
+]);
+const AUTO_GENERATED_MEETING_TITLE_RE =
+  /^(?:meeting\s+\d{4}-\d{2}-\d{2}|recording\b|untitled\b|new\s+recording\b)/i;
+const AGENDA_MATCH_LEAD_MS = 10 * 60_000;
+const AGENDA_TITLE_FALLBACK_WINDOW_MS = 6 * 3600_000;
+
+function normalizeTitleForMatch(raw: string | null | undefined): string {
+  return (raw ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function isPlaceholderMeetingTitle(normalizedTitle: string): boolean {
+  return (
+    normalizedTitle.length < 3 ||
+    GENERIC_MEETING_TITLES.has(normalizedTitle) ||
+    AUTO_GENERATED_MEETING_TITLE_RE.test(normalizedTitle)
+  );
+}
+
+function resolveAgendaReferenceTimeMs(
+  meeting: {
+    created_at?: string | null;
+    referenceTimeMs?: number | null;
+  },
+  options?: { referenceTimeMs?: number | null }
+): number {
+  if (meeting.created_at) {
+    const parsed = Date.parse(meeting.created_at);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  const explicit = options?.referenceTimeMs ?? meeting.referenceTimeMs;
+  if (typeof explicit === "number" && Number.isFinite(explicit)) {
+    return explicit;
+  }
+  return Number.NaN;
+}
+
+/**
+ * Derive the best matching calendar event for a meeting.
+ * Requires a valid recording timestamp (`meeting.created_at` or `options.referenceTimeMs`).
+ * Prefers events whose `[start - 10min, end]` window contains the reference timestamp
+ * (boosting title matches among overlapping events), falling back to an exact
+ * case-insensitive non-placeholder title match strictly within +/-6 hours.
+ */
+export function matchAgendaEventForMeeting(
+  meeting:
+    | {
+        title?: string | null;
+        created_at?: string | null;
+        referenceTimeMs?: number | null;
+      }
+    | null
+    | undefined,
+  events: readonly WorkspaceAgendaEvent[] | null | undefined,
+  options?: { referenceTimeMs?: number | null }
+): WorkspaceAgendaEvent | null {
+  if (!meeting || !events || events.length === 0) {
+    return null;
+  }
+
+  const referenceMs = resolveAgendaReferenceTimeMs(meeting, options);
+  if (!Number.isFinite(referenceMs)) {
+    return null;
+  }
+
+  const meetingTitleNorm = normalizeTitleForMatch(meeting.title);
+  const isPlaceholderTitle = isPlaceholderMeetingTitle(meetingTitleNorm);
+
+  const timeMatches: {
+    event: WorkspaceAgendaEvent;
+    titleScore: number;
+    startDelta: number;
+    duration: number;
+  }[] = [];
+
+  for (const ev of events) {
+    const startMs = Date.parse(ev.start);
+    const endMs = Date.parse(ev.end);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+    const effectiveEndMs = Math.max(startMs, endMs);
+    if (
+      referenceMs >= startMs - AGENDA_MATCH_LEAD_MS &&
+      referenceMs <= effectiveEndMs
+    ) {
+      const evTitleNorm = normalizeTitleForMatch(ev.title);
+      let titleScore = 0;
+      if (!isPlaceholderTitle && evTitleNorm) {
+        if (evTitleNorm === meetingTitleNorm) {
+          titleScore = 2;
+        } else if (
+          meetingTitleNorm.length >= 4 &&
+          evTitleNorm.length >= 4 &&
+          (evTitleNorm.includes(meetingTitleNorm) ||
+            meetingTitleNorm.includes(evTitleNorm))
+        ) {
+          titleScore = 1;
+        }
+      }
+      timeMatches.push({
+        event: ev,
+        titleScore,
+        startDelta: Math.abs(referenceMs - startMs),
+        duration: Math.max(0, effectiveEndMs - startMs),
+      });
+    }
+  }
+
+  if (timeMatches.length > 0) {
+    timeMatches.sort(
+      (a, b) =>
+        b.titleScore - a.titleScore ||
+        a.startDelta - b.startDelta ||
+        a.duration - b.duration
+    );
+    return timeMatches[0].event;
+  }
+
+  if (isPlaceholderTitle) {
+    return null;
+  }
+
+  const titleMatches: {
+    event: WorkspaceAgendaEvent;
+    windowDistance: number;
+    startDelta: number;
+    duration: number;
+  }[] = [];
+
+  for (const ev of events) {
+    if (normalizeTitleForMatch(ev.title) !== meetingTitleNorm) continue;
+    const startMs = Date.parse(ev.start);
+    const endMs = Date.parse(ev.end);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+    const effectiveEndMs = Math.max(startMs, endMs);
+    const windowDistance =
+      referenceMs < startMs
+        ? startMs - referenceMs
+        : referenceMs > effectiveEndMs
+          ? referenceMs - effectiveEndMs
+          : 0;
+    if (windowDistance <= AGENDA_TITLE_FALLBACK_WINDOW_MS) {
+      titleMatches.push({
+        event: ev,
+        windowDistance,
+        startDelta: Math.abs(referenceMs - startMs),
+        duration: Math.max(0, effectiveEndMs - startMs),
+      });
+    }
+  }
+
+  if (titleMatches.length === 0) {
+    return null;
+  }
+
+  titleMatches.sort(
+    (a, b) =>
+      a.windowDistance - b.windowDistance ||
+      a.startDelta - b.startDelta ||
+      a.duration - b.duration
+  );
+  return titleMatches[0].event;
 }
 
 /** Select active and upcoming meetings within [-2h, +48h], sorted chronologically. */
@@ -164,28 +352,22 @@ export function filterWorkspaceContacts(
       : [...contacts];
   }
 
-  const tokens = q.split(/\s+/).filter(Boolean);
   const scored: { contact: WorkspaceContact; rank: number }[] = [];
 
   for (const contact of contacts) {
-    const nameLow = contact.display_name.toLowerCase();
-    const companyLow = contact.company?.toLowerCase() ?? "";
-    const emailLow = contact.email?.toLowerCase() ?? "";
-    const phoneLow = contact.phone?.toLowerCase() ?? "";
-    const roleLow = contact.role?.toLowerCase() ?? "";
-    const haystack = `${nameLow} ${companyLow} ${emailLow} ${phoneLow} ${roleLow}`;
-
-    if (!tokens.every((tok) => haystack.includes(tok))) {
-      continue;
+    const rank = rankSearchMatch(
+      {
+        name: contact.display_name,
+        company: contact.company,
+        emails: contact.email ? [contact.email] : [],
+        phones: contact.phone ? [contact.phone] : [],
+        role: contact.role,
+      },
+      q
+    );
+    if (rank >= 0) {
+      scored.push({ contact, rank });
     }
-
-    let rank = 4;
-    if (nameLow === q) rank = 0;
-    else if (nameLow.startsWith(q)) rank = 1;
-    else if (nameLow.includes(q)) rank = 2;
-    else if (companyLow.includes(q) || roleLow.includes(q)) rank = 3;
-
-    scored.push({ contact, rank });
   }
 
   scored.sort(

@@ -201,6 +201,8 @@ export function TranscriptPanel() {
       <div className="mx-auto w-full max-w-[68ch] px-6 py-4 pb-24">
         <LiveTranscriptView
           meetingId={meetingId}
+          meetingTitle={calendarEvent?.title ?? null}
+          prepNotes={brief.body || brief.saved?.notes || null}
           review={review}
           refreshReview={refresh}
           lines={lines}

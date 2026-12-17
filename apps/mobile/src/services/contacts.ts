@@ -7,6 +7,8 @@
 
 import type * as ExpoContactsModule from "expo-contacts";
 
+import { rankSearchMatch } from "./search-rank";
+
 export type ContactsPermissionStatus =
   | "granted"
   | "denied"
@@ -113,26 +115,15 @@ export function filterPhoneContacts(
 
   const scored: { contact: PhoneContact; rank: number }[] = [];
   for (const contact of contacts) {
-    const nameLow = contact.name.toLowerCase();
-    const companyLow = contact.company?.toLowerCase() ?? "";
-    const emailMatch = contact.emails.some((e) => e.toLowerCase().includes(q));
-    const phoneMatch = contact.phones.some((p) => p.toLowerCase().includes(q));
-
-    let rank = -1;
-    if (nameLow === q) {
-      rank = 0;
-    } else if (nameLow.startsWith(q)) {
-      rank = 1;
-    } else if (nameLow.includes(q)) {
-      rank = 2;
-    } else if (companyLow.includes(q)) {
-      rank = 3;
-    } else if (emailMatch) {
-      rank = 4;
-    } else if (phoneMatch) {
-      rank = 5;
-    }
-
+    const rank = rankSearchMatch(
+      {
+        name: contact.name,
+        company: contact.company,
+        emails: contact.emails,
+        phones: contact.phones,
+      },
+      q
+    );
     if (rank >= 0) {
       scored.push({ contact, rank });
     }
@@ -143,7 +134,8 @@ export function filterPhoneContacts(
       a.rank - b.rank ||
       a.contact.name.localeCompare(b.contact.name, undefined, {
         sensitivity: "base",
-      })
+      }) ||
+      (a.contact.id < b.contact.id ? -1 : a.contact.id > b.contact.id ? 1 : 0)
   );
 
   const results = scored.map((item) => item.contact);

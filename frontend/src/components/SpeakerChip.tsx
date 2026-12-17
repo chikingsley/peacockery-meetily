@@ -1,3 +1,5 @@
+import { cn } from "cn";
+
 import { useConfig } from "@/contexts/ConfigContext";
 import { speakerColorClass } from "@/lib/speaker-colors";
 
@@ -6,16 +8,27 @@ export function SpeakerChip({
   speaker,
   onClick,
   title,
+  className: extraClassName,
 }: {
   speaker: string;
   onClick?: () => void;
   title?: string;
+  className?: string;
 }) {
   const { voiceSettings } = useConfig();
-  const className = `inline-block text-xs font-semibold rounded px-1.5 py-0.5 not-italic ${speakerColorClass(speaker, voiceSettings?.me_label)}`;
+
+  const chipClassName = cn(
+    "inline-block max-w-full truncate rounded px-1.5 py-0.5 align-bottom text-xs font-semibold not-italic",
+    speakerColorClass(speaker, voiceSettings?.me_label),
+    extraClassName
+  );
 
   if (!onClick) {
-    return <span className={className}>{speaker}</span>;
+    return (
+      <span title={title ?? speaker} className={chipClassName}>
+        {speaker}
+      </span>
+    );
   }
 
   return (
@@ -25,8 +38,11 @@ export function SpeakerChip({
         e.stopPropagation();
         onClick();
       }}
-      title={title}
-      className={`${className} hover:ring-2 hover:ring-ring hover:ring-offset-1 focus-visible:ring-2 focus-visible:ring-info focus-visible:outline-none`}
+      title={title ?? speaker}
+      className={cn(
+        chipClassName,
+        "hover:ring-2 hover:ring-ring hover:ring-offset-1 focus-visible:ring-2 focus-visible:ring-info focus-visible:outline-none"
+      )}
     >
       {speaker}
     </button>

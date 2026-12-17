@@ -26,7 +26,11 @@ import { SpeakerRenameModal } from "../../src/components/SpeakerRenameModal";
 import { TranslatedCaptionLine } from "../../src/components/TranslatedCaptionLine";
 import { TranslationModeButton } from "../../src/components/TranslationModeButton";
 import type { TranscriptRow } from "../../src/db/database";
-import { selectUpcomingAgendaEvents } from "../../src/services/workspace-sync";
+import {
+  extractMeetingContextHints,
+  matchAgendaEventForMeeting,
+  selectUpcomingAgendaEvents,
+} from "../../src/services/workspace-sync";
 import { useApp } from "../../src/state/AppContext";
 import { useTheme } from "../../src/theme/tokens";
 
@@ -75,6 +79,58 @@ export default function RecordScreen() {
     [workspace.configured, workspace.agenda]
   );
 
+  const matchedAgendaEvent = useMemo(() => {
+    const events = workspace.agenda?.events ?? [];
+    if (recording.isRecording) {
+      if (recording.activeBriefKey?.startsWith("event:")) {
+        const eventId = recording.activeBriefKey.slice("event:".length);
+        const byId = events.find((ev) => ev.id === eventId);
+        if (byId) return byId;
+        if (selectedAgendaEvent?.id === eventId) return selectedAgendaEvent;
+      }
+      if (events.length > 0) {
+        return matchAgendaEventForMeeting(
+          {
+            title: recording.meetingTitle,
+            created_at: recording.startedAt,
+          },
+          events,
+          { referenceTimeMs: recording.startedAt ? undefined : Date.now() }
+        );
+      }
+      return null;
+    }
+    return selectedAgendaEvent;
+  }, [
+    workspace.agenda,
+    recording.isRecording,
+    recording.activeBriefKey,
+    recording.meetingTitle,
+    recording.startedAt,
+    selectedAgendaEvent,
+  ]);
+
+  const matchedAgendaHints = useMemo(
+    () => extractMeetingContextHints(matchedAgendaEvent, settings.meLabel),
+    [matchedAgendaEvent, settings.meLabel]
+  );
+
+  const effectiveMeetingParticipants = useMemo(
+    () =>
+      recording.meetingParticipants.length > 0
+        ? recording.meetingParticipants
+        : matchedAgendaHints.participantNames,
+    [recording.meetingParticipants, matchedAgendaHints.participantNames]
+  );
+
+  const effectiveMeetingParticipantEmails = useMemo(
+    () =>
+      recording.meetingParticipantEmails.length > 0
+        ? recording.meetingParticipantEmails
+        : matchedAgendaHints.participantEmails,
+    [recording.meetingParticipantEmails, matchedAgendaHints.participantEmails]
+  );
+
   const activeBriefKey = recording.isRecording
     ? recording.activeBriefKey
     : selectedAgendaEvent
@@ -84,6 +140,13 @@ export default function RecordScreen() {
   const activeBriefNotes = activeBriefKey
     ? (workspace.briefsByKey[activeBriefKey]?.notes?.trim() ?? "")
     : "";
+
+  const modalPrepNotes =
+    activeBriefNotes ||
+    (matchedAgendaEvent
+      ? (workspace.briefsByKey[`event:${matchedAgendaEvent.id}`]?.notes?.trim() ??
+        "")
+      : "");
 
   const meetingSpeakers = useMemo(() => {
     const names = new Set<string>();
@@ -830,8 +893,12 @@ export default function RecordScreen() {
       <SpeakerRenameModal
         visible={renameTarget !== null}
         currentSpeaker={renameTarget}
+        meetingTitle={recording.meetingTitle}
+        prepNotes={modalPrepNotes || null}
         meetingSpeakers={meetingSpeakers}
-        meetingParticipants={recording.meetingParticipants}
+        meetingParticipants={effectiveMeetingParticipants}
+        meetingParticipantEmails={effectiveMeetingParticipantEmails}
+        selfEmail={workspace.agenda?.account ?? null}
         suggestedNames={suggestedForTarget}
         voiceprintSpeakers={voiceprints.speakers}
         workspaceContacts={workspace.contacts}

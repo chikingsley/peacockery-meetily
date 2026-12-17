@@ -29,6 +29,8 @@ import { useTheme } from "../theme/tokens";
 import {
   buildSpeakerPickerSections,
   executeSpeakerRenameSubmit,
+  type RelatedSpeakerItem,
+  type SpeakerPickerSections,
 } from "./speaker-picker-filter";
 
 export interface SpeakerRenameSelection {
@@ -42,8 +44,12 @@ export interface SpeakerRenameSelection {
 interface Props {
   visible: boolean;
   currentSpeaker: string | null;
+  meetingTitle?: string | null;
+  prepNotes?: string | null;
   meetingSpeakers?: string[];
   meetingParticipants?: string[];
+  meetingParticipantEmails?: string[];
+  selfEmail?: string | null;
   suggestedNames?: string[];
   voiceprintSpeakers: VoiceprintSummary[];
   workspaceContacts?: readonly WorkspaceContact[];
@@ -55,11 +61,56 @@ interface Props {
   ) => void | Promise<void>;
 }
 
+function formatRelatedBadge(person: RelatedSpeakerItem): string {
+  if (person.source === "voiceprint") {
+    return person.sampleCount > 0 ? `${person.sampleCount}×` : "Cloud";
+  }
+  return "Workspace";
+}
+
+function formatSearchPoolsHint(params: {
+  voiceprintsCount: number;
+  workspaceContactsCount: number;
+  phoneContactsCount: number;
+  contactsGranted: boolean;
+}): string {
+  const parts: string[] = [];
+  if (params.voiceprintsCount > 0) {
+    parts.push(
+      `${params.voiceprintsCount} voiceprint${params.voiceprintsCount === 1 ? "" : "s"}`
+    );
+  }
+  if (params.workspaceContactsCount > 0) {
+    parts.push(
+      `${params.workspaceContactsCount} work contact${params.workspaceContactsCount === 1 ? "" : "s"}`
+    );
+  }
+  if (params.contactsGranted && params.phoneContactsCount > 0) {
+    parts.push(
+      `${params.phoneContactsCount} phone contact${params.phoneContactsCount === 1 ? "" : "s"}`
+    );
+  }
+  if (parts.length === 0) {
+    return "Type a name to rename this speaker.";
+  }
+  const joined =
+    parts.length === 1
+      ? parts[0]
+      : parts.length === 2
+        ? `${parts[0]} and ${parts[1]}`
+        : `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
+  return `Search ${joined} by name, company, or email.`;
+}
+
 export function SpeakerRenameModal({
   visible,
   currentSpeaker,
+  meetingTitle,
+  prepNotes,
   meetingSpeakers = [],
   meetingParticipants = [],
+  meetingParticipantEmails = [],
+  selfEmail,
   suggestedNames = [],
   voiceprintSpeakers,
   workspaceContacts = [],
@@ -99,10 +150,13 @@ export function SpeakerRenameModal({
     };
   }, [visible, currentSpeaker]);
 
-  const sections = useMemo(() => {
+  const sections = useMemo<SpeakerPickerSections>(() => {
     if (!currentSpeaker) {
       return {
         meetingOptions: [],
+        mergeOptions: [],
+        relatedPeople: [],
+        totalVoiceprintsCount: 0,
         cloudSpeakers: [],
         workspaceContacts: [],
         totalWorkspaceContactsCount: 0,
@@ -117,6 +171,10 @@ export function SpeakerRenameModal({
       meLabel,
       meetingSpeakers,
       meetingParticipants,
+      meetingTitle,
+      prepNotes,
+      meetingParticipantEmails,
+      selfEmail,
       suggestedNames,
       voiceprintSpeakers,
       workspaceContacts,
@@ -128,6 +186,10 @@ export function SpeakerRenameModal({
     meLabel,
     meetingSpeakers,
     meetingParticipants,
+    meetingTitle,
+    prepNotes,
+    meetingParticipantEmails,
+    selfEmail,
     suggestedNames,
     voiceprintSpeakers,
     workspaceContacts,
@@ -138,6 +200,20 @@ export function SpeakerRenameModal({
 
   const trimmed = name.trim();
   const canSave = !submitting && trimmed.length > 0 && trimmed !== currentSpeaker;
+  const showLoadContactsAction =
+    contactsStatus !== "granted" && contactsStatus !== "unavailable";
+  const hasAnyFilteredMatches =
+    sections.meetingOptions.length > 0 ||
+    sections.mergeOptions.length > 0 ||
+    sections.cloudSpeakers.length > 0 ||
+    sections.workspaceContacts.length > 0 ||
+    sections.contacts.length > 0;
+  const searchPoolsHint = formatSearchPoolsHint({
+    voiceprintsCount: sections.totalVoiceprintsCount,
+    workspaceContactsCount: sections.totalWorkspaceContactsCount,
+    phoneContactsCount: sections.totalContactsCount,
+    contactsGranted: contactsStatus === "granted",
+  });
 
   const handleRequestClose = () => {
     if (submittingRef.current) return;
@@ -276,11 +352,11 @@ export function SpeakerRenameModal({
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
           >
-            {/* 1. Current meeting / voiceprint suggestions */}
+            {/* 1. On this call (unassigned attendees + acoustic suggestions) */}
             {sections.meetingOptions.length > 0 && (
               <View style={styles.sectionBlock}>
                 <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>
-                  In this meeting
+                  On this call
                 </Text>
                 <View style={styles.chipWrap}>
                   {sections.meetingOptions.map((opt) => (
@@ -330,11 +406,11 @@ export function SpeakerRenameModal({
               </View>
             )}
 
-            {/* 2. Cloud Voiceprints */}
-            {sections.cloudSpeakers.length > 0 && (
+            {/* 2. Related to this meeting (empty query only, max 5) */}
+            {!sections.isFiltered && sections.relatedPeople.length > 0 && (
               <View style={styles.sectionBlock}>
                 <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>
-                  Cloud Voiceprints ({sections.cloudSpeakers.length})
+                  Related to this meeting
                 </Text>
                 <View
                   style={[
@@ -345,120 +421,26 @@ export function SpeakerRenameModal({
                     },
                   ]}
                 >
-                  {sections.cloudSpeakers.map((spk, idx) => {
-                    const subtitle = [spk.company, spk.email]
-                      .filter(Boolean)
-                      .join(" · ");
-                    const isLast = idx === sections.cloudSpeakers.length - 1;
-                    return (
-                      <Pressable
-                        key={spk.id ?? `vp:${spk.speaker_name}`}
-                        disabled={submitting}
-                        onPress={() =>
-                          handleConfirm({
-                            name: spk.speaker_name,
-                            email: spk.email,
-                            company: spk.company,
-                            phone: spk.phone,
-                            contactRef: spk.contact_ref,
-                          })
-                        }
-                        style={({ pressed }) => [
-                          styles.personRow,
-                          !isLast && {
-                            borderBottomWidth: StyleSheet.hairlineWidth,
-                            borderBottomColor: theme.border,
-                          },
-                          pressed && { backgroundColor: theme.surfacePressed },
-                        ]}
-                      >
-                        <View style={styles.personTextWrap}>
-                          <Text
-                            style={[styles.personName, { color: theme.text }]}
-                            numberOfLines={1}
-                          >
-                            {spk.speaker_name}
-                          </Text>
-                          {subtitle.length > 0 && (
-                            <Text
-                              style={[
-                                styles.personSub,
-                                { color: theme.textMuted },
-                              ]}
-                              numberOfLines={1}
-                            >
-                              {subtitle}
-                            </Text>
-                          )}
-                        </View>
-                        <View
-                          style={[
-                            styles.badgePill,
-                            {
-                              backgroundColor: theme.surfaceMuted,
-                              borderColor: theme.border,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.badgeText,
-                              { color: theme.textSecondary },
-                            ]}
-                          >
-                            {spk.sample_count > 0
-                              ? `${spk.sample_count}×`
-                              : "Cloud"}
-                          </Text>
-                        </View>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </View>
-            )}
-
-            {/* 3. Workspace Contacts */}
-            {sections.workspaceContacts.length > 0 && (
-              <View style={styles.sectionBlock}>
-                <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>
-                  Workspace Contacts ({sections.workspaceContacts.length}
-                  {sections.isFiltered ||
-                  sections.workspaceContacts.length ===
-                    sections.totalWorkspaceContactsCount
-                    ? ""
-                    : ` of ${sections.totalWorkspaceContactsCount}`}
-                  )
-                </Text>
-                <View
-                  style={[
-                    styles.listCard,
-                    {
-                      backgroundColor: theme.surface,
-                      borderColor: theme.border,
-                    },
-                  ]}
-                >
-                  {sections.workspaceContacts.map((contact, idx) => {
+                  {sections.relatedPeople.map((person, idx) => {
                     const subtitle = [
-                      contact.company,
-                      contact.role,
-                      contact.email ?? contact.phone,
+                      person.company,
+                      person.email ?? person.phone,
                     ]
                       .filter(Boolean)
                       .join(" · ");
-                    const isLast = idx === sections.workspaceContacts.length - 1;
+                    const isLast = idx === sections.relatedPeople.length - 1;
+                    const badgeLabel = formatRelatedBadge(person);
                     return (
                       <Pressable
-                        key={`workspace:${contact.id}`}
+                        key={person.key}
                         disabled={submitting}
                         onPress={() =>
                           handleConfirm({
-                            name: contact.display_name,
-                            email: contact.email,
-                            company: contact.company,
-                            phone: contact.phone,
-                            contactRef: `workspace:${contact.id}`,
+                            name: person.name,
+                            email: person.email,
+                            company: person.company,
+                            phone: person.phone,
+                            contactRef: person.contactRef,
                           })
                         }
                         style={({ pressed }) => [
@@ -475,7 +457,7 @@ export function SpeakerRenameModal({
                             style={[styles.personName, { color: theme.text }]}
                             numberOfLines={1}
                           >
-                            {contact.display_name}
+                            {person.name}
                           </Text>
                           {subtitle.length > 0 && (
                             <Text
@@ -504,7 +486,7 @@ export function SpeakerRenameModal({
                               { color: theme.textSecondary },
                             ]}
                           >
-                            Workspace
+                            {badgeLabel}
                           </Text>
                         </View>
                       </Pressable>
@@ -514,23 +496,20 @@ export function SpeakerRenameModal({
               </View>
             )}
 
-            {/* 4. Phone Contacts */}
-            {contactsStatus !== "unavailable" && (
+            {/* 3. Merge with speaker (already in transcript) */}
+            {sections.mergeOptions.length > 0 && (
               <View style={styles.sectionBlock}>
                 <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>
-                  Phone Contacts
-                  {contactsStatus === "granted" && sections.totalContactsCount > 0
-                    ? ` (${sections.contacts.length}${sections.isFiltered ? "" : ` of ${sections.totalContactsCount}`})`
-                    : ""}
+                  Merge with speaker
                 </Text>
-
-                {contactsStatus !== "granted" ? (
-                  <View style={styles.contactsPromptWrap}>
+                <View style={styles.chipWrap}>
+                  {sections.mergeOptions.map((opt) => (
                     <Pressable
-                      onPress={() => void handleLoadContacts()}
-                      disabled={loadingContacts}
+                      key={`merge:${opt.name}`}
+                      onPress={() => handleConfirm({ name: opt.name })}
+                      disabled={submitting}
                       style={({ pressed }) => [
-                        styles.loadContactsChip,
+                        styles.quickChip,
                         {
                           backgroundColor: theme.surfaceMuted,
                           borderColor: theme.borderStrong,
@@ -538,19 +517,63 @@ export function SpeakerRenameModal({
                         },
                       ]}
                     >
+                      <Text
+                        style={[styles.quickChipText, { color: theme.text }]}
+                      >
+                        {opt.name}
+                      </Text>
+                      <Text
+                        style={[
+                          styles.quickChipMeta,
+                          { color: theme.textMuted },
+                        ]}
+                      >
+                        {opt.badge}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+            )}
+
+            {/* 4. Progressive disclosure hint on empty query */}
+            {!sections.isFiltered && (
+              <View style={styles.quietHintBlock}>
+                <Text
+                  style={[styles.quietHintText, { color: theme.textMuted }]}
+                >
+                  {searchPoolsHint}
+                </Text>
+                {showLoadContactsAction && (
+                  <View style={styles.contactsPromptWrap}>
+                    <Pressable
+                      onPress={() => void handleLoadContacts()}
+                      disabled={loadingContacts}
+                      style={({ pressed }) => [
+                        styles.subtleContactsLink,
+                        {
+                          backgroundColor: theme.surfaceMuted,
+                          borderColor: theme.border,
+                          opacity: pressed ? 0.72 : 1,
+                        },
+                      ]}
+                    >
                       {loadingContacts ? (
-                        <ActivityIndicator size="small" color={theme.text} />
+                        <ActivityIndicator
+                          size="small"
+                          color={theme.textSecondary}
+                        />
                       ) : (
                         <Ionicons
                           name="people-outline"
-                          size={15}
-                          color={theme.text}
+                          size={14}
+                          color={theme.textSecondary}
                         />
                       )}
                       <Text
                         style={[
-                          styles.loadContactsText,
-                          { color: theme.text },
+                          styles.subtleContactsText,
+                          { color: theme.textSecondary },
                         ]}
                       >
                         Load phone contacts
@@ -561,103 +584,358 @@ export function SpeakerRenameModal({
                         style={[styles.contactHint, { color: theme.textMuted }]}
                       >
                         Contacts permission is off. Grant access in device
-                        settings to pick contacts.
+                        settings to search phone contacts.
                       </Text>
                     )}
                   </View>
-                ) : sections.contacts.length === 0 ? (
-                  <Text
-                    style={[styles.contactHint, { color: theme.textMuted }]}
-                  >
-                    {sections.isFiltered
-                      ? "No matching phone contacts."
-                      : "No phone contacts found on device."}
-                  </Text>
-                ) : (
-                  <View
-                    style={[
-                      styles.listCard,
-                      {
-                        backgroundColor: theme.surface,
-                        borderColor: theme.border,
-                      },
-                    ]}
-                  >
-                    {sections.contacts.map((contact, idx) => {
-                      const subtitle = [
-                        contact.company,
-                        contact.email ?? contact.phone,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ");
-                      const isLast = idx === sections.contacts.length - 1;
-                      return (
-                        <Pressable
-                          key={contact.contactRef}
-                          disabled={submitting}
-                          onPress={() =>
-                            handleConfirm({
-                              name: contact.name,
-                              email: contact.email,
-                              company: contact.company,
-                              phone: contact.phone,
-                              contactRef: contact.contactRef,
-                            })
-                          }
-                          style={({ pressed }) => [
-                            styles.personRow,
-                            !isLast && {
-                              borderBottomWidth: StyleSheet.hairlineWidth,
-                              borderBottomColor: theme.border,
-                            },
-                            pressed && {
-                              backgroundColor: theme.surfacePressed,
-                            },
-                          ]}
-                        >
-                          <View style={styles.personTextWrap}>
-                            <Text
-                              style={[styles.personName, { color: theme.text }]}
-                              numberOfLines={1}
-                            >
-                              {contact.name}
-                            </Text>
-                            {subtitle.length > 0 && (
-                              <Text
-                                style={[
-                                  styles.personSub,
-                                  { color: theme.textMuted },
-                                ]}
-                                numberOfLines={1}
-                              >
-                                {subtitle}
-                              </Text>
-                            )}
-                          </View>
-                          <View
-                            style={[
-                              styles.badgePill,
-                              {
-                                backgroundColor: theme.accentSoft,
-                                borderColor: theme.accentBorder,
+                )}
+              </View>
+            )}
+
+            {/* 5. Active search results (uncapped, relevance-ranked) */}
+            {sections.isFiltered && (
+              <>
+                {sections.cloudSpeakers.length > 0 && (
+                  <View style={styles.sectionBlock}>
+                    <Text
+                      style={[styles.sectionLabel, { color: theme.textMuted }]}
+                    >
+                      Cloud Voiceprints ({sections.cloudSpeakers.length})
+                    </Text>
+                    <View
+                      style={[
+                        styles.listCard,
+                        {
+                          backgroundColor: theme.surface,
+                          borderColor: theme.border,
+                        },
+                      ]}
+                    >
+                      {sections.cloudSpeakers.map((spk, idx) => {
+                        const subtitle = [spk.company, spk.email]
+                          .filter(Boolean)
+                          .join(" · ");
+                        const isLast = idx === sections.cloudSpeakers.length - 1;
+                        return (
+                          <Pressable
+                            key={spk.id ?? `vp:${spk.speaker_name}`}
+                            disabled={submitting}
+                            onPress={() =>
+                              handleConfirm({
+                                name: spk.speaker_name,
+                                email: spk.email,
+                                company: spk.company,
+                                phone: spk.phone,
+                                contactRef: spk.contact_ref,
+                              })
+                            }
+                            style={({ pressed }) => [
+                              styles.personRow,
+                              !isLast && {
+                                borderBottomWidth: StyleSheet.hairlineWidth,
+                                borderBottomColor: theme.border,
+                              },
+                              pressed && {
+                                backgroundColor: theme.surfacePressed,
                               },
                             ]}
                           >
-                            <Text
+                            <View style={styles.personTextWrap}>
+                              <Text
+                                style={[
+                                  styles.personName,
+                                  { color: theme.text },
+                                ]}
+                                numberOfLines={1}
+                              >
+                                {spk.speaker_name}
+                              </Text>
+                              {subtitle.length > 0 && (
+                                <Text
+                                  style={[
+                                    styles.personSub,
+                                    { color: theme.textMuted },
+                                  ]}
+                                  numberOfLines={1}
+                                >
+                                  {subtitle}
+                                </Text>
+                              )}
+                            </View>
+                            <View
                               style={[
-                                styles.badgeText,
-                                { color: theme.accent },
+                                styles.badgePill,
+                                {
+                                  backgroundColor: theme.surfaceMuted,
+                                  borderColor: theme.border,
+                                },
                               ]}
                             >
-                              Contact
-                            </Text>
-                          </View>
-                        </Pressable>
-                      );
-                    })}
+                              <Text
+                                style={[
+                                  styles.badgeText,
+                                  { color: theme.textSecondary },
+                                ]}
+                              >
+                                {spk.sample_count > 0
+                                  ? `${spk.sample_count}×`
+                                  : "Cloud"}
+                              </Text>
+                            </View>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
                   </View>
                 )}
-              </View>
+
+                {sections.workspaceContacts.length > 0 && (
+                  <View style={styles.sectionBlock}>
+                    <Text
+                      style={[styles.sectionLabel, { color: theme.textMuted }]}
+                    >
+                      Workspace Contacts ({sections.workspaceContacts.length})
+                    </Text>
+                    <View
+                      style={[
+                        styles.listCard,
+                        {
+                          backgroundColor: theme.surface,
+                          borderColor: theme.border,
+                        },
+                      ]}
+                    >
+                      {sections.workspaceContacts.map((contact, idx) => {
+                        const subtitle = [
+                          contact.company,
+                          contact.role,
+                          contact.email ?? contact.phone,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
+                        const isLast =
+                          idx === sections.workspaceContacts.length - 1;
+                        return (
+                          <Pressable
+                            key={`workspace:${contact.id}`}
+                            disabled={submitting}
+                            onPress={() =>
+                              handleConfirm({
+                                name: contact.display_name,
+                                email: contact.email,
+                                company: contact.company,
+                                phone: contact.phone,
+                                contactRef: `workspace:${contact.id}`,
+                              })
+                            }
+                            style={({ pressed }) => [
+                              styles.personRow,
+                              !isLast && {
+                                borderBottomWidth: StyleSheet.hairlineWidth,
+                                borderBottomColor: theme.border,
+                              },
+                              pressed && {
+                                backgroundColor: theme.surfacePressed,
+                              },
+                            ]}
+                          >
+                            <View style={styles.personTextWrap}>
+                              <Text
+                                style={[
+                                  styles.personName,
+                                  { color: theme.text },
+                                ]}
+                                numberOfLines={1}
+                              >
+                                {contact.display_name}
+                              </Text>
+                              {subtitle.length > 0 && (
+                                <Text
+                                  style={[
+                                    styles.personSub,
+                                    { color: theme.textMuted },
+                                  ]}
+                                  numberOfLines={1}
+                                >
+                                  {subtitle}
+                                </Text>
+                              )}
+                            </View>
+                            <View
+                              style={[
+                                styles.badgePill,
+                                {
+                                  backgroundColor: theme.surfaceMuted,
+                                  borderColor: theme.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.badgeText,
+                                  { color: theme.textSecondary },
+                                ]}
+                              >
+                                Workspace
+                              </Text>
+                            </View>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                )}
+
+                {sections.contacts.length > 0 && (
+                  <View style={styles.sectionBlock}>
+                    <Text
+                      style={[styles.sectionLabel, { color: theme.textMuted }]}
+                    >
+                      Phone Contacts ({sections.contacts.length})
+                    </Text>
+                    <View
+                      style={[
+                        styles.listCard,
+                        {
+                          backgroundColor: theme.surface,
+                          borderColor: theme.border,
+                        },
+                      ]}
+                    >
+                      {sections.contacts.map((contact, idx) => {
+                        const subtitle = [
+                          contact.company,
+                          contact.email ?? contact.phone,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
+                        const isLast = idx === sections.contacts.length - 1;
+                        return (
+                          <Pressable
+                            key={contact.contactRef}
+                            disabled={submitting}
+                            onPress={() =>
+                              handleConfirm({
+                                name: contact.name,
+                                email: contact.email,
+                                company: contact.company,
+                                phone: contact.phone,
+                                contactRef: contact.contactRef,
+                              })
+                            }
+                            style={({ pressed }) => [
+                              styles.personRow,
+                              !isLast && {
+                                borderBottomWidth: StyleSheet.hairlineWidth,
+                                borderBottomColor: theme.border,
+                              },
+                              pressed && {
+                                backgroundColor: theme.surfacePressed,
+                              },
+                            ]}
+                          >
+                            <View style={styles.personTextWrap}>
+                              <Text
+                                style={[
+                                  styles.personName,
+                                  { color: theme.text },
+                                ]}
+                                numberOfLines={1}
+                              >
+                                {contact.name}
+                              </Text>
+                              {subtitle.length > 0 && (
+                                <Text
+                                  style={[
+                                    styles.personSub,
+                                    { color: theme.textMuted },
+                                  ]}
+                                  numberOfLines={1}
+                                >
+                                  {subtitle}
+                                </Text>
+                              )}
+                            </View>
+                            <View
+                              style={[
+                                styles.badgePill,
+                                {
+                                  backgroundColor: theme.accentSoft,
+                                  borderColor: theme.accentBorder,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.badgeText,
+                                  { color: theme.accent },
+                                ]}
+                              >
+                                Contact
+                              </Text>
+                            </View>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                )}
+
+                {!hasAnyFilteredMatches && (
+                  <Text
+                    style={[styles.emptySearchHint, { color: theme.textMuted }]}
+                  >
+                    No matching people for “{trimmed}”. Tap Rename below to use
+                    this name.
+                  </Text>
+                )}
+
+                {showLoadContactsAction && (
+                  <View style={styles.contactsPromptWrap}>
+                    <Pressable
+                      onPress={() => void handleLoadContacts()}
+                      disabled={loadingContacts}
+                      style={({ pressed }) => [
+                        styles.subtleContactsLink,
+                        {
+                          backgroundColor: theme.surfaceMuted,
+                          borderColor: theme.border,
+                          opacity: pressed ? 0.72 : 1,
+                        },
+                      ]}
+                    >
+                      {loadingContacts ? (
+                        <ActivityIndicator
+                          size="small"
+                          color={theme.textSecondary}
+                        />
+                      ) : (
+                        <Ionicons
+                          name="people-outline"
+                          size={14}
+                          color={theme.textSecondary}
+                        />
+                      )}
+                      <Text
+                        style={[
+                          styles.subtleContactsText,
+                          { color: theme.textSecondary },
+                        ]}
+                      >
+                        Load phone contacts
+                      </Text>
+                    </Pressable>
+                    {contactsStatus === "denied" && (
+                      <Text
+                        style={[styles.contactHint, { color: theme.textMuted }]}
+                      >
+                        Contacts permission is off. Grant access in device
+                        settings to search phone contacts.
+                      </Text>
+                    )}
+                  </View>
+                )}
+              </>
             )}
           </ScrollView>
 
@@ -684,6 +962,7 @@ export function SpeakerRenameModal({
               disabled={!canSave}
               style={({ pressed }) => [
                 styles.button,
+                styles.primaryButton,
                 {
                   backgroundColor:
                     canSave || submitting ? theme.primary : theme.surfaceMuted,
@@ -695,12 +974,13 @@ export function SpeakerRenameModal({
                 <ActivityIndicator size="small" color={theme.primaryText} />
               ) : (
                 <Text
+                  numberOfLines={1}
                   style={[
                     styles.buttonText,
                     { color: canSave ? theme.primaryText : theme.textMuted },
                   ]}
                 >
-                  Save & Learn Voice
+                  {canSave ? `Rename to "${trimmed}"` : "Rename"}
                 </Text>
               )}
             </Pressable>
@@ -775,7 +1055,7 @@ const styles = StyleSheet.create({
   },
   resultsScroll: {
     marginTop: 12,
-    maxHeight: 320,
+    maxHeight: 340,
   },
   resultsContent: {
     gap: 14,
@@ -848,22 +1128,35 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     fontVariant: ["tabular-nums"],
   },
+  quietHintBlock: {
+    gap: 8,
+    paddingTop: 2,
+  },
+  quietHintText: {
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  emptySearchHint: {
+    fontSize: 13,
+    lineHeight: 19,
+    paddingVertical: 4,
+  },
   contactsPromptWrap: {
     alignItems: "flex-start",
     gap: 6,
   },
-  loadContactsChip: {
+  subtleContactsLink: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 7,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
     borderRadius: 999,
     borderWidth: StyleSheet.hairlineWidth,
   },
-  loadContactsText: {
-    fontSize: 13,
-    fontWeight: "600",
+  subtleContactsText: {
+    fontSize: 12.5,
+    fontWeight: "500",
   },
   contactHint: {
     fontSize: 12,
@@ -879,6 +1172,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 11,
     borderRadius: 12,
+  },
+  primaryButton: {
+    flexShrink: 1,
   },
   buttonText: {
     fontSize: 14,

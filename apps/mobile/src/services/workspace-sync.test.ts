@@ -25,6 +25,7 @@ import {
   executeTestWorkspaceConnection,
   extractMeetingContextHints,
   filterWorkspaceContacts,
+  matchAgendaEventForMeeting,
   readWorkspaceTokenFromStore,
   selectUpcomingAgendaEvents,
   storeWorkspaceTokenInStore,
@@ -72,6 +73,12 @@ describe("mobile WorkspaceSyncCoordinator & helpers", () => {
       "Jordan Patel",
       "Morgan Lee",
     ]);
+    expect(hints.participantEmails).toEqual([
+      "alex@acme.example",
+      "jordan@northwind.example",
+      "morgan@northwind.example",
+      "room@acme.example",
+    ]);
 
     const nowMs = Date.parse("2026-12-16T20:30:00Z");
     const upcoming = selectUpcomingAgendaEvents(
@@ -87,6 +94,48 @@ describe("mobile WorkspaceSyncCoordinator & helpers", () => {
       nowMs
     );
     expect(upcoming.map((e) => e.id)).toEqual(["evt-42"]);
+
+    // matchAgendaEventForMeeting matches within [start - 10min, end] and falls back to title match.
+    const allDayEvent: WorkspaceAgendaEvent = {
+      id: "evt-allday",
+      title: "Team Offsite",
+      start: "2026-12-16T00:00:00Z",
+      end: "2026-12-16T23:59:59Z",
+      location: "",
+      online: false,
+      organizer: null,
+      invitees: [],
+    };
+    const nextWeekSameTitle: WorkspaceAgendaEvent = {
+      ...event,
+      id: "evt-next-week",
+      start: "2026-12-23T21:00:00Z",
+      end: "2026-12-23T21:30:00Z",
+    };
+
+    // 8 minutes before start falls inside [start - 10min, end] and prefers closer start over all-day block.
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "New recording", created_at: "2026-12-16T20:52:00Z" },
+        [allDayEvent, event, nextWeekSameTitle]
+      )?.id
+    ).toBe("evt-42");
+
+    // Outside [start - 10min, end], falls back to exact case-insensitive title match (closest occurrence).
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "  architecture sync ", created_at: "2026-12-16T19:00:00Z" },
+        [event, nextWeekSameTitle]
+      )?.id
+    ).toBe("evt-42");
+
+    // Generic title outside any event window returns null.
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "New recording", created_at: "2026-12-16T19:00:00Z" },
+        [event]
+      )
+    ).toBeNull();
   });
 
   test("preserves exact case-sensitive contact IDs and never collapses distinct same-name people", () => {
@@ -114,7 +163,7 @@ describe("mobile WorkspaceSyncCoordinator & helpers", () => {
     const filtered = filterWorkspaceContacts(contacts, "john");
     expect(filtered.map((c) => c.id)).toEqual(["WsIdAbC", "WsIdaBc"]);
 
-    const sections = buildSpeakerPickerSections({
+    const emptySections = buildSpeakerPickerSections({
       currentSpeaker: "Speaker 1",
       query: "",
       meLabel: "Alex Rivera",
@@ -123,11 +172,24 @@ describe("mobile WorkspaceSyncCoordinator & helpers", () => {
       workspaceContacts: contacts,
       phoneContacts: [],
     });
-    expect(sections.meetingOptions).toEqual([
+    expect(emptySections.meetingOptions).toEqual([
       { name: "Alex Rivera", badge: "You" },
       { name: "Jordan Patel", badge: "Invitee" },
     ]);
-    expect(sections.workspaceContacts.map((c) => c.id)).toEqual([
+    // Progressive disclosure hides raw alphabetical workspace contacts on empty query while preserving total count.
+    expect(emptySections.workspaceContacts).toEqual([]);
+    expect(emptySections.totalWorkspaceContactsCount).toBe(2);
+
+    const searchSections = buildSpeakerPickerSections({
+      currentSpeaker: "Speaker 1",
+      query: "john",
+      meLabel: "Alex Rivera",
+      meetingParticipants: ["Jordan Patel"],
+      voiceprintSpeakers: [],
+      workspaceContacts: contacts,
+      phoneContacts: [],
+    });
+    expect(searchSections.workspaceContacts.map((c) => c.id)).toEqual([
       "WsIdAbC",
       "WsIdaBc",
     ]);
@@ -1073,5 +1135,160 @@ describe("mobile WorkspaceSyncCoordinator & helpers", () => {
     });
     expect(afterDisconnect.bootstrapped).toBe(false);
     expect(backing.has(key)).toBe(false);
+  });
+
+  test("bounds matchAgendaEventForMeeting by +/-6h, rejects placeholder titles and missing timestamps, and picks closest recurring occurrence", () => {
+    const makeEvent = (
+      id: string,
+      title: string,
+      start: string,
+      end: string
+    ): WorkspaceAgendaEvent => ({
+      id,
+      title,
+      start,
+      end,
+      location: "",
+      online: true,
+      organizer: null,
+      invitees: [],
+    });
+
+    const weeklyThreeDaysLater = makeEvent(
+      "evt-weekly-3d",
+      "Weekly Sync",
+      "2026-12-20T09:00:00Z",
+      "2026-12-20T09:30:00Z"
+    );
+    const weeklyMorning = makeEvent(
+      "evt-weekly-am",
+      "Weekly Sync",
+      "2026-12-17T06:00:00Z",
+      "2026-12-17T06:30:00Z"
+    );
+    const weeklyMidday = makeEvent(
+      "evt-weekly-mid",
+      "Weekly Sync",
+      "2026-12-17T11:30:00Z",
+      "2026-12-17T12:00:00Z"
+    );
+    const autoTitleEvent = makeEvent(
+      "evt-auto-title",
+      "Meeting 2026-12-17 09:00",
+      "2026-12-17T10:30:00Z",
+      "2026-12-17T11:00:00Z"
+    );
+    const shortTitleEvent = makeEvent(
+      "evt-short",
+      "Q1",
+      "2026-12-17T10:30:00Z",
+      "2026-12-17T11:00:00Z"
+    );
+
+    // 1. Recurring "Weekly Sync" 3 days later MUST NOT match via unbounded title fallback.
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Weekly Sync", created_at: "2026-12-17T09:00:00Z" },
+        [weeklyThreeDaysLater]
+      )
+    ).toBeNull();
+
+    // 2. Just outside +/-6 hours (6h 1m before start / after end) MUST return null.
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Weekly Sync", created_at: "2026-12-17T05:29:00Z" },
+        [weeklyMidday]
+      )
+    ).toBeNull();
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Weekly Sync", created_at: "2026-12-17T18:01:00Z" },
+        [weeklyMidday]
+      )
+    ).toBeNull();
+
+    // 3. Within +/-6 hours picks the closest recurring occurrence (11:30 is 1h30m away vs 06:00-06:30 is 3h30m away).
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Weekly Sync", created_at: "2026-12-17T10:00:00Z" },
+        [weeklyThreeDaysLater, weeklyMorning, weeklyMidday]
+      )?.id
+    ).toBe("evt-weekly-mid");
+
+    // Boundary check at exactly 6 hours before start and 6 hours after end.
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Weekly Sync", created_at: "2026-12-17T05:30:00Z" },
+        [weeklyMidday]
+      )?.id
+    ).toBe("evt-weekly-mid");
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Weekly Sync", created_at: "2026-12-17T18:00:00Z" },
+        [weeklyMidday]
+      )?.id
+    ).toBe("evt-weekly-mid");
+
+    // 4. Auto-generated and placeholder titles MUST be rejected from title fallback even within +/-6h.
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Meeting 2026-12-17 09:00", created_at: "2026-12-17T09:00:00Z" },
+        [autoTitleEvent]
+      )
+    ).toBeNull();
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Untitled Meeting", created_at: "2026-12-17T09:00:00Z" },
+        [makeEvent("evt-u", "Untitled Meeting", "2026-12-17T10:00:00Z", "2026-12-17T10:30:00Z")]
+      )
+    ).toBeNull();
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Recording 2", created_at: "2026-12-17T09:00:00Z" },
+        [makeEvent("evt-r", "Recording 2", "2026-12-17T10:00:00Z", "2026-12-17T10:30:00Z")]
+      )
+    ).toBeNull();
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Q1", created_at: "2026-12-17T09:00:00Z" },
+        [shortTitleEvent]
+      )
+    ).toBeNull();
+
+    // 5. Missing, null, or invalid timestamp MUST return null (never match blindly by title).
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Weekly Sync", created_at: null },
+        [weeklyMidday]
+      )
+    ).toBeNull();
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Weekly Sync" },
+        [weeklyMidday]
+      )
+    ).toBeNull();
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Weekly Sync", created_at: "not-a-timestamp" },
+        [weeklyMidday]
+      )
+    ).toBeNull();
+
+    // 6. Explicit live referenceTimeMs works for strict overlap and +/-6h title fallback.
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Meeting 2026-12-17 09:00", created_at: null },
+        [weeklyMidday],
+        { referenceTimeMs: Date.parse("2026-12-17T11:25:00Z") }
+      )?.id
+    ).toBe("evt-weekly-mid");
+    expect(
+      matchAgendaEventForMeeting(
+        { title: "Weekly Sync", created_at: null },
+        [weeklyThreeDaysLater],
+        { referenceTimeMs: Date.parse("2026-12-17T11:25:00Z") }
+      )
+    ).toBeNull();
   });
 });
